@@ -97,6 +97,10 @@ import { isBlockedIp, safeLookup } from './core/netguard.js'; // SSRF VULN-01 (d
 import { withLockSync } from './core/lock.js'; // M9 — verrou cross-process partagé avec l'API web
 import { readDoc, writeDoc, RE_KIND, MEMORY_KINDS } from './core/memory.js'; // v9 §48.1 — mémoire/persona des profils
 import { writeSkillFile } from './core/skillsmd.js'; // v9 — self-improvement : vcw_skill_write
+// P2.9 — le pont travaille directement sur data/state.db (WAL + busy_timeout + tx() avec
+// retry) : la concurrence multi-process avec le serveur est gérée par SQLite (corrige B1 :
+// le fork écrit DANS la base, il n'est plus écrasé par un sessions.json écrit en parallèle).
+// PAS d'import statique de core/db.js ici (voir le commentaire au niveau de initSessionsStore).
 // Audit S7d/S7e/S7f/S7g — source UNIQUE de la règle shell-safe (checkTemplateSafe + buildArgv + argToString +
 // isNegativeNumber + isDangerousProgram + RE_DANGEROUS_PROGRAM + RE_PLACEHOLDER + SAFE_PROGRAMS +
 // isSafeProgram + isBlockedUrl + wordHitsDataDir + RE_SCHEME + DANGEROUS_OPTIONS +
@@ -211,11 +215,140 @@ function runSource() {
   return { active: true, kind: 'other', source: s };
 }
 
+/* ================= P2.9 — sessions dans state.db (source unique) =================
+ * Au boot du pont (main), data/state.db est ouvert via openStateDb(DATA_DIR) (src/core/db.js :
+ * WAL + busy_timeout + tx() avec retry sur SQLITE_BUSY) — le pont LIT ET ÉCRIT la base, la
+ * concurrence multi-process avec le serveur est gérée par SQLite (corrige B1 : le fork part
+ * DANS la base, il n'est plus écrasé par le serveur écrivant sessions.json en parallèle).
+ *   - vcw_sessions_search : SELECT sur entries (LIKE %q% pour l'instant, FTS5 en P2.8), scopé
+ *     au périmètre du run (allowedSessionIds, S6) ;
+ *   - vcw_sessions_read   : sessions + entries par id ;
+ *   - vcw_sessions_fork   : insert de la session + copie des entries DANS UNE TRANSACTION
+ *     (tx() : tout ou rien — un échec au milieu de la copie ne laisse aucune session orpheline).
+ * En mode db, data/sessions.json n'est PLUS JAMAIS lu ni écrit.
+ * Compat vieux déploiement : si state.db est ABSENT au boot → fallback LECTURE SEULE sur
+ * data/sessions.json (warning sur stderr) ; le pont ne CRÉE PAS state.db dans ce cas (une base
+ * vide écraserait la vue sur le JSON) et n'écrit JAMAIS de JSON (un fork en fallback → isError
+ * explicite). */
+const STATE_DB_PATH = path.join(DATA_DIR, 'state.db'); // = STATE_DB_FILE de core/db.js
+let STATE_DB = null;    // handle openStateDb (mode 'db') ou null
+let SESSIONS_MODE = ''; // '' = non initialisé | 'db' | 'json-fallback'
+let _initP = null;      // promesse d'init en vol (initSessionsStore idempotente)
+let _dbModuleP = null;  // cache du import dynamique de core/db.js
+
+// P2.1/P2.5 — PAS d'import STATIQUE de core/db.js dans ce fichier : db.js importe node:sqlite
+// en statique, et le graphe statique de server.js (runopts.js → mcp-tools-server.js pour
+// NATIVE_TOOLS) ne doit PAS atteindre node:sqlite avant le garde-fou de server.js (sinon un
+// Node sans sqlite mourrait sur l'import statique avant le message clair « Node >= 22.13 »).
+// → import dynamique, mis en cache, déclenché uniquement quand le pont ouvre la base.
+// (db.js n'importe ni runopts.js ni store.js ni ce fichier → aucun cycle non plus.)
+function dbModule() {
+  if (!_dbModuleP) _dbModuleP = import('./core/db.js');
+  return _dbModuleP;
+}
+
+async function doInitSessionsStore() {
+  if (fs.existsSync(STATE_DB_PATH)) {
+    try {
+      const { openStateDb } = await dbModule();
+      STATE_DB = openStateDb(DATA_DIR);
+      SESSIONS_MODE = 'db';
+      log(`state.db présent → ouvert (${STATE_DB_PATH}) : sessions lues/écrites en base, WAL multi-process (P2.9)`);
+      return;
+    } catch (e) {
+      log(`openStateDb a échoué (${String((e && e.message) || e).slice(0, 160)}) → fallback lecture seule sur sessions.json (P2.9)`);
+      STATE_DB = null;
+    }
+  } else {
+    log('state.db ABSENT (vieux déploiement) → fallback LECTURE SEULE sur sessions.json, aucune écriture JSON (P2.9)');
+  }
+  SESSIONS_MODE = 'json-fallback';
+}
+
+// Init idempotente (promesse partagée si une init est déjà en vol). Résolue quand
+// SESSIONS_MODE est posé ('db' ou 'json-fallback').
+function initSessionsStore() {
+  if (SESSIONS_MODE) return Promise.resolve();
+  if (!_initP) {
+    _initP = doInitSessionsStore().catch((e) => {
+      log(`initSessionsStore a échoué (${String((e && e.message) || e).slice(0, 160)}) → fallback lecture seule sur sessions.json (P2.9)`);
+      STATE_DB = null;
+      SESSIONS_MODE = 'json-fallback';
+    });
+  }
+  return _initP;
+}
+
+function closeSessionsStore() {
+  try { if (STATE_DB && typeof STATE_DB.close === 'function') STATE_DB.close(); } catch { /* ignore */ }
+  STATE_DB = null;
+}
+
+// Fallback (vieux déploiement, LECTURE SEULE) : charge data/sessions.json — jamais écrit.
+function loadSessionsJson() {
+  const raw = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'sessions.json'), 'utf8'));
+  return Array.isArray(raw) ? raw : raw && Array.isArray(raw.sessions) ? raw.sessions : [];
+}
+
+// Métadonnées des sessions (id/gateway/source/cronJobId) selon le mode actif — utilisées par
+// allowedSessionIds (scoping S6) : SELECT en mode db, sessions.json en fallback.
+async function listSessionMetas() {
+  await initSessionsStore();
+  if (SESSIONS_MODE === 'db') {
+    return STATE_DB.prepare('SELECT id, gateway, source, cron_job_id AS cronJobId FROM sessions').all();
+  }
+  try { return loadSessionsJson(); } catch { return []; }
+}
+
+// Colonnes de la table sessions (mêmes que store.js) + helpers d'insert/lecture (mode db).
+const SESSIONS_COLS = 'id, created_at, updated_at, title, kind, profile, gateway, source, cron_job_id, pinned, active_run_id, vibe_session_id, meta';
+const SESSION_SELECT_SQL = `SELECT ${SESSIONS_COLS} FROM sessions WHERE id = ?`;
+const SESSION_INSERT_SQL = `INSERT INTO sessions (${SESSIONS_COLS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`;
+
+// args d'insert d'une session (mêmes colonnes que store.js : meta = JSON de la session SANS entries)
+function sessionInsertArgs(s) {
+  const o = s && typeof s === 'object' ? s : {};
+  const { entries, ...rest } = o;
+  return [
+    String(o.id),
+    o.createdAt != null ? o.createdAt : null,
+    o.updatedAt != null ? o.updatedAt : null,
+    o.title != null ? String(o.title) : null,
+    o.kind != null ? String(o.kind) : null,
+    o.profile != null ? String(o.profile) : null,
+    typeof o.gateway === 'string' && o.gateway ? o.gateway : null,
+    typeof o.source === 'string' && o.source ? o.source : null,
+    o.cronJobId != null ? String(o.cronJobId) : null,
+    o.pinned ? 1 : 0,
+    o.activeRunId != null ? String(o.activeRunId) : null,
+    o.vibeSessionId != null ? String(o.vibeSessionId) : null,
+    JSON.stringify(rest),
+  ];
+}
+
+// ligne sessions → objet meta (sans entries) ; les colonnes surclassent le meta JSON
+function rowToSession(row) {
+  let s = {};
+  try {
+    const m = row && row.meta ? JSON.parse(row.meta) : null;
+    if (m && typeof m === 'object' && !Array.isArray(m)) s = m;
+  } catch { /* meta illisible : on repart de {} */ }
+  s.id = row.id;
+  if (row.title != null) s.title = row.title;
+  if (row.kind != null) s.kind = row.kind;
+  if (row.profile != null) s.profile = row.profile;
+  if (row.gateway) s.gateway = row.gateway;
+  return s;
+}
+
 /* Ensemble des ids de sessions lisibles pour ce run, ou null = accès complet (web / hors run).
- * Fail-closed : source gateway sans room retrouvée → ensemble vide. */
-function allowedSessionIds(sessions) {
+ * Fail-closed : source gateway sans room retrouvée → ensemble vide.
+ * P2.9 — la liste des sessions vient du mode actif (state.db en mode db, sessions.json en
+ * fallback lecture seule) via listSessionMetas(). */
+async function allowedSessionIds() {
   const src = runSource();
   if (!src.active || src.kind === 'web') return null;
+  const sessions = await listSessionMetas();
   const ids = new Set();
   if (src.kind === 'gateway') {
     // sessions de la même room : data/gateway.json → <platform>.chats[<chatId>].sessionId
@@ -304,8 +437,13 @@ const enabledTools = () => loadTools().filter((t) => t.enabled !== false);
  * Exposés à vibe en plus des outils custom de tools.json (qui, eux, sont exposés sous le
  * préfixe « vcwx_<name> » — F4 — pour que le glob '*vcw_*' ne matche que les natifs ci-dessous).
  * Toujours résolus côté serveur :
- * - vcw_sessions_search : recherche plein texte dans data/sessions.json (discussions passées)
- * - vcw_sessions_read   : lit une session par id ; vcw_sessions_fork : fork (copie le transcript)
+ * - vcw_sessions_search : recherche plein texte dans l'historique des conversations —
+ *   P2.9 : dans data/state.db (table entries, LIKE %q% ; FTS5 en P2.8), scopée au périmètre
+ *   du run ; si state.db est ABSENT (vieux déploiement) → repli LECTURE SEULE sur
+ *   data/sessions.json (warning stderr, jamais d'écriture JSON)
+ * - vcw_sessions_read   : lit une session par id (sessions + entries en base, P2.9)
+ * - vcw_sessions_fork   : fork (copie le transcript) — P2.9 : insert de la session + copie des
+ *   entries DANS UNE TRANSACTION (tx()) sur state.db ; en repli JSON → refusé (isError)
  * - vcw_profile_memory  : lit la mémoire d'un profil (profiles/<nom>/memory/)
  * - vcw_profiles_list   : liste les profils disponibles
  * - vcw_memory_read / vcw_soul_read (v9 §48.1) : lisent MEMORY.md / USER.md / SOUL.md d'un profil ;
@@ -337,17 +475,65 @@ function readTextSafe(file, max = MAX_TEXT) {
   } catch { return ''; }
 }
 
-function nativeSessionsSearch(args) {
+// P2.9 — échappement LIKE (\, %, _) : la requête est passée en paramètre, jamais concaténée
+function likeEscape(q) {
+  return q.replace(/[\\%_]/g, (c) => '\\' + c);
+}
+
+async function nativeSessionsSearch(args) {
   const q = String((args && args.q) || '').trim().toLowerCase();
   if (!q || q.length < 2) return { isError: true, text: 'paramètre q requis (>= 2 caractères)' };
-  let sessions = [];
-  try {
-    const raw = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'sessions.json'), 'utf8'));
-    sessions = Array.isArray(raw) ? raw : raw && Array.isArray(raw.sessions) ? raw.sessions : [];
-  } catch { return { isError: true, text: 'sessions.json illisible' }; }
+  await initSessionsStore();
   // F6 (S6) — en contexte de run non-web, la recherche est restreinte aux sessions autorisées
   // (même room gateway, même job cron, ou même source) ; null = accès complet (web / hors run)
-  const allowed = allowedSessionIds(sessions);
+  const allowed = await allowedSessionIds();
+  if (SESSIONS_MODE === 'db') {
+    // P2.9 — search en base : SELECT sur entries (data = JSON brut de l'entrée), LIKE %q%
+    // (FTS5 arrive en P2.8), scopé au périmètre du run. AUCUN accès à sessions.json ici.
+    const total = Number(STATE_DB.prepare('SELECT COUNT(*) AS c FROM sessions').get().c) || 0;
+    const scopedCount = allowed ? allowed.size : total;
+    let sql =
+      'SELECT e.session_id AS sessionId, e.ts AS ts, e.data AS blob, s.title AS title, s.kind AS kind, s.profile AS profile ' +
+      "FROM entries e JOIN sessions s ON s.id = e.session_id WHERE e.data LIKE ? ESCAPE '\\'";
+    const params = ['%' + likeEscape(q) + '%'];
+    if (allowed) {
+      if (allowed.size) {
+        sql += ` AND e.session_id IN (${[...allowed].map(() => '?').join(',')})`;
+        params.push(...[...allowed]);
+      } else {
+        sql += ' AND 1 = 0'; // périmètre vide (fail-closed) : aucun hit
+      }
+    }
+    sql += ' ORDER BY s.rowid, e.seq LIMIT 500';
+    const rows = STATE_DB.prepare(sql).all(...params);
+    const hits = [];
+    for (const r of rows) {
+      const blob = String(r.blob || '');
+      const i = blob.toLowerCase().indexOf(q);
+      if (i < 0) continue;
+      hits.push({
+        sessionId: r.sessionId,
+        title: r.title || null,
+        kind: r.kind || 'vibe',
+        profile: r.profile || null,
+        ts: r.ts || null,
+        snippet: blob.slice(Math.max(0, i - 120), i + 240),
+      });
+      if (hits.length >= 20) break;
+    }
+    const scopeNote = allowed
+      ? ` — accès restreint à votre source/room (${scopedCount}/${total} session(s) visibles, source « ${RUN_SOURCE_RAW} »)`
+      : '';
+    return {
+      text: `Recherche « ${q} » dans ${scopedCount} session(s)${scopeNote} : ${hits.length} occurrence(s)${hits.length >= 20 ? ' (tronqué à 20)' : ''}\n\n` +
+        hits.map((h) => `[${h.sessionId}${h.title ? ' — ' + h.title : ''}${h.profile ? ' — profil ' + h.profile : ''}] ${h.ts || ''}\n${h.snippet}`).join('\n\n'),
+    };
+  }
+  // Fallback (vieux déploiement, state.db absent) — LECTURE SEULE sur sessions.json
+  let sessions = [];
+  try {
+    sessions = loadSessionsJson();
+  } catch { return { isError: true, text: 'sessions.json illisible' }; }
   const scoped = allowed ? sessions.filter((s) => s && allowed.has(String(s.id))) : sessions;
   const hits = [];
   for (const s of scoped) {
@@ -942,24 +1128,49 @@ function nativeDelegate(args) {
 
 /* vcw_sessions_read : lit une session précise (métadonnées + dernières entrées textuelles).
  * vcw_memory_search : recherche plein texte dans la mémoire de tous les profils (memory/*.md). */
-function nativeSessionRead(args) {
+async function nativeSessionRead(args) {
   const id = String((args && args.sessionId) || '').trim();
   if (!RE_ID.test(id)) return { isError: true, text: 'sessionId invalide (^[A-Za-z0-9_-]{1,64}$)' };
   let maxEntries = Number.parseInt(String((args && args.maxEntries) || ''), 10);
   if (!Number.isInteger(maxEntries) || maxEntries < 1) maxEntries = 50;
   if (maxEntries > 500) maxEntries = 500;
-  let sessions = [];
-  try {
-    const raw = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'sessions.json'), 'utf8'));
-    sessions = Array.isArray(raw) ? raw : raw && Array.isArray(raw.sessions) ? raw.sessions : [];
-  } catch {
-    return { isError: true, text: 'sessions.json illisible' };
-  }
+  await initSessionsStore();
   // F6 (S6) — en contexte de run non-web, une session hors du périmètre (autre room / autre job /
   // autre source) est refusée explicitement
-  const allowed = allowedSessionIds(sessions);
+  const allowed = await allowedSessionIds();
   if (allowed && !allowed.has(id)) {
     return { isError: true, text: `session « ${id} » hors du périmètre de ce run (source « ${RUN_SOURCE_RAW} » : même room/source uniquement — F6/S6)` };
+  }
+  if (SESSIONS_MODE === 'db') {
+    // P2.9 — read en base : sessions + entries par id (aucun accès à sessions.json)
+    const row = STATE_DB.prepare(SESSION_SELECT_SQL).get(id);
+    if (!row) return { isError: true, text: `session « ${id} » introuvable` };
+    const s = rowToSession(row);
+    const total = Number(STATE_DB.prepare('SELECT COUNT(*) AS c FROM entries WHERE session_id = ?').get(id).c) || 0;
+    const rows = STATE_DB.prepare('SELECT data FROM entries WHERE session_id = ? ORDER BY seq DESC LIMIT ?').all(id, maxEntries);
+    const entries = rows
+      .reverse()
+      .map((r) => { try { return JSON.parse(r.data); } catch { return null; } })
+      .filter(Boolean);
+    const lines = entries
+      .map((e) => {
+        const role = e && e.role ? String(e.role) : String((e && e.type) || 'entry');
+        const text = e && typeof e.text === 'string' ? e.text : e && typeof e.content === 'string' ? e.content : '';
+        return text ? `[${role}] ${text.slice(0, 500)}` : null;
+      })
+      .filter(Boolean);
+    return {
+      text:
+        `Session ${s.id} — « ${s.title || '(sans titre)'} » (kind=${s.kind || 'vibe'}, profil=${s.profile || '-'}, workdir=${s.workdir || '-'}, ${total} entrée(s) au total, dernières ${entries.length}) :\n\n` +
+        (lines.join('\n') || '(aucune entrée textuelle)'),
+    };
+  }
+  // Fallback (vieux déploiement, state.db absent) — LECTURE SEULE sur sessions.json
+  let sessions = [];
+  try {
+    sessions = loadSessionsJson();
+  } catch {
+    return { isError: true, text: 'sessions.json illisible' };
   }
   const s = sessions.find((x) => x && x.id === id);
   if (!s) return { isError: true, text: `session « ${id} » introuvable` };
@@ -978,63 +1189,81 @@ function nativeSessionRead(args) {
   };
 }
 
-/* vcw_sessions_fork (v8 §31) : fork d'une session — nouvelle session, transcript copié,
- * vibeSessionId remis à zéro. Écrit data/sessions.json en atomique 0600. */
-function nativeSessionFork(args) {
+/* vcw_sessions_fork (v8 §31, P2.9) : fork d'une session — nouvelle session, transcript copié,
+ * vibeSessionId remis à zéro. P2.9 : écrit DANS data/state.db — insert de la session + copie
+ * des entries DANS UNE TRANSACTION (tx() : tout ou rien, retry SQLITE_BUSY géré par db.js), ce
+ * qui corrige B1 (le fork n'est plus écrasé par le serveur écrivant en parallèle : WAL
+ * multi-process). En fallback (state.db absent, vieux déploiement) → refusé (isError) :
+ * lecture seule sur sessions.json, JAMAIS d'écriture JSON. */
+async function nativeSessionFork(args) {
   const id = String((args && args.sessionId) || '').trim();
   if (!RE_ID.test(id)) return { isError: true, text: 'sessionId invalide (^[A-Za-z0-9_-]{1,64}$)' };
   const titleArg = args && typeof args.title === 'string' ? args.title.trim().slice(0, 200) : '';
   let maxEntries = Number.parseInt(String((args && args.maxEntries) || ''), 10);
   if (!Number.isInteger(maxEntries) || maxEntries < 0) maxEntries = 5000;
   if (maxEntries > 5000) maxEntries = 5000;
-  const file = path.join(DATA_DIR, 'sessions.json');
-  let raw;
-  try {
-    raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch {
-    return { isError: true, text: 'sessions.json illisible' };
-  }
-  const sessions = Array.isArray(raw) ? raw : raw && Array.isArray(raw.sessions) ? raw.sessions : [];
+  await initSessionsStore();
   // F6 (S6b) — même garde que vcw_sessions_read (allowedSessionIds) : en contexte de run non-web,
   // forker une session hors du périmètre (autre room / autre job / autre source) est refusé
-  // explicitement avant toute écriture de sessions.json
-  const allowed = allowedSessionIds(sessions);
+  // explicitement avant toute écriture
+  const allowed = await allowedSessionIds();
   if (allowed && !allowed.has(id)) {
     return { isError: true, text: `session « ${id} » hors du périmètre de ce run (source « ${RUN_SOURCE_RAW} » : même room/source uniquement — F6/S6)` };
   }
-  const src = sessions.find((x) => x && x.id === id);
-  if (!src) return { isError: true, text: `session « ${id} » introuvable` };
-  const now = new Date().toISOString();
-  const entries = (Array.isArray(src.entries) ? src.entries : []).slice(-maxEntries);
-  const forked = {
-    id: randomUUID(),
-    title: titleArg || `${(src.title || 'session').slice(0, 180)} (fork)`,
-    titleAuto: false,
-    workdir: src.workdir || HOME_DIR,
-    model: src.model || null,
-    agent: src.agent || '',
-    profile: src.profile || null,
-    projectId: src.projectId || null,
-    promptId: src.promptId || null,
-    mode: src.mode || null,
-    approvalPolicy: src.approvalPolicy || null,
-    kind: src.kind === 'mistral' ? 'mistral' : 'vibe',
-    mistralAgentId: src.kind === 'mistral' ? src.mistralAgentId || null : null,
-    vibeSessionId: null,
-    createdAt: now,
-    updatedAt: now,
-    activeRunId: null,
-    entries,
-    ...(src.gateway ? { gateway: src.gateway } : {}),
-  };
-  sessions.push(forked);
-  const out = Array.isArray(raw) ? sessions : { ...raw, sessions };
-  const tmp = `${file}.tmp-${randomUUID()}`;
-  fs.writeFileSync(tmp, JSON.stringify(out, null, 2), { mode: 0o600 });
-  fs.chmodSync(tmp, 0o600);
-  fs.renameSync(tmp, file);
-  try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
-  return { text: `Session forké : ${forked.id} — « ${forked.title} » (${entries.length} entrée(s) copiée(s) depuis ${src.id}).` };
+  if (SESSIONS_MODE !== 'db') {
+    // P2.9 — vieux déploiement (state.db absent) : lecture seule, JAMAIS d'écriture JSON
+    return {
+      isError: true,
+      text: `fork refusé : data/state.db est absent (vieux déploiement) — le pont est en lecture seule sur sessions.json et n'écrit jamais de JSON (P2.9) ; démarrez le serveur (qui crée state.db) puis re-essayez`,
+    };
+  }
+  let out;
+  try {
+    out = STATE_DB.tx((tx) => { // UNE transaction : session + entries copiées, tout ou rien
+      const row = tx.prepare(SESSION_SELECT_SQL).get(id);
+      if (!row) return { error: `session « ${id} » introuvable` };
+      if (allowed && !allowed.has(id)) { // re-vérifié dans la tx (course avec le scoping)
+        return { error: `session « ${id} » hors du périmètre de ce run (source « ${RUN_SOURCE_RAW} » : même room/source uniquement — F6/S6)` };
+      }
+      const src = rowToSession(row);
+      const now = new Date().toISOString();
+      // dernières maxEntries entrées de la source (ordre chrono)
+      const erows = tx.prepare('SELECT seq, entry_id, run_id, role, type, text, ts, data FROM entries WHERE session_id = ? ORDER BY seq').all(id);
+      const srcEntries = erows.slice(-maxEntries);
+      const forked = {
+        id: randomUUID(),
+        title: titleArg || `${(src.title || 'session').slice(0, 180)} (fork)`,
+        titleAuto: false,
+        workdir: src.workdir || HOME_DIR,
+        model: src.model || null,
+        agent: src.agent || '',
+        profile: src.profile || null,
+        projectId: src.projectId || null,
+        promptId: src.promptId || null,
+        mode: src.mode || null,
+        approvalPolicy: src.approvalPolicy || null,
+        kind: src.kind === 'mistral' ? 'mistral' : 'vibe',
+        mistralAgentId: src.kind === 'mistral' ? src.mistralAgentId || null : null,
+        vibeSessionId: null, // repart à neuf côté vibe
+        createdAt: now,
+        updatedAt: now,
+        activeRunId: null,
+        ...(src.gateway ? { gateway: src.gateway } : {}),
+      };
+      tx.prepare(SESSION_INSERT_SQL).run(...sessionInsertArgs(forked));
+      // copie des entries (entry_id conservés, seq renumérotés 1..n) dans la MÊME tx
+      const insE = tx.prepare('INSERT INTO entries (session_id, seq, entry_id, run_id, role, type, text, ts, data) VALUES (?,?,?,?,?,?,?,?,?)');
+      let seq = 1;
+      for (const r of srcEntries) {
+        insE.run(forked.id, seq++, r.entry_id, r.run_id, r.role, r.type, r.text, r.ts, r.data);
+      }
+      return { forked, copied: srcEntries.length };
+    });
+  } catch (e) {
+    return { isError: true, text: 'fork impossible en base: ' + String((e && e.message) || e).slice(0, 200) };
+  }
+  if (out.error) return { isError: true, text: out.error };
+  return { text: `Session forké : ${out.forked.id} — « ${out.forked.title} » (${out.copied} entrée(s) copiée(s) depuis ${id}).` };
 }
 
 function nativeMemorySearch(args) {
@@ -1084,7 +1313,7 @@ function nativeMemorySearch(args) {
 const NATIVE_TOOLS = [
   {
     name: 'vcw_sessions_search',
-    description: 'Recherche plein texte dans l\'historique des conversations (data/sessions.json). À utiliser pour retrouver une info discutée précédemment.',
+    description: 'Recherche plein texte dans l\'historique des conversations (P2.9 : data/state.db, table entries, LIKE — si state.db est absent, repli lecture seule sur data/sessions.json). À utiliser pour retrouver une info discutée précédemment.',
     inputSchema: { type: 'object', properties: { q: { type: 'string', description: 'texte à rechercher (>= 2 caractères)' } }, required: ['q'] },
     run: nativeSessionsSearch,
   },
@@ -1254,7 +1483,7 @@ const NATIVE_TOOLS = [
   },
   {
     name: 'vcw_sessions_read',
-    description: 'Lit une session précise (métadonnées + dernières entrées user/assistant) par son id. Complète vcw_sessions_search.',
+    description: 'Lit une session précise (métadonnées + dernières entrées user/assistant) par son id, depuis data/state.db (P2.9). Complète vcw_sessions_search.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1267,7 +1496,7 @@ const NATIVE_TOOLS = [
   },
   {
     name: 'vcw_sessions_fork',
-    description: 'Fork une session (façon Hermes) : crée une NOUVELLE session avec le transcript copié (vibeSessionId remis à zéro). Utile pour explorer une piste sans perdre la conversation en cours. En contexte de run non-web, seule une session du même périmètre (même room/source) peut être forkée (F6/S6).',
+    description: 'Fork une session (façon Hermes) : crée une NOUVELLE session avec le transcript copié (vibeSessionId remis à zéro), DANS data/state.db et dans UNE transaction (P2.9). Utile pour explorer une piste sans perdre la conversation en cours. En contexte de run non-web, seule une session du même périmètre (même room/source) peut être forkée (F6/S6). Si state.db est absent (vieux déploiement) → refusé : le pont est alors en lecture seule sur sessions.json et n\'écrit jamais de JSON.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1698,7 +1927,12 @@ async function handleLine(line) {
 // Démarrage du serveur MCP uniquement quand le fichier est exécuté directement
 // (spawn par vibe ou par les tests) — permet aussi de l'importer dans un test
 // unitaire (substShell) sans ouvrir le canal stdio.
-function main() {
+async function main() {
+  // P2.9 — AU BOOT, ouvre data/state.db (openStateDb) si le fichier est présent : le pont lit
+  // ET écrit la base (WAL gère la concurrence multi-process avec le serveur — corrige B1).
+  // Si state.db est absent (vieux déploiement) → fallback lecture seule sur sessions.json
+  // (warning stderr), jamais d'écriture JSON, et le pont ne crée pas la base.
+  await initSessionsStore();
   const rl = readline.createInterface({ input: process.stdin, terminal: false });
   // sérialise le traitement (tools/call est async) pour garder stdout NDJSON propre
   let queue = Promise.resolve();
@@ -1707,10 +1941,10 @@ function main() {
   });
   // stdin fermé → on draine la file de traitement (tools/call async en vol) puis on quitte
   rl.on('close', () => {
-    queue.then(() => process.exit(0)).catch(() => process.exit(0));
+    queue.then(() => { closeSessionsStore(); process.exit(0); }).catch(() => { closeSessionsStore(); process.exit(0); });
   });
 
-  log(`démarré (pid ${process.pid}) toolsFile=${TOOLS_FILE} homeDir=${HOME_DIR}`);
+  log(`démarré (pid ${process.pid}) toolsFile=${TOOLS_FILE} homeDir=${HOME_DIR} sessionsMode=${SESSIONS_MODE}`);
 }
 
 function isMainModule() {
@@ -1725,4 +1959,9 @@ function isMainModule() {
   }
 }
 
-if (isMainModule()) main();
+if (isMainModule()) {
+  main().catch((e) => {
+    log('erreur main', String((e && e.message) || e).slice(0, 200));
+    process.exit(1);
+  });
+}
