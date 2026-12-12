@@ -664,7 +664,10 @@ api('POST', '/api/sessions/:id/fork', ({ res, params, body, ip }) => {
     updatedAt: now,
     activeRunId: null,
     entries,
-    ...(src.gateway ? { gateway: src.gateway } : {}),
+    // B14 — gateway/source NON copiés sur le fork : la copie est une session WEB neuve
+    // (vibeSessionId remis à zéro ci-dessus) ; hériter de `gateway` (room d'origine) ou
+    // `source` ('cron') la ferait apparaître comme session de gateway/cron (filtres de
+    // recherche, résolution de la source des run options) alors qu'aucun chat/job ne la pilote.
   };
   store.insertSession(forked);
   audit(ip, 'session.fork', forked.id, `from:${src.id},entries:${entries.length}`);
@@ -729,7 +732,13 @@ api('POST', '/api/sessions/:id/messages', async ({ res, params, body, ip }) => {
     if (rawImages.length > MAX_IMAGES_PER_MSG) {
       return httpError(res, 400, 'bad_request', `trop d'images (max ${MAX_IMAGES_PER_MSG} par message)`);
     }
-    const workdirReal = fs.realpathSync(s.workdir);
+    // B14 — realpathSync protégé : workdir supprimé entre-temps → 400 propre (pas un 500 ENOENT)
+    let workdirReal;
+    try {
+      workdirReal = fs.realpathSync(s.workdir);
+    } catch {
+      return httpError(res, 400, 'bad_request', 'workdir de la session supprimé ou illisible');
+    }
     // F14 (B9) — noms déjà pris dans CE lot (le serveur ne fait pas confiance au dédup client)
     const claimed = new Set();
     // 1re passe : validation de TOUT le lot (aucune écriture partielle sur 400/413)
@@ -763,19 +772,22 @@ api('POST', '/api/sessions/:id/messages', async ({ res, params, body, ip }) => {
       images.push({ name: uniq, mimeType, dataBase64 });
     }
   }
+  // addendum v3 §12.4 — dispatch selon le kind de la session
+  const isMistral = s.kind === 'mistral';
+  const active = isMistral ? mistral.hasActiveRun(s) : vibe.hasActiveRun(s);
+  // 409 AVANT toute écriture disque ET avant toute mutation de la session : une requête refusée
+  // ne doit laisser aucun fichier orphelin NI fixer le titre (B14 : le titre auto passait avant
+  // ce contrôle — un 2e message refusé modifiait quand même le titre de la session)
+  if (active || vibe.hasActiveRun(s)) {
+    return httpError(res, 409, 'conflict', 'un run est déjà actif sur cette session');
+  }
   // addendum §11.3 — titre automatique depuis le premier message (§27 : titleAuto → titre LLM ensuite)
+  // B14 — posé APRÈS le contrôle 409 : un message refusé (409) ne change pas le titre
   if (!s.title) {
     s.title = text.trim().slice(0, 60);
     s.titleAuto = true;
     s.updatedAt = new Date().toISOString();
     saveSessionMeta(store, s); // P2.2c — meta-only (titre auto) : pas de resync complet des entries
-  }
-  // addendum v3 §12.4 — dispatch selon le kind de la session
-  const isMistral = s.kind === 'mistral';
-  const active = isMistral ? mistral.hasActiveRun(s) : vibe.hasActiveRun(s);
-  // 409 AVANT toute écriture disque : une requête refusée ne doit laisser aucun fichier orphelin
-  if (active || vibe.hasActiveRun(s)) {
-    return httpError(res, 409, 'conflict', 'un run est déjà actif sur cette session');
   }
   // 2e passe : écriture des images validées (atomique tmp+rename 0600) ; en cas d'erreur
   // d'écriture on nettoie ce qui a déjà été écrit (pas de fichier partiel)

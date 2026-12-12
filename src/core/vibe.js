@@ -211,9 +211,11 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
 
     let child;
     try {
-      // F6 (S6) — env de contexte du run posée au spawn (héritée par le pont MCP fils du process
-      // vibe) : VCW_RUN_PROFILE / VCW_RUN_SOURCE / VCW_RUN_CHAT — après sanitizedChildEnv() pour
-      // que ces valeurs explicites priment
+      // F6 (S6) + F15 (B12) — env de contexte du run posée au spawn (héritée par le pont MCP fils
+      // du process vibe) : VCW_RUN_PROFILE / VCW_RUN_SOURCE / VCW_RUN_CHAT / VCW_RUN_SESSION /
+      // VCW_RUN_WORKDIR (workdir de la session → cwd des sous-runs vcw_delegate) — via le helper
+      // partagé runContextEnv (vibe-acp.js), après sanitizedChildEnv() pour que ces valeurs
+      // explicites priment
       child = spawn(config.vibeBin, args, {
         env: { ...sanitizedChildEnv(), ...runContextEnv(session, config, opts) },
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -315,6 +317,11 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
     const run = runs.get(runId);
     if (!run) return;
     runs.delete(runId);
+    // B14 — run terminé : annule l'escalade SIGKILL du stop (évite de tuer un pid réutilisé)
+    if (run.stopKiller) {
+      clearTimeout(run.stopKiller);
+      run.stopKiller = null;
+    }
     // M5 — fichiers écrits par vibe dans runsDir/<runId> (export.json…) : 0600 explicite
     lockDownRunDir(path.join(config.runsDir, runId));
     const session = store.getSession(run.sessionId);
@@ -350,7 +357,9 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
     }
   }
 
-  // §5.12 — stop : SIGTERM sur le process fils
+  // §5.12 — stop : SIGTERM sur le process fils, puis escalade SIGKILL après KILL_GRACE_MS
+  // (B14 — même escalade que le timeout §5.11 : un fils qui ignore/attrape SIGTERM devait
+  // pouvoir être tué quand même, sinon le run restait actif indéfiniment)
   function stopSession(session) {
     if (!hasActiveRun(session)) return false;
     const run = runs.get(session.activeRunId);
@@ -358,6 +367,14 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
     try {
       run.child.kill('SIGTERM');
     } catch {}
+    if (run.stopKiller) clearTimeout(run.stopKiller);
+    run.stopKiller = setTimeout(() => {
+      run.stopKiller = null;
+      try {
+        run.child.kill('SIGKILL');
+      } catch {}
+    }, KILL_GRACE_MS);
+    if (typeof run.stopKiller.unref === 'function') run.stopKiller.unref();
     return true;
   }
 

@@ -4,6 +4,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 
 export const RE_SKILL_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/; // nom de skill (dossier ~/.vibe/skills/<name>)
 export const MAX_SKILL_DESC = 1024;
@@ -81,7 +82,9 @@ export function writeSkillFile(skillsDir, { name, description = '', content = ''
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, 'SKILL.md');
   const data = buildSkillMd({ name, description, content: body });
-  const tmp = file + '.tmp-' + process.pid;
+  // B14 — suffixe uuid et non plus process.pid : deux écritures simultanées dans le MÊME
+  // process (appels MCP concurrents) partageaient le même tmp-<pid> → collision/écrasement
+  const tmp = file + '.tmp-' + randomUUID();
   fs.writeFileSync(tmp, data, { mode: 0o600 });
   fs.renameSync(tmp, file);
   try { fs.chmodSync(file, 0o600); } catch { /* best-effort */ }

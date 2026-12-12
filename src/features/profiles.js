@@ -594,7 +594,11 @@ function sessionMemoryHook(ctx) {
     }
     if (!entries.length && session && Array.isArray(session.entries)) entries = session.entries;
     const lastUser = [...entries].reverse().find((e) => e && (e.role === 'user' || e.type === 'user'));
-    const lastAssistant = [...entries].reverse().find((e) => e && (e.role === 'assistant' || e.type === 'assistant' || e.type === 'message'));
+    // B14 — ne garder QUE role/type assistant : en headless, les messages USER ont aussi
+    // type === 'message' (avec role 'user') → l'ancien critère e.type === 'message' pouvait
+    // retenir le message utilisateur comme « dernière réponse » (ex. run arrêté juste après
+    // l'écho du prompt). On ne garde donc que les entrées explicitement assistant.
+    const lastAssistant = [...entries].reverse().find((e) => e && (e.role === 'assistant' || e.type === 'assistant'));
     const txt = (e) => String((e && (e.text || e.content)) || '').replace(/\s+/g, ' ').trim();
     const when = new Date().toISOString().slice(0, 16).replace('T', ' ');
     const line =
@@ -825,4 +829,4 @@ export function register(ctx) {
   }));
 }
 
-export const __test = { vibeAgentToml, existingAgentTools, syncVibe, ensureBundledSkills };
+export const __test = { vibeAgentToml, existingAgentTools, syncVibe, ensureBundledSkills, sessionMemoryHook };
