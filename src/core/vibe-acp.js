@@ -21,6 +21,8 @@ const KILL_GRACE_MS = 5000;
 const DETECT_TIMEOUT_MS = 8000;
 const SUBAGENT_POLL_MS = 2000;
 const NDJSON_MAX = 1024 * 1024; // M14 — plafond du buffer NDJSON en lecture (1 Mo)
+// P2.6 — période du flush différé des entrées streamées, par session (voir createAcpBridge)
+const FLUSH_MS = 1000;
 
 /* ================= Subagents (sessions filles du harness unified) =================
  * Les subagents spawnés (task / tools.agents.spawn) ont leur propre session sous
@@ -382,6 +384,90 @@ export function runContextEnv(session, config, opts = {}) {
 export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
   const runs = new Map(); // runId -> run
 
+  /* ---------- P2.6 — persistance différée (debounce) du streaming ----------
+   * pushEntry met à jour la session EN MÉMOIRE + broadcast SSE immédiatement, mais
+   * l'écriture en base est DIFFÉRÉE : les entrées sont empilées dans un pending par
+   * session (dédup par id, dernier gagne) et écrites via store.upsertEntry à chaque
+   * flush — un flush par session toutes les FLUSH_MS ms, plus un flush final garanti
+   * dans finish(). Plus de saveSession (resync complet du transcript) à chaque chunk.
+   * Les mises à jour de meta (activeRunId, updatedAt, vibeSessionId) passent toujours
+   * par saveSession, mais debouncées aussi (flag meta dans le pending, jamais par chunk).
+   * Conséquence crash (kill -9) : au plus ~FLUSH_MS de texte streamé perdu, et la base
+   * reste intègre (WAL, une tx par entrée). */
+  const pendings = new Map(); // sessionId -> { dirty: Map(key -> { entry, runId }), meta, timer, seq, session }
+
+  function pendingFor(session) {
+    const id = String(session.id);
+    let p = pendings.get(id);
+    if (!p) {
+      p = { dirty: new Map(), meta: false, timer: null, seq: 0, session };
+      pendings.set(id, p);
+    }
+    p.session = session; // objet le plus récent (meta à persister)
+    return p;
+  }
+
+  function scheduleFlush(sessionId) {
+    const p = pendings.get(sessionId);
+    if (!p || p.timer) return;
+    p.timer = setTimeout(() => {
+      p.timer = null;
+      flushSession(sessionId);
+    }, FLUSH_MS);
+    if (typeof p.timer.unref === 'function') p.timer.unref();
+  }
+
+  // Entrée streamée : écrite en base au prochain flush (pas maintenant)
+  function markEntry(session, entry, runId) {
+    const p = pendingFor(session);
+    const key = entry && entry.id != null ? 'id:' + String(entry.id) : 'n:' + (++p.seq);
+    p.dirty.set(key, { entry, runId: runId != null ? String(runId) : null });
+    scheduleFlush(String(session.id));
+  }
+
+  // Meta (activeRunId / updatedAt / vibeSessionId) : saveSession au prochain flush
+  function markMeta(session) {
+    const p = pendingFor(session);
+    p.meta = true;
+    scheduleFlush(String(session.id));
+  }
+
+  // Flush d'une session : toutes les entrées pendantes → store.upsertEntry (une tx par
+  // entrée, dédup par id), puis la meta si pendante → saveSession d'un objet meta-only
+  // (sans la clé entries : pas de resync complet). Appelé par le timer (toutes les
+  // FLUSH_MS ms) et par finish() (flush final garanti).
+  function flushSession(sessionId) {
+    const id = String(sessionId);
+    const p = pendings.get(id);
+    if (!p) return;
+    if (p.timer) {
+      clearTimeout(p.timer);
+      p.timer = null;
+    }
+    const dirty = [...p.dirty.values()];
+    p.dirty.clear();
+    for (const { entry, runId } of dirty) {
+      try {
+        store.upsertEntry(id, entry, { runId });
+      } catch (e) {
+        logger.warn('flush entrée ACP échoué (' + id + '):', String((e && e.message) || e).slice(0, 200));
+      }
+    }
+    if (p.meta) {
+      p.meta = false;
+      const s = p.session || store.getSession(id);
+      if (s) {
+        const { entries, ...meta } = s; // meta-only : saveSession ne resync PAS les entrées
+        try {
+          store.saveSession(meta);
+        } catch (e) {
+          logger.warn('flush meta ACP échoué (' + id + '):', String((e && e.message) || e).slice(0, 200));
+        }
+      }
+    }
+    if (p.dirty.size === 0 && !p.meta && !p.timer) pendings.delete(id);
+  }
+
   // addendum v9 §48.5 (B5) — options de run « façon Hermes » résolues pour chaque run.
   // readSoul lit le SOUL.md du profil de l'agent (readProfileSoul, lecture seule) ;
   // toute erreur → '' (un SOUL illisible ne bloque jamais le run).
@@ -436,14 +522,17 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
     }
   }
 
-  // Pousse/met à jour une entrée du journal (par id) + persiste + broadcast SSE
-  function pushEntry(session, entry) {
+  // Pousse/met à jour une entrée du journal (par id) : mise à jour EN MÉMOIRE + broadcast
+  // SSE immédiats ; l'écriture en base est DIFFÉRÉE (P2.6 : markEntry → flush ≤ 1 s +
+  // flush final dans finish()), via store.upsertEntry — jamais de saveSession par chunk.
+  function pushEntry(session, entry, runId) {
     const arr = session.entries;
     const i = entry.id != null ? arr.findIndex((e) => e && e.id === entry.id) : -1;
     if (i >= 0) arr[i] = entry;
     else arr.push(entry);
     session.updatedAt = new Date().toISOString();
-    store.saveSession(session);
+    markEntry(session, entry, runId);
+    markMeta(session); // updatedAt : persisté au prochain flush (debouncé)
     sse.broadcast(session.id, 'entry', entry);
   }
 
@@ -460,6 +549,10 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
     runs.delete(runId);
     if (run.timer) clearTimeout(run.timer);
     if (run.subTimer) clearInterval(run.subTimer);
+    // P2.6 — flush final garanti : toutes les entrées streamées encore pendantes partent
+    // en base (store.upsertEntry) AVANT la mise à jour de meta, quoi qu'il arrive
+    // (fin normale, stop, erreur, kill du fils…)
+    flushSession(run.sessionId);
     // scan final : les subagents passent à « terminé » côté UI dès la fin du run
     if (run.acpSessionId) {
       const s0 = store.getSession(run.sessionId);
@@ -469,7 +562,9 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
     if (session) {
       session.activeRunId = null;
       session.updatedAt = new Date().toISOString();
-      store.saveSession(session);
+      // meta-only : les entrées viennent d'être flushées, pas de resync complet ici
+      const { entries, ...meta } = session;
+      store.saveSession(meta);
     }
     sse.broadcast(run.sessionId, 'status', {
       runId,
@@ -535,7 +630,7 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
     const imgMeta = Array.isArray(opts.images) && opts.images.length
       ? opts.images.map(({ name, mimeType }) => ({ name, mimeType }))
       : undefined;
-    pushEntry(session, { id: 'user-' + runId, type: 'user', role: 'user', text, ts: Date.now(), ...(imgMeta ? { images: imgMeta } : {}) });
+    pushEntry(session, { id: 'user-' + runId, type: 'user', role: 'user', text, ts: Date.now(), ...(imgMeta ? { images: imgMeta } : {}) }, runId);
 
     let stderrBuf = '';
     let child;
@@ -632,7 +727,7 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
         },
         state: { status: 'error' },
         ts: Date.now(),
-      });
+      }, runId);
     }
 
     // Conversion des notifications session/update → entrées journal (texte cumulé par id)
@@ -647,7 +742,9 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
           const mid = u.messageId || 'msg';
           const next = (acc.get(mid) || '') + (u.content && u.content.text ? u.content.text : '');
           acc.set(mid, next);
-          pushEntry(session, { id: 'acp-msg-' + mid, type: 'assistant', role: 'assistant', text: next, ts: now });
+          // F10 (B7) — id préfixé par le runId : sans messageId du fils, deux runs ne
+          // s'écrasent plus (upsert par id) → « acp-msg-<runId>-<mid> »
+          pushEntry(session, { id: 'acp-msg-' + runId + '-' + mid, type: 'assistant', role: 'assistant', text: next, ts: now }, runId);
           break;
         }
         case 'agent_thought_chunk': {
@@ -656,7 +753,7 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
           const key = 'reasoning';
           const next = (acc.get(key) || '') + (u.content && u.content.text ? u.content.text : '');
           acc.set(key, next);
-          pushEntry(session, { id: 'acp-reasoning-' + runId, type: 'reasoning', reasoning: next, ts: now });
+          pushEntry(session, { id: 'acp-reasoning-' + runId, type: 'reasoning', reasoning: next, ts: now }, runId);
           break;
         }
         case 'tool_call': {
@@ -668,7 +765,7 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
             input: u.rawInput,
             content: u.content,
             ts: now,
-          });
+          }, runId);
           break;
         }
         case 'tool_call_update': {
@@ -686,11 +783,12 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
             content: u.content !== undefined ? u.content : prev.content,
             error: u.status === 'failed' ? String(u.rawOutput || 'failed') : undefined,
             ts: now,
-          });
+          }, runId);
           break;
         }
         case 'plan':
-          pushEntry(session, { id: 'acp-plan', type: 'plan', entries: u.entries || [], ts: now });
+          // F10 (B7) — id préfixé par le runId comme les autres entrées ACP
+          pushEntry(session, { id: 'acp-plan-' + runId, type: 'plan', entries: u.entries || [], ts: now }, runId);
           break;
         case 'usage_update':
         case 'current_mode_update':
@@ -699,7 +797,7 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
         case 'session_info_update':
           break; // métadonnées : pas d'entrée journal
         default:
-          pushEntry(session, { id: 'acp-' + su + '-' + now, type: 'effect', detail: { kind: su, raw: u }, ts: now });
+          pushEntry(session, { id: 'acp-' + su + '-' + runId + '-' + now, type: 'effect', detail: { kind: su, raw: u }, ts: now }, runId);
       }
     }
 
@@ -791,7 +889,9 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
         if (!session.vibeSessionId) {
           session.vibeSessionId = acpSessionId;
           session.updatedAt = new Date().toISOString();
-          store.saveSession(session);
+          // P2.6 — meta debouncée : persistée au prochain flush (markMeta), pas de
+          // saveSession ici ; finish() la persistera de toute façon (flush final)
+          markMeta(session);
         }
 
         // §48.5 — policy résolue du run (session > platformApprovals[source] > défaut)

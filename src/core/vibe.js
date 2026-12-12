@@ -290,7 +290,14 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
       sse.broadcast(session.id, 'error', { runId, message: 'ligne NDJSON invalide reçue de vibe' });
       return;
     }
-    session.entries.push(entry);
+    // P2.6 — chaque ligne NDJSON est écrite directement en base (upsert par id, runId
+    // tagué), sans saveSession par ligne : un kill -9 ne perd aucune ligne reçue.
+    // Le store met aussi à jour la session en mémoire (cache d'identité).
+    try {
+      store.upsertEntry(session.id, entry, { runId });
+    } catch (e) {
+      logger.warn('upsertEntry (headless) échoué:', String((e && e.message) || e).slice(0, 200));
+    }
     if (entry && entry.sessionId) {
       const sid = String(entry.sessionId);
       // M1 — un id de session vibe n'est jamais un chemin : on ne le persiste que s'il
@@ -319,7 +326,10 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
     if (session) {
       session.activeRunId = null;
       session.updatedAt = new Date().toISOString();
-      store.saveSession(session);
+      // P2.6 — meta-only : les entrées ont été écrites ligne à ligne (upsertEntry dans
+      // handleLine), pas de resync complet du transcript ici
+      const { entries, ...meta } = session;
+      store.saveSession(meta);
     }
     sse.broadcast(run.sessionId, 'status', {
       runId,
