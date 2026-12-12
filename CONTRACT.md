@@ -1743,3 +1743,40 @@ Ne rien push. Ne toucher que son périmètre.
 - `node --check` sur chaque fichier modifié ; `env -u LD_LIBRARY_PATH /usr/bin/node --test tests/v9.<bloc>.test.js` → 0 fail ;
   boot serveur réel (style api.v8.test.js) pour les routes ; aucun secret loggué ; nouveaux fichiers data en 0600.
 - Message final (§10) : fichiers, commandes + résultats, écarts, besoins hors périmètre.
+
+---
+
+## 49. Contrat de branche — correctifs de l'audit 2026-12-12 (`feat/persistence-and-audit-fixes`)
+
+Périmètre de la branche : `docs/AUDIT-2026-12-12.md` (commité en tête de branche). Cette section ne décrit que la **phase 1 (sécurité, tâches F1–F8)** ; les phases 2–5 (persistance `state.db`, mémoire façon Hermes, snapshots) seront décrites ici quand elles commenceront.
+
+### 49.1 Règles de travail (contraignantes)
+
+- Zéro dépendance externe. Node cible : `>=22.13` (`node:sqlite` intégré). **Ne jamais lancer de vrai run vibe** : utiliser les faux binaires des tests. Ne jamais toucher aux données réelles (`data/` du dépôt, `~/.vibecodeweb`, `~/.vibe`) : répertoires temporaires uniquement dans les tests.
+- Tests : `env -u LD_LIBRARY_PATH PATH=/usr/bin:/usr/local/bin:/bin HOME=$HOME node --test tests/*.test.js` (le `node` du PATH de la session Vibe est cassé — toujours passer par `/usr/bin/node` avec un env propre). Un **nouveau fichier de test** doit utiliser un port aléatoire dans **17000–17499** avec retry (pattern de `tests/fix-audit.test.js` / `tests/v9.vision.test.js`) pour permettre des runs parallèles ; ne jamais modifier les ports fixes des suites existantes (18923, 18931, 18934, 18941, 18943, 18947…).
+- Un commit par tâche, message préfixé par l'id de tâche (ex. `fix(S1): …`), suivi du bloc standard Mistral Vibe. Ne commiter que ses propres fichiers (ownership ci-dessous).
+- Ne PAS modifier `CONTRACT.md` ni `README.md` dans les tâches (le mainteneur de branche le fait en fin de phase) — sauf `skills/vcw-tools/SKILL.md` qui appartient à F4.
+- Construire les sessions de test via les vrais chemins (`ensureRoom`, `ensureSession`, `POST /api/sessions`), jamais à la main.
+- Après chaque tâche : `node --check` sur chaque fichier modifié + la suite de tests concernée verte.
+
+### 49.2 Ownership des fichiers par vague (évite les conflits entre agents parallèles)
+
+| Vague | Tâche | Fichiers (ownership exclusive) |
+|---|---|---|
+| 1 | F2 (S2) | `src/core/vibe-acp.js`, `tests/fix-S2.test.js` (nouveau) |
+| 1 | F7 (S7) | `src/features/tools.js`, `src/mcp-tools-server.js`, `tests/fix-S7.test.js` (nouveau) |
+| 1 | F8 (B10) | `deploy/nginx-site.conf.example`, `docs/DEPLOY.md` |
+| 2 | F1 (S1) | `src/core/pairing.js`, `src/features/gateway.js`, `tests/v9.pairing.test.js` |
+| 2 | F4 (S4) | `src/core/runopts.js`, `src/mcp-tools-server.js`, `src/features/tools.js`, `skills/vcw-tools/SKILL.md`, `tests/fix-S4.test.js` (nouveau) |
+| 3 | F3 (S3) | `src/features/gateway.js`, `src/features/cron.js`, `src/core/runopts.js`, `tests/v9.runopts.test.js` |
+| 3 | F6 (S6 partiel) | `src/mcp-tools-server.js`, `src/core/vibe.js`, `src/core/vibe-acp.js`, `tests/fix-S6.test.js` (nouveau) |
+| 4 | F5 (S5+S8) | `src/core/httpd.js`, `server.js`, `src/features/mcp.js`, `src/features/gateway.js`, `tests/fix-S5.test.js` (nouveau) |
+
+À l'intérieur d'une vague, les agents travaillent en parallèle sur des fichiers disjoints ; entre deux vagues, un commit + une revue de vérification (agents relecteurs) valident le diff avant de passer à la vague suivante.
+
+### 49.3 Nouveaux contrats introduits par la phase 1 (à documenter en fin de phase)
+
+- `VIBECODEWEB_GATEWAY_ALLOWED_USERS` + `VIBECODEWEB_<PLATFORM>_ALLOWED_USERS` (F1) ; codes de pairing à péremption (1 h) ; `dmOnly:true` = groupes refusés.
+- Préfixe `vcwx_` pour les outils custom de type `command`/`http` exposés au LLM (F4) ; liste explicite d'outils natifs forcés par source.
+- Routes publiques (`opts.public`) : webhook WhatsApp + login ; auth (cookie/Bearer + `X-Requested-With`) AVANT lecture du corps ; `req.rawBody` (Buffer) conservé pour la vérification HMAC WhatsApp (F5).
+- ACP : `session/request_permission` → `cancelled` sauf policy `auto-approve` (F2).
