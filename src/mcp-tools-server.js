@@ -151,6 +151,13 @@ const MEM_CTX = { config: { homeDir: HOME_DIR } };
  *     profile (name) est IGNORÉ et forcé à VCW_RUN_PROFILE ; une ÉCRITURE vers un autre profil →
  *     erreur explicite ; si le run n'a pas de profil actif (VCW_RUN_PROFILE vide) → écriture
  *     refusée (lecture seule) ;
+ *     S6c : sans profil actif, une source NON « web » (gateway/cron/système/équipe…) ne peut plus
+ *     LIRE la mémoire/SOUL d'AUCUN profil non plus — vcw_memory_read / vcw_soul_read /
+ *     vcw_profile_memory → isError explicite (fail-closed, même règle que vcw_memory_search) ;
+ *     ex. le mini-run autotitle (VCW_RUN_SOURCE='system:autotitle', pas de VCW_RUN_PROFILE) dont
+ *     le prompt vient du contenu de la conversation : un expéditeur de room ne doit pas pouvoir
+ *     lire les mémoires de tous les profils. Seule la source « web » (admin) garde l'accès
+ *     complet en lecture sans profil actif ;
  *   - vcw_memory_search : la boucle sur les profils est restreinte à [VCW_RUN_PROFILE] ; sans
  *     profil actif, seule la source « web » (admin) garde l'accès complet — toute autre source
  *     (gateway/cron/système/équipe…) → aucun profil (fail-closed) ;
@@ -240,6 +247,23 @@ function allowedSessionIds(sessions) {
   return ids;
 }
 
+/* S6c — fail-closed des lecteurs mémoire quand le run a un contexte MAIS pas de profil actif :
+ * ex. le mini-run autotitle spawné avec VCW_RUN_SOURCE='system:autotitle' sans VCW_RUN_PROFILE,
+ * dont le prompt est construit depuis le contenu de la conversation → un expéditeur de room
+ * pourrait sinon lire les mémoires de TOUS les profils. Même règle que vcw_memory_search :
+ * HAS_RUN_CTX && source !== 'web' && !RUN_PROFILE → { isError:true, message explicite }.
+ * En source « web » sans profil → accès complet conservé (admin). Renvoie null si la lecture
+ * est autorisée (hors run, ou web, ou profil actif présent). */
+function noActiveProfileReadGuard(tool) {
+  if (HAS_RUN_CTX && !RUN_PROFILE && runSource().kind !== 'web') {
+    return {
+      isError: true,
+      text: `lecture refusée (${tool}) : ce run (source « ${RUN_SOURCE_RAW} ») n'a pas de profil actif (VCW_RUN_PROFILE non défini) — hors source « web », aucun profil n'est lisible (fail-closed, S6c)`,
+    };
+  }
+  return null;
+}
+
 const PROTOCOL_VERSION = '2024-11-05';
 const SERVER_NAME = 'vibecodeweb-tools';
 const SERVER_VERSION = '1.0.0';
@@ -282,10 +306,11 @@ const enabledTools = () => loadTools().filter((t) => t.enabled !== false);
  *   vcw_memory_write accepte un kind? optionnel (memory|user|soul, défaut memory)
  * Aucun secret n'est jamais loggé (stderr uniquement, sans contenu).
  *
- * F6 (audit S6 + S6b) — contexte du run : le serveur pose VCW_RUN_PROFILE / VCW_RUN_SOURCE /
+ * F6 (audit S6 + S6b + S6c) — contexte du run : le serveur pose VCW_RUN_PROFILE / VCW_RUN_SOURCE /
  * VCW_RUN_CHAT au spawn de vibe (héritées par ce pont). En contexte de run, le paramètre
  * profile/name des outils mémoire/SOUL/vcw_profile_memory est forcé à VCW_RUN_PROFILE
- * (écriture vers un autre profil → erreur explicite ; run sans profil → lecture seule),
+ * (écriture vers un autre profil → erreur explicite ; run sans profil → lecture seule et,
+ * hors source « web », lecteurs mémoire/SOUL fail-closed : isError, aucun profil lisible — S6c),
  * vcw_memory_search est restreint au profil actif, vcw_sessions_search/read/fork sont restreints
  * aux sessions de la même source/room (web = accès complet, comportement actuel),
  * vcw_skill_write est refusé hors source « web » (anti-empoisonnement persistant) et
@@ -346,6 +371,10 @@ function nativeSessionsSearch(args) {
 }
 
 function nativeProfileMemory(args) {
+  // S6c — fail-closed : run avec contexte mais SANS profil actif et source non-web → aucun
+  // profil lisible (même règle que vcw_memory_search) ; web sans profil → accès complet (admin)
+  const guard = noActiveProfileReadGuard('vcw_profile_memory');
+  if (guard) return guard;
   let name = String((args && args.name) || '').trim();
   if (!RE_ID.test(name)) return { isError: true, text: 'name invalide (attendu ^[A-Za-z0-9_-]{1,64}$)' };
   // F6 (S6b) — en contexte de run avec un profil actif, le paramètre name est IGNORÉ et forcé
@@ -369,6 +398,10 @@ function nativeProfileMemory(args) {
  * kind ∈ memory|user|soul (défaut memory) → profiles/<name>/memory/MEMORY.md | memory/USER.md | SOUL.md.
  * Réponse : JSON { profile, kind, content }. */
 function nativeMemoryRead(args) {
+  // S6c — fail-closed : run avec contexte mais SANS profil actif et source non-web → aucun
+  // profil lisible (même règle que vcw_memory_search) ; web sans profil → accès complet (admin)
+  const guard = noActiveProfileReadGuard('vcw_memory_read');
+  if (guard) return guard;
   let profile = String((args && args.profile) || '').trim();
   if (!RE_ID.test(profile)) return { isError: true, text: 'profile invalide (attendu ^[A-Za-z0-9_-]{1,64}$)' };
   // F6 (S6) — en contexte de run avec un profil actif, le paramètre profile est IGNORÉ et forcé
@@ -388,6 +421,10 @@ function nativeMemoryRead(args) {
 
 /* vcw_soul_read (v9 §48.1) : lit la persona (SOUL.md) d'un profil → JSON { profile, content }. */
 function nativeSoulRead(args) {
+  // S6c — fail-closed : run avec contexte mais SANS profil actif et source non-web → aucun
+  // profil lisible (même règle que vcw_memory_search) ; web sans profil → accès complet (admin)
+  const guard = noActiveProfileReadGuard('vcw_soul_read');
+  if (guard) return guard;
   let profile = String((args && args.profile) || '').trim();
   if (!RE_ID.test(profile)) return { isError: true, text: 'profile invalide (attendu ^[A-Za-z0-9_-]{1,64}$)' };
   // F6 (S6) — idem : forcé au profil actif du run (jamais le SOUL d'un autre profil)
@@ -1047,7 +1084,7 @@ const NATIVE_TOOLS = [
   },
   {
     name: 'vcw_profile_memory',
-    description: 'Lit la mémoire d\'un profil d\'agent (SOUL.md + memory/MEMORY.md + memory/USER.md sous ~/.vibecodeweb/profiles/<nom>/). En contexte de run, name est forcé au profil actif du run (F6/S6).',
+    description: 'Lit la mémoire d\'un profil d\'agent (SOUL.md + memory/MEMORY.md + memory/USER.md sous ~/.vibecodeweb/profiles/<nom>/). En contexte de run, name est forcé au profil actif du run ; sans profil actif et source non-web → refusé (fail-closed, F6/S6c).',
     inputSchema: { type: 'object', properties: { name: { type: 'string', description: 'nom du profil' } }, required: ['name'] },
     run: nativeProfileMemory,
   },
@@ -1073,7 +1110,7 @@ const NATIVE_TOOLS = [
   },
   {
     name: 'vcw_memory_read',
-    description: 'Lit un document de mémoire d\'un profil (v9 §48.1) : profiles/<profile>/memory/MEMORY.md (kind "memory", défaut), memory/USER.md (kind "user") ou SOUL.md (kind "soul"). Réponse JSON { profile, kind, content }.',
+    description: 'Lit un document de mémoire d\'un profil (v9 §48.1) : profiles/<profile>/memory/MEMORY.md (kind "memory", défaut), memory/USER.md (kind "user") ou SOUL.md (kind "soul"). Réponse JSON { profile, kind, content }. En contexte de run, profile est forcé au profil actif du run ; sans profil actif et source non-web → refusé (fail-closed, F6/S6c).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1086,7 +1123,7 @@ const NATIVE_TOOLS = [
   },
   {
     name: 'vcw_soul_read',
-    description: 'Lit la persona (SOUL.md) d\'un profil (v9 §48.1). Réponse JSON { profile, content }.',
+    description: 'Lit la persona (SOUL.md) d\'un profil (v9 §48.1). Réponse JSON { profile, content }. En contexte de run, profile est forcé au profil actif du run ; sans profil actif et source non-web → refusé (fail-closed, F6/S6c).',
     inputSchema: {
       type: 'object',
       properties: {

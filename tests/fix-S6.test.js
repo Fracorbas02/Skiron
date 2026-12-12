@@ -25,6 +25,14 @@
 //    - vcw_skill_write : refusé quand la source du run n'est pas 'web' (empoisonnement
 //      persistant cross-profils interdit depuis gateway/cron/système ; web admin OK) ;
 //    - vcw_delegate : agent différent de VCW_RUN_PROFILE refusé.
+// 4. S6c (verify-wave7) — les LECTEURS mémoire (vcw_memory_read / vcw_soul_read /
+//    vcw_profile_memory) restaient lisibles cross-profils quand le run a un contexte MAIS pas
+//    de profil actif (ex. autotitle : VCW_RUN_SOURCE='system:autotitle' sans VCW_RUN_PROFILE,
+//    prompt construit depuis le contenu de la conversation → un expéditeur de room pouvait lire
+//    les mémoires de tous les profils). Correctif fail-closed : HAS_RUN_CTX && source !== 'web'
+//    && !RUN_PROFILE → isError explicite (même règle que vcw_memory_search) ; source « web »
+//    sans profil → accès complet conservé (admin) ; run avec profil → forcé à VCW_RUN_PROFILE
+//    (inchangé).
 //
 // Résidu S4 (verify-S4 finding 1) — dans tools/call, les outils NATIFS vcw_* sont résolus AVANT
 // toute résolution custom/alias ; l'alias vcw_<name>→vcwx_<name> est refusé si <name> est un nom
@@ -267,18 +275,101 @@ test('F6 — pont en contexte gateway:telegram:123 + profil neo : mémoire scop�
   assert.ok(stderr.length >= 0);
 });
 
-test('F6 — pont en contexte gateway sans profil actif (VCW_RUN_SOURCE seul) : écriture refusée (lecture seule), lectures OK', async (t) => {
+test('F6/S6c — pont en contexte gateway sans profil actif (VCW_RUN_SOURCE seul) : écriture refusée (lecture seule), lecteurs mémoire fail-closed ; sessions toujours scopées', async (t) => {
   const env = pontEnv(t);
   const { responses } = await mcpSession(env, { VCW_RUN_SOURCE: 'gateway:telegram:123' }, [
     { name: 'vcw_memory_write', args: { profile: 'neo', content: 'x' } },  // 1 → refusée (pas de profil de run)
-    { name: 'vcw_memory_read', args: { profile: 'neo' } },                // 2 → OK (lecture seule)
-    { name: 'vcw_sessions_read', args: { sessionId: 's-tg' } },           // 3 → OK (même room)
+    { name: 'vcw_memory_read', args: { profile: 'neo' } },                // 2 → isError (fail-closed S6c)
+    { name: 'vcw_soul_read', args: { profile: 'neo' } },                  // 3 → isError (fail-closed S6c)
+    { name: 'vcw_profile_memory', args: { name: 'neo' } },                // 4 → isError (fail-closed S6c)
+    { name: 'vcw_sessions_read', args: { sessionId: 's-tg' } },           // 5 → OK (même room)
   ]);
   const r1 = callR(responses, 1);
   assert.equal(r1.isError, true, r1.text);
   assert.match(r1.text, /lecture seule|pas de profil actif/i, r1.text);
-  assert.equal(callR(responses, 2).isError, false);
-  assert.equal(callR(responses, 3).isError, false);
+  for (const i of [2, 3, 4]) {
+    const r = callR(responses, i);
+    assert.equal(r.isError, true, `lecteur mémoire #${i} → isError (fail-closed S6c, source non-web sans profil)`);
+    assert.match(r.text, /pas de profil actif/, `lecteur mémoire #${i} : message explicite`);
+    assert.match(r.text, /fail-closed|S6c/, `lecteur mémoire #${i} : message explicite`);
+    assert.ok(!r.text.includes('# mem neo') && !r.text.includes('soul neo'), `lecteur mémoire #${i} : aucun contenu de profil divulgué`);
+  }
+  assert.equal(callR(responses, 5).isError, false, 'sessions : le scoping room est indépendant (s-tg OK)');
+});
+
+/* ================= S6c (verify-wave7) — lecteurs mémoire fail-closed quand run-ctx SANS profil =================
+ * Le relecteur a prouvé que vcw_memory_read / vcw_soul_read / vcw_profile_memory restaient
+ * lisibles cross-profils quand le run a un contexte MAIS pas de profil actif : ex. le mini-run
+ * autotitle spawné avec VCW_RUN_SOURCE='system:autotitle' sans VCW_RUN_PROFILE, dont le prompt
+ * vient du contenu de la conversation → un expéditeur de room peut lire les mémoires de tous les
+ * profils. Correctif : HAS_RUN_CTX && source !== 'web' && !RUN_PROFILE → isError (fail-closed,
+ * même règle que vcw_memory_search) ; web sans profil → accès complet (admin) ; run avec profil
+ * → forcé à RUN_PROFILE (déjà fait). */
+
+test('S6c — pont spawné comme le mini-run autotitle (VCW_RUN_SOURCE=system:autotitle, SANS VCW_RUN_PROFILE) : les 3 lecteurs mémoire → isError fail-closed', async (t) => {
+  const env = pontEnv(t);
+  const { responses } = await mcpSession(env, { VCW_RUN_SOURCE: 'system:autotitle' }, [
+    { name: 'vcw_memory_read', args: { profile: 'autre' } },     // 1 → isError
+    { name: 'vcw_memory_read', args: { profile: 'neo', kind: 'soul' } }, // 2 → isError
+    { name: 'vcw_soul_read', args: { profile: 'autre' } },       // 3 → isError
+    { name: 'vcw_profile_memory', args: { name: 'autre' } },     // 4 → isError
+    { name: 'vcw_memory_search', args: { q: 'mem' } },           // 5 → aucune occurrence (fail-closed, cohérent)
+  ]);
+  for (const i of [1, 2, 3, 4]) {
+    const r = callR(responses, i);
+    assert.equal(r.isError, true, `lecteur #${i} → isError en run-ctx sans profil, source non-web`);
+    assert.match(r.text, /refusée/, `lecteur #${i} : message explicite`);
+    assert.match(r.text, /pas de profil actif/, `lecteur #${i} : le message explique l'absence de profil actif`);
+    assert.match(r.text, /system:autotitle/, `lecteur #${i} : le message nomme la source du run`);
+    assert.ok(!r.text.includes('# mem autre') && !r.text.includes('soul autre') && !r.text.includes('# mem neo'), `lecteur #${i} : AUCUN contenu de profil divulgué`);
+  }
+  const r5 = callR(responses, 5);
+  assert.equal(r5.isError, false, r5.text);
+  assert.match(r5.text, /Aucune occurrence/, 'memory_search reste fail-closed (aucun profil) — cohérence S6c');
+  assert.ok(!r5.text.includes('[neo/memory') && !r5.text.includes('[autre/memory'), 'aucun hit de profil');
+});
+
+test('S6c — même source system:autotitle AVEC VCW_RUN_PROFILE=neo : les 3 lecteurs → OK, forcés au profil du run', async (t) => {
+  const env = pontEnv(t);
+  const { responses } = await mcpSession(env, { VCW_RUN_SOURCE: 'system:autotitle', VCW_RUN_PROFILE: 'neo' }, [
+    { name: 'vcw_memory_read', args: { profile: 'autre' } },  // 1 → OK, lit neo (paramètre forcé)
+    { name: 'vcw_soul_read', args: { profile: 'autre' } },    // 2 → OK, lit neo
+    { name: 'vcw_profile_memory', args: { name: 'autre' } },  // 3 → OK, lit neo
+  ]);
+  const r1 = callR(responses, 1);
+  assert.equal(r1.isError, false, r1.text);
+  assert.equal(JSON.parse(r1.text).profile, 'neo', 'vcw_memory_read profile=autre → forcé à neo');
+  assert.match(JSON.parse(r1.text).content, /# mem neo/);
+  const r2 = callR(responses, 2);
+  assert.equal(r2.isError, false, r2.text);
+  assert.equal(JSON.parse(r2.text).profile, 'neo', 'vcw_soul_read profile=autre → forcé à neo');
+  assert.match(JSON.parse(r2.text).content, /soul neo/);
+  assert.ok(!JSON.parse(r2.text).content.includes('soul autre'), 'SOUL du profil « autre » jamais lu');
+  const r3 = callR(responses, 3);
+  assert.equal(r3.isError, false, r3.text);
+  assert.match(r3.text, /# Profil neo/, 'vcw_profile_memory name=autre → forcé à neo');
+  assert.ok(!r3.text.includes('# mem autre') && !r3.text.includes('soul autre'), 'contenu du profil « autre » jamais lu');
+});
+
+test('S6c — source web SANS VCW_RUN_PROFILE : les 3 lecteurs → OK, accès complet conservé (admin)', async (t) => {
+  const env = pontEnv(t);
+  const { responses } = await mcpSession(env, { VCW_RUN_SOURCE: 'web' }, [
+    { name: 'vcw_memory_read', args: { profile: 'autre' } },  // 1 → OK (web = admin, accès complet)
+    { name: 'vcw_soul_read', args: { profile: 'autre' } },    // 2 → OK
+    { name: 'vcw_profile_memory', args: { name: 'autre' } },  // 3 → OK
+    { name: 'vcw_memory_read', args: { profile: 'neo' } },    // 4 → OK
+  ]);
+  const r1 = callR(responses, 1);
+  assert.equal(r1.isError, false, 'web sans profil : vcw_memory_read reste autorisé (comportement admin conservé)');
+  assert.equal(JSON.parse(r1.text).profile, 'autre', 'web sans profil : le paramètre profile est respecté (pas de forçage)');
+  assert.match(JSON.parse(r1.text).content, /# mem autre/);
+  const r2 = callR(responses, 2);
+  assert.equal(r2.isError, false, r2.text);
+  assert.match(JSON.parse(r2.text).content, /soul autre/);
+  const r3 = callR(responses, 3);
+  assert.equal(r3.isError, false, r3.text);
+  assert.match(r3.text, /# Profil autre/);
+  assert.equal(callR(responses, 4).isError, false);
 });
 
 test('F6 — pont en contexte cron:job-1 : sessions du même job uniquement', async (t) => {
