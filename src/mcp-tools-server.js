@@ -59,6 +59,18 @@
  *       est refusé (anti écrasement de tools.json) — refus à l'enregistrement (400) ET à
  *       l'exécution (isError, rien exécuté). Les templates SANS placeholder restent en
  *       shell:true (sh -c, écrits par l'admin authentifié uniquement, documenté dans tools/list).
+ *     - audit S7g (relecture de 2105274 : « sort » dans l'allowlist = RCE via
+ *       « sort --compress-program {{c}} {{f}} » forme espace et « sort -o {{o}} {{i}} » écriture
+ *       arbitraire ; check dataDir seulement si le chemin existe ; netguard argv laisse passer
+ *       « http://localhost./x » et « file:/etc/passwd ») : « sort » retiré de SAFE_PROGRAMS (audit
+ *       des autres : tous read-only) ; denylist d'options dangereuses (isDangerousOption) sur tout
+ *       mot du template commençant par « - » (-o/--output, --compress-program, --to-command,
+ *       --exec, -e, -c, -t, … ou tout fragment output/compress/exec/eval/pager/editor/ssh/…) ;
+ *       wordHitsDataDir en LEXICAL sans exigence d'existence (tout mot résolu dans le dataDir,
+ *       même inexistant, est refusé) ; isBlockedUrl bloque tout schéma non http(s) même sans
+ *       « // » (file:/etc/passwd, data:) et retire les points finaux du hostname
+ *       (http://localhost./x). Toutes ces règles vivent dans src/core/shellsafe.js (source unique)
+ *       et s'appliquent telles quelles ici via checkTemplateSafe/buildArgv.
  *   - Réponse tools/call : { result: { content: [{ type:'text', text }], isError? } },
  *     texte tronqué à 20000 car. ; isError:true en cas d'erreur (outil inconnu,
  *     URL invalide, réseau, timeout, exit != 0, HTTP >= 400).
@@ -81,9 +93,10 @@ import { isBlockedIp, safeLookup } from './core/netguard.js'; // SSRF VULN-01 (d
 import { withLockSync } from './core/lock.js'; // M9 — verrou cross-process partagé avec l'API web
 import { readDoc, writeDoc, RE_KIND, MEMORY_KINDS } from './core/memory.js'; // v9 §48.1 — mémoire/persona des profils
 import { writeSkillFile } from './core/skillsmd.js'; // v9 — self-improvement : vcw_skill_write
-// Audit S7d/S7e/S7f — source UNIQUE de la règle shell-safe (checkTemplateSafe + buildArgv + argToString +
+// Audit S7d/S7e/S7f/S7g — source UNIQUE de la règle shell-safe (checkTemplateSafe + buildArgv + argToString +
 // isNegativeNumber + isDangerousProgram + RE_DANGEROUS_PROGRAM + RE_PLACEHOLDER + SAFE_PROGRAMS +
-// isSafeProgram + isBlockedUrl + wordHitsDataDir), partagée avec src/features/tools.js (même règle
+// isSafeProgram + isBlockedUrl + wordHitsDataDir + RE_SCHEME + DANGEROUS_OPTIONS +
+// DANGEROUS_OPTION_FRAGMENTS + isDangerousOption), partagée avec src/features/tools.js (même règle
 // à l'enregistrement et à l'exécution, même motif de placeholder)
 import {
   RE_PLACEHOLDER,
@@ -97,6 +110,10 @@ import {
   isSafeProgram,
   isBlockedUrl,
   wordHitsDataDir,
+  RE_SCHEME,
+  DANGEROUS_OPTIONS,
+  DANGEROUS_OPTION_FRAGMENTS,
+  isDangerousOption,
 } from './core/shellsafe.js';
 
 /* ================= Config ================= */
@@ -1058,12 +1075,17 @@ const COMMAND_RULE_NOTE =
   'substitutions) ; le programme (1er mot) doit être un mot LITTÉRAL appartenant à l’ALLOWLIST des programmes sûrs ' +
   `(${SAFE_PROGRAMS.join(' ')}) : pas de {{param}} dans le 1er mot, pas de chemin (« ./x », « /x »), pas un ` +
   'interpréteur/relanceur ni outil réseau/écriture (sh, awk, sed, python3.14, tclsh8.6, timeout, env, xargs, find, ' +
-  'sudo, sqlite3, git, curl, wget, cp, tar, rsync, ncat, script, flock…) — utilisez un template STATIQUE sans ' +
+  'sudo, sqlite3, git, curl, wget, cp, tar, rsync, ncat, script, flock, sort…) — utilisez un template STATIQUE sans ' +
   'placeholder pour les commandes avancées, ou un outil type:http pour le réseau ; aucun {{param}} dans un mot ' +
-  'clé=valeur (git -c core.pager=…, core.fsmonitor=…, ssh -o …) ; un mot résolu ressemblant à une URL passe le ' +
-  'netguard (file: et schémas non http(s) interdits, IP/host privés ou internes bloqués) ; un mot résolu pointant ' +
-  'dans le DATA_DIR est refusé ; un mot résolu commençant par « - » est refusé (sauf allowDashArgs ou nombre ' +
-  'négatif) ; template fixe sans placeholder → sh -c (réservé à l’admin authentifié)]';
+  'clé=valeur (git -c core.pager=…, core.fsmonitor=…, ssh -o …) ; toute option littérale dangereuse commençant ' +
+  'par « - » est refusée (denylist S7g : -o/--output, --compress-program, --files0-from, --to-command, --exec, ' +
+  '-e, -c, -t, --tempdir, --eval, --pager, --editor, --sshCommand, --fsmonitor, … ou tout fragment ' +
+  'output/compress/to-command/exec/eval/pager/editor/ssh/fsmonitor/files0-from/temp/command) ; un mot résolu ' +
+  'commençant par « schéma: » passe le netguard (tout schéma non http(s) interdit même sans « // » : file:/etc/passwd, ' +
+  'data:… ; points finaux du hostname retirés : http://localhost./x bloqué ; IP/host privés ou internes bloqués) ; ' +
+  'un mot résolu pointant dans le DATA_DIR est refusé (check lexical, même si le fichier n’existe pas encore) ; ' +
+  'un mot résolu commençant par « - » est refusé (sauf allowDashArgs ou nombre négatif) ; template fixe sans ' +
+  'placeholder → sh -c (réservé à l’admin authentifié)]';
 
 // RE_PLACEHOLDER + argToString importés de src/core/shellsafe.js (motif unique partagé avec tools.js)
 
@@ -1113,7 +1135,7 @@ function substShell(template, args, opts) {
   return { shell: true, cmd: tpl, args: [] };
 }
 
-export { substShell, checkTemplateSafe, isNegativeNumber, buildArgv, argToString, isDangerousProgram, RE_DANGEROUS_PROGRAM, SAFE_PROGRAMS, isSafeProgram, isBlockedUrl, wordHitsDataDir };
+export { substShell, checkTemplateSafe, isNegativeNumber, buildArgv, argToString, isDangerousProgram, RE_DANGEROUS_PROGRAM, SAFE_PROGRAMS, isSafeProgram, isBlockedUrl, wordHitsDataDir, RE_SCHEME, DANGEROUS_OPTIONS, DANGEROUS_OPTION_FRAGMENTS, isDangerousOption };
 
 const trunc = (s) => (s.length > MAX_TEXT ? s.slice(0, MAX_TEXT) + `\n…[tronqué à ${MAX_TEXT} car.]` : s);
 

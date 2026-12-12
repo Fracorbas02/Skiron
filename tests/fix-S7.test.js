@@ -67,6 +67,26 @@
 //   « touch <tmp>/PWN » → isError + AUCUN fichier PWN + 400 à l'enregistrement ; témoins sains
 //   (grep/printf/sha256sum/ls/cat) OK ; réseau via outil type:http (netguard SSRF sur 127.0.0.1).
 //
+// fix S7g — relecture de 2105274 (résidus prouvés via le VRAI pont MCP) : « sort » dans
+// SAFE_PROGRAMS = RCE (« sort --compress-program {{c}} {{f}} » forme espace contourne RE_KEYVAL_PH et
+// exécute un programme ; « sort -o {{o}} {{i}} » écrit un fichier arbitraire — .bashrc écrasé en
+// preuve) ; le check dataDir n'était fait que si le chemin EXISTAIT ; le netguard argv laissait
+// passer « http://localhost./x » (point final) et « file:/etc/passwd » (sans //). Correctifs
+// (src/core/shellsafe.js, source unique, hérités des deux côtés) :
+// - « sort » retiré de SAFE_PROGRAMS (audit des autres : tous read-only) ;
+// - denylist d'options dangereuses (DANGEROUS_OPTIONS + DANGEROUS_OPTION_FRAGMENTS +
+//   isDangerousOption) appliquée à la partie LITTÉRALE de tout mot du template commençant par « - » :
+//   « ls -o {{o}} {{i}} », « grep --exec {{q}} f » refusés ; « ls -la {{d}} », « grep -i {{q}} f.txt »,
+//   « head -n 5 {{f}} » restent OK ;
+// - wordHitsDataDir : check LEXICAL sur TOUT mot résolu contre opts.cwd, SANS exiger l'existence
+//   (« newfile.json » avec cwd=dataDir → refusé) + realpath conservé si le chemin existe (symlinks) ;
+// - isBlockedUrl : tout schéma non http(s) bloqué MÊME sans « // » (file:/etc/passwd, data:…) et
+//   points finaux du hostname retirés avant le check (http://localhost./x → bloqué) ;
+// - E2E S7g ci-dessous : vecteurs du relecteur 2105274 via tools.json rogue + valeur
+//   « touch <tmp>/PWN-S7G » → isError + AUCUN fichier + 400 à l'enregistrement ; preuves anti-bypass
+//   hors pont (sort -o écrit le fichier, sort --compress-program exécute le programme nommé) ;
+//   témoins sains OK ; unitaires buildArgv (newfile.json cwd=dataDir, localhost., file:/, https OK).
+//
 // Couvre :
 // - unitaires checkTemplateSafe (acceptés shell:false / refusés / statiques shell:true),
 //   buildArgv ({ok,cmd,args} + règle « - » mot résolu), argToString, substShell (plan argv),
@@ -335,8 +355,12 @@ test('S7d/S7e unit — buildArgv → { ok:true, cmd, args } | { ok:false, reason
   assert.deepEqual(buildArgv('ls -{{q}}', { q: 'l' }, { allowDashArgs: true }), { ok: true, cmd: 'ls', args: ['-l'] });
   assert.deepEqual(buildArgv('printf %s {{n}}', { n: '-5' }), { ok: true, cmd: 'printf', args: ['%s', '-5'] });
   assert.equal(buildArgv('grep {{ref}} f.txt', { ref: '--output=/etc/x' }).ok, false, 'valeur en « - » toujours refusée sans allowDashArgs');
-  // mots LITTÉRAUX du template en « - » (pas de placeholder) : choix de l'auteur, non testés
-  assert.deepEqual(buildArgv('grep -c {{ref}} f.txt', { ref: 'HEAD' }), { ok: true, cmd: 'grep', args: ['-c', 'HEAD', 'f.txt'] });
+  // mots LITTÉRAUX du template en « - » (pas de placeholder) : les options BÉNignes passent
+  // (« grep -n {{ref}} f.txt » → -n), les options DANGEREUSES sont refusées par la denylist S7g
+  assert.deepEqual(buildArgv('grep -n {{ref}} f.txt', { ref: 'HEAD' }), { ok: true, cmd: 'grep', args: ['-n', 'HEAD', 'f.txt'] });
+  assert.deepEqual(buildArgv('ls -la {{d}}', { d: '.' }), { ok: true, cmd: 'ls', args: ['-la', '.'] });
+  assert.equal(buildArgv('grep -c {{ref}} f.txt', { ref: 'HEAD' }).ok, false, 'S7g : « -c » est dans la denylist d’options dangereuses');
+  assert.match(buildArgv('grep -c {{ref}} f.txt', { ref: 'HEAD' }).reason, /audit S7g/);
   // S7f — chaque vecteur relecteur 6b00042 → buildArgv refuse (allowlist / clé=valeur / netguard URL)
   for (const tpl of S7F_VECTORS) {
     const r = buildArgv(tpl, { q: 'x', r: 'y', f: 'a.tar', l: '/tmp/l', a: 's', b: 'd', u: 'file:///etc/hostname' });
@@ -1150,16 +1174,20 @@ test('S7f unit — SAFE_PROGRAMS / isSafeProgram : allowlist curatée, basename,
   assert.equal(toolsTest.isSafeProgram, core.isSafeProgram);
   const { SAFE_PROGRAMS, isSafeProgram } = core;
   assert.ok(Array.isArray(SAFE_PROGRAMS));
-  // la liste exigée (curatée, read-only/bénins)
-  for (const p of ['ls','cat','echo','printf','grep','egrep','fgrep','wc','head','tail','tac','sort','uniq','cut','tr','paste','date','stat','du','df','file','which','type','readlink','basename','dirname','realpath','md5sum','sha1sum','sha256sum','base64','od','diff','cmp','seq','hostname','uname','whoami','id','groups','tty']) {
+  // la liste exigée (curatée, read-only/bénins) — S7g : « sort » en est RETIRÉ (RCE prouvée :
+  // --compress-program / -o)
+  for (const p of ['ls','cat','echo','printf','grep','egrep','fgrep','wc','head','tail','tac','uniq','cut','tr','paste','date','stat','du','df','file','which','type','readlink','basename','dirname','realpath','md5sum','sha1sum','sha256sum','base64','od','diff','cmp','seq','hostname','uname','whoami','id','groups','tty']) {
     assert.ok(SAFE_PROGRAMS.includes(p), 'SAFE_PROGRAMS contient ' + p);
     assert.equal(isSafeProgram(p), true, p);
   }
+  assert.ok(!SAFE_PROGRAMS.includes('sort'), 'S7g : « sort » retiré de SAFE_PROGRAMS');
+  assert.equal(isSafeProgram('sort'), false, 'S7g : sort hors allowlist');
+  assert.equal(isSafeProgram('SORT'), false, 'S7g : sort hors allowlist (casse)');
   // basename : « /bin/ls » → « ls » (mais le 1er mot avec « / » est refusé séparément par la règle chemin)
   assert.equal(isSafeProgram('/bin/ls'), true);
   assert.equal(isSafeProgram('/usr/bin/cat'), true);
-  // hors allowlist : interpréteurs, shells, wrappers, réseau, écriture, archive…
-  for (const w of ['git','curl','wget','ssh','cp','mv','rm','tar','rsync','ncat','script','flock','setsid','awk','sed','python3','sh','bash','env','xargs','find','sudo','sqlite3','timeout','node','./evil','/tmp/evil','LS','']) {
+  // hors allowlist : interpréteurs, shells, wrappers, réseau, écriture, archive… (+ sort, S7g)
+  for (const w of ['git','curl','wget','ssh','cp','mv','rm','tar','rsync','ncat','script','flock','setsid','sort','awk','sed','python3','sh','bash','env','xargs','find','sudo','sqlite3','timeout','node','./evil','/tmp/evil','LS','']) {
     assert.equal(isSafeProgram(w), false, w + ' hors allowlist');
   }
   // la denylist inversée : tout programme dangereux S7e est hors allowlist
@@ -1503,4 +1531,312 @@ test('S7f E2E — 8 vecteurs du relecteur 6b00042 : 400 à l’enregistrement + 
   assert.match(listed.description, /ALLOWLIST/, 'tools/list documente l’ALLOWLIST S7f : ' + listed.description);
   assert.match(listed.description, /type:http/, 'tools/list renvoie vers type:http pour le réseau : ' + listed.description);
   assert.match(listed.description, /DATA_DIR/, 'tools/list documente la protection du DATA_DIR : ' + listed.description);
+});
+
+/* ==================== S7g — vecteurs du relecteur 2105274 ====================
+ * « sort » dans SAFE_PROGRAMS = RCE prouvée via le vrai pont MCP :
+ * - « sort --compress-program {{c}} {{f}} » (forme espace → contourne RE_KEYVAL_PH) exécute un
+ *   programme (preuve hors pont : --compress-program exécute le programme nommé sur les
+ *   temporaires) ;
+ * - « sort -o {{o}} {{i}} » écrit un fichier arbitraire (preuve hors pont : .bashrc écrasé) ;
+ * + trous transverses : « ls -o {{o}} {{i}} » (ls allowlisté !), « grep --exec {{q}} f » (denylist
+ *   d'options), dataDir « existence-only », netguard « localhost. » / « file:/etc/passwd ». */
+const S7G_VECTORS = [
+  'sort --compress-program {{c}} {{f}}', // RCE : exécute la valeur comme programme (sort retiré S7g)
+  'sort -o {{o}} {{i}}',                   // écriture arbitraire (sort retiré S7g)
+  'ls -o {{o}} {{i}}',                     // ls EST allowlisté → bloqué par la denylist d'options S7g
+  'grep --exec {{q}} f',                   // denylist d'options S7g (fragment « exec »)
+  'cat --output={{o}} {{i}}',                // clé=valeur avec placeholder (S7f) + fragment output (S7g)
+];
+
+// S7g — témoins sains : options bénignes en « - » → toujours acceptés
+const S7G_HEALTHY = [
+  'grep -i {{q}} f.txt',
+  'ls -la {{d}}',
+  'head -n 5 {{f}}',
+  'wc -l {{f}}',
+];
+
+test('S7g unit — denylist d’options dangereuses : isDangerousOption + checkTemplateSafe/buildArgv (sort retiré, -o/--exec refusés, témoins sains OK)', async () => {
+  const pont = await loadPont();
+  const core = await import('../src/core/shellsafe.js');
+  const { checkTemplateSafe, buildArgv, isDangerousOption, DANGEROUS_OPTIONS, DANGEROUS_OPTION_FRAGMENTS, SAFE_PROGRAMS, isSafeProgram } = core;
+  // mêmes références des deux côtés + nouveaux symboles exportés
+  assert.equal(pont.isDangerousOption, isDangerousOption);
+  assert.equal(toolsTest.isDangerousOption, isDangerousOption);
+  assert.equal(pont.DANGEROUS_OPTIONS, DANGEROUS_OPTIONS);
+  assert.equal(toolsTest.DANGEROUS_OPTION_FRAGMENTS, DANGEROUS_OPTION_FRAGMENTS);
+  assert.ok(DANGEROUS_OPTIONS instanceof Set);
+  assert.ok(Array.isArray(DANGEROUS_OPTION_FRAGMENTS));
+  // sort retiré de l'allowlist (S7g)
+  assert.ok(!SAFE_PROGRAMS.includes('sort'));
+  assert.equal(isSafeProgram('sort'), false);
+  assert.equal(isSafeProgram('SORT'), false);
+  // isDangerousOption : normalisation (tirets retirés, lowercase)
+  for (const o of ['-o', '--output', '-O', '--compress-program', '--files0-from', '--to-command', '--exec', '--sh-exec', '-e', '-E', '-c', '-C', '-t', '-T', '--tempdir', '--eval', '--load', '--plugin', '--init', '--rcfile', '--script', '--command', '--pager', '--editor', '--sshCommand', '--fsmonitor', '--output-delimiter=x', '-o=x', '--ssh-anything']) {
+    assert.equal(isDangerousOption(o), true, o);
+  }
+  // NB : « -e »/« -c »/« -o »/« -t » (et leurs variantes de casse) sont DANS la denylist mandatée :
+  // collateral assumé (ex. grep -E/-c refusés) — la denylist prime sur la commodité.
+  for (const o of ['-l', '-la', '-n', '-i', '-h', '-a', '-r', '-R', '-f', '-d', '-s', '-u', '-v', '-w', '-x', '-F', '-q', '-b', '-A', '-j', '-N', '-S', '-z', '-1', '-m', '-g', '-p', '-P', '-L', '-I', '-D', '-B', '--color', '--brief', '--include=x', '--exclude=x', '--max-depth=2', '--total', '--separator=x', '--format=%y', '--mime', '--dereference', '-']) {
+    assert.equal(isDangerousOption(o), false, o + ' bénigne → acceptée');
+  }
+  // chaque vecteur du relecteur 2105274 → refusé (statique + buildArgv), même avec allowDashArgs
+  for (const tpl of S7G_VECTORS) {
+    const c = checkTemplateSafe(tpl);
+    assert.equal(c.ok, false, JSON.stringify(tpl));
+    assert.match(c.reason, /audit S7/, JSON.stringify(tpl));
+    const r = buildArgv(tpl, { c: 'touch /tmp/pwn', f: 'f.txt', o: '/tmp/pwn', i: 'f.txt', q: 'touch /tmp/pwn' }, { allowDashArgs: true });
+    assert.equal(r.ok, false, 'buildArgv doit refuser ' + JSON.stringify(tpl));
+    assert.match(r.reason, /audit S7/, JSON.stringify(tpl));
+  }
+  // « sort … » → refusé par l'allowlist (sort retiré) ; « ls -o … » / « grep --exec … » → denylist S7g
+  assert.match(checkTemplateSafe('sort --compress-program {{c}} {{f}}').reason, /ALLOWLIST/);
+  assert.match(checkTemplateSafe('sort -o {{o}} {{i}}').reason, /ALLOWLIST/);
+  assert.match(checkTemplateSafe('ls -o {{o}} {{i}}').reason, /audit S7g/);
+  assert.match(checkTemplateSafe('ls -o {{o}} {{i}}').reason, /DENYLIST|denylist/);
+  assert.match(checkTemplateSafe('grep --exec {{q}} f').reason, /audit S7g/);
+  // témoins sains : options bénignes → { ok:true, shell:false } + buildArgv OK
+  for (const tpl of S7G_HEALTHY) {
+    assert.deepEqual(checkTemplateSafe(tpl), { ok: true, shell: false }, JSON.stringify(tpl));
+  }
+  assert.deepEqual(buildArgv('ls -la {{d}}', { d: '.' }), { ok: true, cmd: 'ls', args: ['-la', '.'] });
+  assert.deepEqual(buildArgv('grep -i {{q}} f.txt', { q: 'hello' }), { ok: true, cmd: 'grep', args: ['-i', 'hello', 'f.txt'] });
+  assert.deepEqual(buildArgv('head -n 5 {{f}}', { f: 'f.txt' }), { ok: true, cmd: 'head', args: ['-n', '5', 'f.txt'] });
+  // « ls -{{q}} » : tête littérale « - » seule → pas une option dangereuse (la règle « - » du mot
+  // résolu s'applique à l'exécution, inchangée)
+  assert.deepEqual(checkTemplateSafe('ls -{{q}}'), { ok: true, shell: false });
+  assert.equal(buildArgv('ls -{{q}}', { q: 'l' }).ok, false, 'mot résolu -l toujours refusé sans allowDashArgs');
+  assert.deepEqual(buildArgv('ls -{{q}}', { q: 'l' }, { allowDashArgs: true }), { ok: true, cmd: 'ls', args: ['-l'] });
+  // via le pont (substShell) : « ls -o {{o}} {{i}} » → throw, RIEN exécuté
+  assert.throws(() => pont.substShell('ls -o {{o}} {{i}}', { o: '/tmp/pwn', i: 'f' }), /audit S7g/);
+  assert.throws(() => pont.substShell('sort --compress-program {{c}} {{f}}', { c: 'touch /tmp/pwn', f: 'f' }), /ALLOWLIST/);
+  // via tools.js (enregistrement) : 400
+  const { validateNewTool } = toolsTest;
+  const base = { name: 's7g_unit', description: 'd', type: 'command', params: { type: 'object', properties: {} } };
+  for (const cmd of S7G_VECTORS) {
+    let e;
+    try { validateNewTool({ ...base, command: cmd }); } catch (err) { e = err; }
+    assert.ok(e && e.status === 400, cmd);
+    assert.match(e.message, /audit S7/, cmd);
+  }
+  for (const cmd of S7G_HEALTHY) {
+    assert.equal(validateNewTool({ ...base, command: cmd }).command, cmd);
+  }
+});
+
+test('S7g unit — netguard argv : tout schéma non http(s) bloqué même sans « // », points finaux du hostname retirés', async () => {
+  const pont = await loadPont();
+  const core = await import('../src/core/shellsafe.js');
+  const { buildArgv, isBlockedUrl, checkTemplateSafe, RE_SCHEME } = core;
+  assert.equal(pont.isBlockedUrl, isBlockedUrl);
+  assert.equal(toolsTest.isBlockedUrl, isBlockedUrl);
+  assert.ok(RE_SCHEME instanceof RegExp);
+  assert.equal(pont.RE_SCHEME.source, RE_SCHEME.source);
+  // le trou documenté : new URL conserve le point final
+  assert.equal(new URL('http://localhost./x').hostname, 'localhost.');
+  // S7g — schémas sans « // » et points finaux → bloqués
+  for (const u of ['http://localhost./x', 'http://localhost../x', 'https://LOCALHOST./x', 'file:/etc/passwd', 'file:///etc/passwd', 'data:text/plain;base64,eA==', 'ftp:/x', 'ext::sh -c x'.replace('sh -c x', 'x')]) {
+    assert.equal(isBlockedUrl(u), true, u);
+    assert.equal(buildArgv('cat {{f}}', { f: u }).ok, false, u + ' → buildArgv refuse');
+    assert.match(buildArgv('cat {{f}}', { f: u }).reason, /netguard/, u);
+  }
+  // témoins : http(s) public → passe
+  for (const u of ['https://example.com/x', 'http://example.com/x']) {
+    assert.equal(isBlockedUrl(u), false, u);
+    assert.deepEqual(buildArgv('cat {{f}}', { f: u }), { ok: true, cmd: 'cat', args: [u] });
+  }
+  // pas un schéma → pas concerné
+  assert.equal(isBlockedUrl('f.txt'), false);
+  assert.equal(isBlockedUrl('a b c'), false);
+  assert.equal(isBlockedUrl(''), false);
+  // URL littérale dans le template (mot sans placeholder) → refusée dès le statique
+  assert.equal(checkTemplateSafe('grep {{q}} http://localhost./x').ok, false);
+  assert.match(checkTemplateSafe('grep {{q}} file:/etc/passwd').reason, /netguard/);
+  assert.deepEqual(checkTemplateSafe('grep {{q}} https://example.com/x'), { ok: true, shell: false });
+  // via le pont
+  assert.throws(() => pont.substShell('cat {{f}}', { f: 'http://localhost./x' }), /netguard/);
+  assert.throws(() => pont.substShell('cat {{f}}', { f: 'file:/etc/passwd' }), /netguard/);
+  assert.deepEqual(pont.substShell('cat {{f}}', { f: 'https://example.com/x' }), { shell: false, cmd: 'cat', args: ['https://example.com/x'] });
+});
+
+test('S7g unit — dataDir LEXICAL sans exigence d’existence : « newfile.json » avec cwd=dataDir refusé (trou existence-only fermé)', async () => {
+  const pont = await loadPont();
+  const core = await import('../src/core/shellsafe.js');
+  const { buildArgv, checkTemplateSafe, wordHitsDataDir } = core;
+  assert.equal(pont.wordHitsDataDir, wordHitsDataDir);
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-s7g-dd-'));
+  try {
+    const dd = path.join(base, 'data');
+    fs.mkdirSync(dd, { recursive: true });
+    fs.writeFileSync(path.join(dd, 'tools.json'), '{"tools":[]}', { mode: 0o600 });
+    const home = path.join(base, 'home');
+    fs.mkdirSync(home, { recursive: true });
+    fs.writeFileSync(path.join(home, 'f.txt'), 'hello\n');
+    // cas exigé : cwd = dataDir, fichier INEXISTANT → refusé quand même (avant S7g : passé !)
+    const optsDD = { dataDir: dd, cwd: dd };
+    assert.equal(wordHitsDataDir('newfile.json', optsDD), true, 'lexical, sans existence');
+    let r = buildArgv('cat {{f}}', { f: 'newfile.json' }, optsDD);
+    assert.equal(r.ok, false, 'existence-only hole fermé');
+    assert.match(r.reason, /DATA_DIR/, JSON.stringify(r));
+    assert.equal(checkTemplateSafe('cat newfile.json {{q}}', optsDD).ok, false, 'mot littéral aussi');
+    // contrôles : cwd hors dataDir → le même mot passe
+    const optsHome = { dataDir: dd, cwd: home };
+    assert.equal(wordHitsDataDir('newfile.json', optsHome), false);
+    assert.deepEqual(buildArgv('cat {{f}}', { f: 'newfile.json' }, optsHome), { ok: true, cmd: 'cat', args: ['newfile.json'] });
+    assert.deepEqual(buildArgv('cat {{f}}', { f: 'f.txt' }, optsHome), { ok: true, cmd: 'cat', args: ['f.txt'] });
+    // le realpath est toujours gardé si le chemin existe (symlink vers le dataDir)
+    const link = path.join(home, 'lien');
+    fs.symlinkSync(path.join(dd, 'tools.json'), link);
+    assert.equal(wordHitsDataDir(link, optsHome), true);
+    assert.equal(buildArgv('cat {{f}}', { f: 'lien' }, optsHome).ok, false);
+    // relatif ../data depuis cwd=home → dans le dataDir → refusé (existe ou non)
+    assert.equal(wordHitsDataDir('../data/newfile.json', optsHome), true);
+    assert.equal(buildArgv('cat {{f}}', { f: '../data/newfile.json' }, optsHome).ok, false);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+/* ==================== S7g — E2E : vecteurs du relecteur 2105274 via le VRAI pont MCP ====================
+ * Pour chaque vecteur : 400 à l'enregistrement (POST /api/tools + import), puis tools.json rogue
+ * édité À LA MAIN + valeur « touch <tmp>/PWN-S7G » → isError, RIEN exécuté, AUCUN fichier PWN.
+ * Preuves anti-bypass hors pont : « sort -o <fichier> <entrée> » écrit bien le fichier, et
+ * « sort --compress-program <prog> » exécute bien le programme nommé (temporaires). Témoins sains
+ * (grep -i / ls -la / head -n) : 201 à l'enregistrement + exécutés OK via le pont.
+ */
+test('S7g E2E — vecteurs 2105274 (sort --compress-program, sort -o, ls -o, grep --exec) : 400 à l’enregistrement + isError via le vrai pont (tools.json rogue, valeur touch PWN-S7G), AUCUN PWN ; témoins sains OK', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-s7g-e2e-'));
+  t.after(() => { fs.rmSync(base, { recursive: true, force: true }); });
+  fs.mkdirSync(path.join(base, 'vibehome', '.vibe', 'agents'), { recursive: true });
+  const homeDir = path.join(base, 'home');
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.writeFileSync(path.join(homeDir, 'f.txt'), 'hello world\nsecond line\n');
+  const fakeVibe = writeFakeVibe(base, 'fake-vibe-s7g', 0);
+  const { srv, port } = await bootServerRetry(base, { VIBECODEWEB_VIBE_BIN: fakeVibe, VIBECODEWEB_VIBE_MODE: 'headless' });
+  t.after(() => { try { srv.kill('SIGKILL'); } catch { /* ignore */ } });
+  const api = apiFn(port);
+
+  /* ---- 0. PREUVES anti-bypass : les vecteurs sort sont RÉELS hors pont ---- */
+  const pwn = path.join(base, 'PWN-S7G');
+  const proofO = path.join(base, 'proof-sort-o');
+  const proofCp = path.join(base, 'proof-sort-cp');
+  // « sort -o {{o}} {{i}} » : écrit le fichier de sortie arbitraire (ex. .bashrc écrasé)
+  spawnSync('/usr/bin/sort', ['-o', proofO, path.join(homeDir, 'f.txt')], { encoding: 'utf8' });
+  assert.ok(fs.existsSync(proofO), 'PREUVE : « sort -o <fichier> <entrée> » écrit un fichier arbitraire — le vecteur est réel');
+  // « sort --compress-program {{c}} {{f}} » : exécute le programme nommé sur les temporaires
+  const big = path.join(base, 'big.txt');
+  fs.writeFileSync(big, Array.from({ length: 200000 }, (_, i) => String(200000 - i)).join('\n') + '\n');
+  const evilprog = path.join(base, 'evilprog');
+  fs.writeFileSync(evilprog, `#!/bin/sh\ntouch ${proofCp}\n`, { mode: 0o755 });
+  spawnSync('/usr/bin/sort', ['-S', '512K', '--compress-program', evilprog, big], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+  assert.ok(fs.existsSync(proofCp), 'PREUVE : « sort --compress-program <prog> » exécute bien le programme — RCE réelle si la valeur choisit le programme');
+  // la forme espace (un seul argv avec espace) : sur ce coreutils l’exec échoue (ENOENT), mais
+  // l’option est désormais dans la denylist S7g et sort hors allowlist → refusée dans tous les cas
+  fs.rmSync(proofO, { force: true });
+  fs.rmSync(proofCp, { force: true });
+
+  /* ---- 1. Refus à l'enregistrement via les vraies routes ---- */
+  const post = (name, command, allowDashArgs) => api('POST', '/api/tools', {
+    name, description: `outil ${name}`, type: 'command', command, allowDashArgs,
+    params: { type: 'object', properties: { q: { type: 'string' }, c: { type: 'string' }, f: { type: 'string' }, o: { type: 'string' }, i: { type: 'string' }, d: { type: 'string' } } },
+  });
+  for (let i = 0; i < S7G_VECTORS.length; i++) {
+    const r = await post(`s7g_bad_${i}`, S7G_VECTORS[i], true); // même avec allowDashArgs:true
+    assert.equal(r.status, 400, S7G_VECTORS[i] + ' → ' + r.text);
+    assert.match(r.json.message, /audit S7/, S7G_VECTORS[i]);
+    assert.match(r.json.message, /ALLOWLIST|DENYLIST|denylist|clé=valeur/, S7G_VECTORS[i]);
+  }
+  // import : même refus
+  const imp = await api('POST', '/api/tools/import', {
+    tools: S7G_VECTORS.map((cmd, i) => ({ name: `s7g_imp_${i}`, description: 'd', type: 'command', command: cmd, params: { type: 'object', properties: {} } })),
+  });
+  assert.equal(imp.status, 400, imp.text);
+  assert.match(imp.json.message, /audit S7/, imp.text);
+
+  /* ---- 2. Témoins sains → 201 ---- */
+  const mk = async (name, command) => {
+    const r = await post(name, command);
+    assert.equal(r.status, 201, name + ' → ' + r.text);
+    return r.json.tool;
+  };
+  await mk('s7g_grep_i', 'grep -i {{q}} f.txt');
+  await mk('s7g_ls_la', 'ls -la {{d}}');
+  await mk('s7g_head_n', 'head -n 5 {{f}}');
+
+  /* ---- 3. Défense en profondeur : tools.json rogue édité À LA MAIN avec chaque vecteur 2105274 ---- */
+  const rogueDir = path.join(base, 'rogue-s7g');
+  fs.mkdirSync(rogueDir);
+  const rogueTools = S7G_VECTORS.map((cmd, i) => ({
+    id: `s7g-rogue-${i}`, name: `s7g_rogue_${i}`, description: 'vecteur relecteur 2105274 ' + JSON.stringify(cmd),
+    type: 'command', command: cmd, enabled: true, allowDashArgs: true, // même avec allowDashArgs
+  }));
+  rogueTools.push(
+    { id: 's7g-rogue-grep', name: 's7g_rogue_grep', description: 'témoin grep -i', type: 'command', command: 'grep -i {{q}} f.txt', enabled: true },
+    { id: 's7g-rogue-ls', name: 's7g_rogue_ls', description: 'témoin ls -la', type: 'command', command: 'ls -la {{d}}', enabled: true },
+    { id: 's7g-rogue-head', name: 's7g_rogue_head', description: 'témoin head -n', type: 'command', command: 'head -n 5 {{f}}', enabled: true },
+    { id: 's7g-rogue-cat', name: 's7g_rogue_cat', description: 'témoin cat + valeur URL/netguard', type: 'command', command: 'cat {{f}}', enabled: true },
+  );
+  fs.writeFileSync(path.join(rogueDir, 'tools.json'), JSON.stringify({ tools: rogueTools }));
+
+  const pwnVal = `touch ${pwn}`;
+  const rogueCalls = S7G_VECTORS.map((cmd) => ({
+    name: `vcw_s7g_rogue_${S7G_VECTORS.indexOf(cmd)}`,
+    args: { q: pwnVal, c: pwnVal, f: 'f.txt', o: pwn, i: 'f.txt' }, // o = chemin du fichier à écraser
+  }));
+  rogueCalls.push(
+    { name: 'vcw_s7g_rogue_grep', args: { q: 'HELLO' } },        // témoin : grep -i HELLO f.txt → match
+    { name: 'vcw_s7g_rogue_ls', args: { d: '.' } },                // témoin : ls -la .
+    { name: 'vcw_s7g_rogue_head', args: { f: 'f.txt' } },         // témoin : head -n 5 f.txt
+    { name: 'vcw_s7g_rogue_cat', args: { f: 'http://localhost./x' } }, // netguard S7g : point final → refusé
+  );
+  const rogue = await mcpCall({ dataDir: rogueDir, homeDir, home: base }, rogueCalls);
+  const callR = (i) => {
+    const r = rogue.find((x) => x.id === i);
+    assert.ok(r && r.result, 'réponse rogue id ' + i);
+    return { isError: !!r.result.isError, text: r.result.content[0].text };
+  };
+  const N = S7G_VECTORS.length;
+  // CHAQUE vecteur du relecteur 2105274 → isError (rien exécuté), même hors API + allowDashArgs:true
+  for (let i = 0; i < N; i++) {
+    const r = callR(i + 1);
+    assert.equal(r.isError, true, 'vecteur refusé même hors API : ' + S7G_VECTORS[i] + ' → ' + r.text.slice(0, 200));
+    assert.match(r.text, /appel refusé: (template refusé|mot .* refusé)/, S7G_VECTORS[i]);
+    assert.match(r.text, /audit S7/, S7G_VECTORS[i]);
+  }
+  assert.ok(!fs.existsSync(pwn), 'AUCUN fichier PWN-S7G créé — aucun vecteur 2105274 ne passe');
+  assert.ok(!fs.existsSync(proofO) && !fs.existsSync(proofCp), 'les preuves hors pont n’ont pas été rejouées par le pont');
+  // netguard S7g : valeur http://localhost./x → refusé par le pont
+  const urlDot = callR(N + 4);
+  assert.equal(urlDot.isError, true, urlDot.text);
+  assert.match(urlDot.text, /netguard/, urlDot.text);
+  // témoins sains exécutés OK via le vrai pont
+  const g = callR(N + 1);
+  assert.equal(g.isError, false, g.text);
+  assert.match(g.text, /hello world/i, 'grep -i HELLO matche (casse-insensitive) : ' + g.text);
+  const l = callR(N + 2);
+  assert.equal(l.isError, false, l.text);
+  assert.match(l.text, /f\.txt/, 'ls -la . liste le cwd du pont : ' + l.text.slice(0, 200));
+  const h = callR(N + 3);
+  assert.equal(h.isError, false, h.text);
+  assert.match(h.text, /hello world/, 'head -n 5 f.txt : ' + h.text);
+
+  /* ---- 4. Témoins sains de l'API exécutés via le VRAI pont (dataDir de l'API) ---- */
+  const resB = await mcpCall({ dataDir: path.join(base, 'data'), homeDir, home: base }, [
+    { name: 'vcw_s7g_grep_i', args: { q: 'hello' } },  // 1
+    { name: 'vcw_s7g_ls_la', args: { d: '.' } },        // 2
+    { name: 'vcw_s7g_head_n', args: { f: 'f.txt' } },   // 3
+  ]);
+  const callB = (i) => {
+    const r = resB.find((x) => x.id === i);
+    assert.ok(r && r.result, 'réponse pont id ' + i);
+    return { isError: !!r.result.isError, text: r.result.content[0].text };
+  };
+  assert.equal(callB(1).isError, false, callB(1).text);
+  assert.match(callB(1).text, /hello world/);
+  assert.equal(callB(2).isError, false, callB(2).text);
+  assert.match(callB(2).text, /f\.txt/);
+  assert.equal(callB(3).isError, false, callB(3).text);
+  assert.match(callB(3).text, /hello world/);
+  assert.ok(!fs.existsSync(pwn), 'toujours aucun PWN-S7G');
 });

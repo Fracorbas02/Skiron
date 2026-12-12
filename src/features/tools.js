@@ -59,6 +59,14 @@
  *     l'enregistrement (400 ici, checkTemplateSafe avec dataDir) ET à l'exécution (buildArgv /
  *     substShell côté pont, isError + rien exécuté) ; les templates SANS placeholder restent en
  *     shell:true (sh -c, écrits par l'admin authentifié uniquement) ;
+ *   - audit S7g (relecture de 2105274 : « sort --compress-program {{c}} {{f}} » exécutait un
+ *     programme, « sort -o {{o}} {{i}} » écrivait un fichier arbitraire ; trou dataDir
+ *     « existence-only » ; netguard « localhost. » / « file:/etc/passwd » passés) : « sort »
+ *     retiré de SAFE_PROGRAMS, denylist d'options dangereuses (isDangerousOption) sur tout mot
+ *     littéral commençant par « - », wordHitsDataDir lexical sans exigence d'existence,
+ *     isBlockedUrl sur tout schéma non http(s) même sans « // » + points finaux du hostname
+ *     retirés — toutes ces règles passent par checkTemplateSafe (source unique
+ *     src/core/shellsafe.js) donc 400 ici automatiquement ;
  *   - champ optionnel `allowDashArgs: boolean` (défaut false) : autorise les valeurs
  *     d'arguments commençant par « - » à l'exécution (refusées sinon, risque d'option
  *     type --output=/chemin) ; les nombres négatifs (-5, -3.14, isNegativeNumber) sont
@@ -77,9 +85,10 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-// Audit S7d/S7e/S7f — source UNIQUE de la règle shell-safe (checkTemplateSafe + isNegativeNumber +
+// Audit S7d/S7e/S7f/S7g — source UNIQUE de la règle shell-safe (checkTemplateSafe + isNegativeNumber +
 // RE_PLACEHOLDER + buildArgv + isDangerousProgram + RE_DANGEROUS_PROGRAM + SAFE_PROGRAMS +
-// isSafeProgram + isBlockedUrl + wordHitsDataDir), partagée avec le pont
+// isSafeProgram + isBlockedUrl + wordHitsDataDir + RE_SCHEME + DANGEROUS_OPTIONS +
+// DANGEROUS_OPTION_FRAGMENTS + isDangerousOption), partagée avec le pont
 // MCP src/mcp-tools-server.js (défense en profondeur : même règle à l'enregistrement et à l'exécution)
 import {
   RE_PLACEHOLDER,
@@ -92,6 +101,10 @@ import {
   isSafeProgram,
   isBlockedUrl,
   wordHitsDataDir,
+  RE_SCHEME,
+  DANGEROUS_OPTIONS,
+  DANGEROUS_OPTION_FRAGMENTS,
+  isDangerousOption,
 } from '../core/shellsafe.js';
 import {
   HttpError,
@@ -382,7 +395,7 @@ function listMcpServers() {
 
 /* ================= register ================= */
 
-export { checkTemplateSafe, isNegativeNumber, RE_PLACEHOLDER, buildArgv, isDangerousProgram, RE_DANGEROUS_PROGRAM, SAFE_PROGRAMS, isSafeProgram, isBlockedUrl, wordHitsDataDir };
+export { checkTemplateSafe, isNegativeNumber, RE_PLACEHOLDER, buildArgv, isDangerousProgram, RE_DANGEROUS_PROGRAM, SAFE_PROGRAMS, isSafeProgram, isBlockedUrl, wordHitsDataDir, RE_SCHEME, DANGEROUS_OPTIONS, DANGEROUS_OPTION_FRAGMENTS, isDangerousOption };
 
 export function register(ctx) {
   const { app } = ctx;
@@ -634,6 +647,10 @@ export const __test = {
   isSafeProgram,
   isBlockedUrl,
   wordHitsDataDir,
+  RE_SCHEME,
+  DANGEROUS_OPTIONS,
+  DANGEROUS_OPTION_FRAGMENTS,
+  isDangerousOption,
   HTTP_METHODS,
   INSTALL_NAME,
   MCP_SERVER_PATH,
