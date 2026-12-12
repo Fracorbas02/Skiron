@@ -52,6 +52,11 @@
  * vient de finir (runSeqBefore = nombre d'entrées de la session avant le run, posé au lancement ;
  * les entrées du run portent le run_id en base) — jamais la réponse d'un run précédent ; aucun
  * texte dans le run → message neutre « run terminé sans réponse ».
+ * B6 strict (résidu) : la livraison (delivery gateway + deliver historique + extraction du contenu)
+ * n'a lieu QUE si une exécution pendante de CETTE session vient d'être finalisée (execRunId non
+ * null) — runId = execRunId sans fallback. Sans exécution pendante (ex. run lancé hors cron sur
+ * une session liée via delivery.sessionId/sessionId) : history/status finalisés, AUCUNE livraison
+ * (sinon le fallback sur job.lastRunId livrerait une 2ᵉ fois la réponse d'un run précédent).
  *
  * Correctif F16 (audit B13) :
  *  - freshSession (défaut true) : chaque exécution tourne dans une NOUVELLE session liée au job
@@ -687,6 +692,8 @@ export function register(ctx) {
         }
         const job = exec ? store.get(exec.jobId) : session.cronJobId ? store.get(session.cronJobId) : null;
         if (!job) return;
+        // B6 (résidu) — le fallback sur job.lastRunId ne sert QUE le bookkeeping (history
+        // ci-dessous) : la livraison, elle, n'utilise QUE execRunId (gate strict plus bas).
         const runId = execRunId || job.lastRunId || null;
         if (exec && execRunId && EXECUTION_STATUSES.includes(state)) {
           pendingExecutions.delete(execRunId);
@@ -704,13 +711,22 @@ export function register(ctx) {
         job.updatedAt = new Date().toISOString();
         try { store.save(job); } catch { /* ignore */ }
         if (state !== 'done' && state !== 'stopped') return;
+        // B6 strict (résidu) — livraison (extraction du contenu + delivery gateway + deliver
+        // historique) UNIQUEMENT si une exécution pendante de CETTE session vient d'être
+        // finalisée (execRunId non null). Sinon le runId ci-dessus retomberait sur
+        // job.lastRunId = run d'un job PRÉCÉDENT et livrerait une nouvelle fois la réponse
+        // d'un ANCIEN run (double livraison, ex. run lancé hors cron sur une session liée au
+        // job via delivery.sessionId/sessionId, sans pendingExecution). execRunId null →
+        // history/status finalisés ci-dessus, AUCUNE livraison.
+        if (!execRunId) return;
         // F9 (B6) — périmètre du run qui vient de finir (posé au lancement : runId + seqBefore) :
         // seules les entrées DU run (run_id en base) sont examinées, jamais la réponse d'un run
         // précédent ; aucun texte assistant dans ce run → message NEUTRE
-        const seqBefore = rt.runSeqBefore.has(runId) ? rt.runSeqBefore.get(runId) : 0;
-        rt.runSeqBefore.delete(runId);
+        // (ici runId === execRunId : run de l'exécution pendante qui vient d'être finalisée)
+        const seqBefore = rt.runSeqBefore.has(execRunId) ? rt.runSeqBefore.get(execRunId) : 0;
+        rt.runSeqBefore.delete(execRunId);
         // P2.10 — transcript lu depuis le store (getEntries/lastEntries), pas session.entries
-        const text = gatewayModule.lastRunAssistantText(ctx, ctx.store, session.id, runId, seqBefore) || 'run terminé sans réponse';
+        const text = gatewayModule.lastRunAssistantText(ctx, ctx.store, session.id, execRunId, seqBefore) || 'run terminé sans réponse';
         const d = job.delivery;
         if (d && d.type === 'gateway') {
           // v9 §48.3 — livraison via sendToPlatform(ctx, platform, chatId, text) importé de ./gateway.js (§48.2)
