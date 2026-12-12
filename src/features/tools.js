@@ -45,6 +45,20 @@
  *     isError côté pont, RIEN exécuté) — plus aucun vecteur de relecture ne passe
  *     (« e\val {{q}} », « $0/$SHELL -c {{q}} », « trap {{q}} DEBUG; … », « source {{q}} »,
  *     « echo {{q}} > {{q}} », « ls | grep {{q}} », « echo "{{q}}" », « sh -c {{q}} », « {{q}} {{r}} » (q=awk → RCE), « awk {{q}} », « python3.14 -c {{q}} », « sqlite3 {{db}} {{q}} », « timeout {{t}} {{c}} », « tclsh8.6 {{q}} », « ./evil {{q}} »…) ;
+ *   - audit S7f (relecture de 6b00042 : 8 RCE résiduelles via le vrai pont MCP — git -c
+ *     core.fsmonitor={{q}} / core.sshCommand / ext::, tar --to-command, script -c, flock/setsid,
+ *     rsync -e, ncat --sh-exec, curl file://, cp vers tools.json) : la denylist de programmes ne
+ *     suffit pas → ALLOWLIST. En mode argv, le 1er mot (programme) doit être un mot LITTÉRAL
+ *     dont la basename est dans SAFE_PROGRAMS (allowlist curatée read-only/bénins : ls cat echo
+ *     printf grep … tty) — tout autre programme refusé (message : template STATIQUE sans
+ *     placeholder pour les commandes avancées, ou outil type:http pour le réseau) ; aucun
+ *     placeholder dans un mot clé=valeur (git -c core.pager={{q}}, ssh -o …) ; tout mot résolu
+ *     ressemblant à une URL passe le netguard (isBlockedUrl → core/netguard.js : file: et schémas
+ *     non http(s) bloqués, IP/host privés ou internes bloqués pour http(s)) ; tout mot résolu
+ *     pointant dans le DATA_DIR refusé (protection de tools.json & co) — appliquées à
+ *     l'enregistrement (400 ici, checkTemplateSafe avec dataDir) ET à l'exécution (buildArgv /
+ *     substShell côté pont, isError + rien exécuté) ; les templates SANS placeholder restent en
+ *     shell:true (sh -c, écrits par l'admin authentifié uniquement) ;
  *   - champ optionnel `allowDashArgs: boolean` (défaut false) : autorise les valeurs
  *     d'arguments commençant par « - » à l'exécution (refusées sinon, risque d'option
  *     type --output=/chemin) ; les nombres négatifs (-5, -3.14, isNegativeNumber) sont
@@ -63,8 +77,9 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-// Audit S7d/S7e — source UNIQUE de la règle shell-safe (checkTemplateSafe + isNegativeNumber +
-// RE_PLACEHOLDER + buildArgv + isDangerousProgram + RE_DANGEROUS_PROGRAM), partagée avec le pont
+// Audit S7d/S7e/S7f — source UNIQUE de la règle shell-safe (checkTemplateSafe + isNegativeNumber +
+// RE_PLACEHOLDER + buildArgv + isDangerousProgram + RE_DANGEROUS_PROGRAM + SAFE_PROGRAMS +
+// isSafeProgram + isBlockedUrl + wordHitsDataDir), partagée avec le pont
 // MCP src/mcp-tools-server.js (défense en profondeur : même règle à l'enregistrement et à l'exécution)
 import {
   RE_PLACEHOLDER,
@@ -73,6 +88,10 @@ import {
   isNegativeNumber,
   buildArgv,
   isDangerousProgram,
+  SAFE_PROGRAMS,
+  isSafeProgram,
+  isBlockedUrl,
+  wordHitsDataDir,
 } from '../core/shellsafe.js';
 import {
   HttpError,
@@ -93,14 +112,16 @@ const RE_TOOL_NAME = /^[a-z][a-z0-9_]{1,63}$/; // §13.4
 // placeholder {{param}} d'un template command — motif UNIQUE de src/core/shellsafe.js
 // (re-exporté sous l'ancien nom pour compatibilité __test)
 const RE_CMD_PLACEHOLDER = RE_PLACEHOLDER;
-// Règle S7d/S7e — DÉLÉGUÉE à src/core/shellsafe.js (checkTemplateSafe importée ci-dessus) :
+// Règle S7d/S7e/S7f — DÉLÉGUÉE à src/core/shellsafe.js (checkTemplateSafe importée ci-dessus) :
 // même fonction pure, même motif de placeholder, appliquée ici à l'enregistrement
-// (validateCommand) ET côté pont MCP à l'exécution (substShell). WHITELIST : un template
-// AVEC placeholder n'est accepté que si, placeholders retirés, il ne reste que des mots
-// simples (lettres, chiffres, _ @ % + = : , . / - et espaces), ET si son premier mot est un
-// mot LITTÉRAL sûr (S7e : pas de placeholder, pas un programme dangereux RE_DANGEROUS_PROGRAM,
-// pas de chemin « ./x »/« /x ») — il sera exécuté en argv SANS shell côté pont, avec la règle
-// « - » testée sur le mot résolu. Template SANS placeholder → accepté tel quel (statique, sh -c).
+// (validateCommand, avec opts.dataDir pour la règle S7f 5) ET côté pont MCP à l'exécution
+// (substShell). WHITELIST : un template AVEC placeholder n'est accepté que si, placeholders
+// retirés, il ne reste que des mots simples (lettres, chiffres, _ @ % + = : , . / - et espaces),
+// ET si son premier mot est un mot LITTÉRAL dont la basename est dans l'ALLOWLIST
+// SAFE_PROGRAMS (S7f), sans chemin (« ./x »/« /x »), ET aucun mot clé=valeur avec placeholder
+// (S7f), ET les mots littéraux URL/dataDir passent (S7f règles 3/5) — il sera exécuté en argv
+// SANS shell côté pont, avec la règle « - » testée sur le mot résolu. Template SANS placeholder
+// → accepté tel quel (statique, sh -c, admin authentifié uniquement).
 
 const TOOL_TYPES = ['http', 'command'];
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']; // whitelist §13.4
@@ -286,19 +307,21 @@ function validateHttpConfig(http) {
   return out;
 }
 
-function validateCommand(command) {
+function validateCommand(command, opts) {
   if (typeof command !== 'string' || !command.trim()) {
-    throw new HttpError(400, 'bad_request', 'command requis (template non vide, ex. "curl ... {{url}}") pour type=command');
+    throw new HttpError(400, 'bad_request', 'command requis (template non vide, ex. "grep {{q}} f.txt") pour type=command');
   }
   if (command.length > MAX_COMMAND) {
     throw new HttpError(400, 'bad_request', `command trop long (> ${MAX_COMMAND} car.)`);
   }
-  // Audit S7d/S7e : règle via checkTemplateSafe du module partagé src/core/shellsafe.js (même
+  // Audit S7d/S7e/S7f : règle via checkTemplateSafe du module partagé src/core/shellsafe.js (même
   // fonction pure et même motif de placeholder que substShell côté pont MCP) — whitelist de
-  // caractères + premier mot littéral sûr (pas de placeholder / programme dangereux / chemin)
-  // + exécution argv sans shell pour les templates avec placeholder — les nouvelles règles
-  // S7e passent par là automatiquement. Voir l'en-tête.
-  const chk = checkTemplateSafe(command);
+  // caractères + premier mot littéral de l'ALLOWLIST SAFE_PROGRAMS (S7f, pas de programme
+  // dangereux ni chemin) + pas de clé=valeur avec placeholder (S7f) + URL/dataDir sur les mots
+  // littéraux (S7f) + exécution argv sans shell pour les templates avec placeholder — les
+  // nouvelles règles passent par là automatiquement. opts.dataDir = dataDir(ctx) pour la
+  // règle S7f 5 (protection du DATA_DIR). Voir l'en-tête.
+  const chk = checkTemplateSafe(command, opts);
   if (!chk.ok) throw new HttpError(400, 'bad_request', chk.reason);
   return command;
 }
@@ -306,8 +329,9 @@ function validateCommand(command) {
 /**
  * Validation d'un payload de tool NEUF (POST / import) :
  * retourne un objet tool normalisé SANS id/createdAt/updatedAt (posés par l'appelant).
+ * opts optionnel : { dataDir } (règle S7f 5 — protection du DATA_DIR à l'enregistrement).
  */
-function validateNewTool(body) {
+function validateNewTool(body, opts) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     throw new HttpError(400, 'bad_request', 'corps JSON objet requis');
   }
@@ -338,7 +362,7 @@ function validateNewTool(body) {
     throw new HttpError(400, 'bad_request', 'enabled doit être un booléen');
   }
   if (tool.type === 'http') tool.http = validateHttpConfig(body.http);
-  else tool.command = validateCommand(body.command);
+  else tool.command = validateCommand(body.command, opts);
   return tool;
 }
 
@@ -358,11 +382,13 @@ function listMcpServers() {
 
 /* ================= register ================= */
 
-export { checkTemplateSafe, isNegativeNumber, RE_PLACEHOLDER, buildArgv, isDangerousProgram, RE_DANGEROUS_PROGRAM };
+export { checkTemplateSafe, isNegativeNumber, RE_PLACEHOLDER, buildArgv, isDangerousProgram, RE_DANGEROUS_PROGRAM, SAFE_PROGRAMS, isSafeProgram, isBlockedUrl, wordHitsDataDir };
 
 export function register(ctx) {
   const { app } = ctx;
   const store = createToolsStore(ctx);
+  // S7f — dataDir transmis à la validation (règle 5 : protection du DATA_DIR à l'enregistrement)
+  const dd = dataDir(ctx);
 
   function getToolOrError(params) {
     const id = params.id;
@@ -399,7 +425,7 @@ export function register(ctx) {
   // POST /api/tools → 201 { tool }
   app.post('/api/tools', wrap(ctx, 'POST', '/api/tools', async (c) => {
     const { res, body, ip } = c;
-    const v = validateNewTool(body);
+    const v = validateNewTool(body, { dataDir: dd });
     if (store.findByName(v.name)) {
       auditCall(ctx, ip, 'tools.create', v.name, 'conflict');
       throw new HttpError(409, 'conflict', `un outil nommé « ${v.name} » existe déjà`);
@@ -465,7 +491,7 @@ export function register(ctx) {
     // validation stricte de TOUT le lot avant toute mutation
     const incoming = body.tools.map((t, i) => {
       try {
-        return validateNewTool(t);
+        return validateNewTool(t, { dataDir: dd });
       } catch (e) {
         if (e instanceof HttpError) throw new HttpError(400, 'bad_request', `tools[${i}]: ${e.message}`);
         throw e;
@@ -560,7 +586,7 @@ export function register(ctx) {
       http: body.http !== undefined ? body.http : existing.http,
       command: body.command !== undefined ? body.command : existing.command,
     };
-    const v = validateNewTool(candidate);
+    const v = validateNewTool(candidate, { dataDir: dd });
     const clash = store.findByName(v.name);
     if (clash && clash.id !== existing.id) {
       auditCall(ctx, ip, 'tools.update', `${existing.id}:${v.name}`, 'conflict');
@@ -604,6 +630,10 @@ export const __test = {
   buildArgv,
   isDangerousProgram,
   RE_DANGEROUS_PROGRAM,
+  SAFE_PROGRAMS,
+  isSafeProgram,
+  isBlockedUrl,
+  wordHitsDataDir,
   HTTP_METHODS,
   INSTALL_NAME,
   MCP_SERVER_PATH,

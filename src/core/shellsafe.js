@@ -1,6 +1,6 @@
 /**
  * src/core/shellsafe.js — sécurité des templates d'outils custom type « command »
- * (audit 2026-12-12, correctifs S7 / S7b / S7c / S7d / S7e). SOURCE UNIQUE, zéro dépendance externe.
+ * (audit 2026-12-12, correctifs S7 / S7b / S7c / S7d / S7e / S7f). SOURCE UNIQUE, zéro dépendance externe.
  *
  * Importé des DEUX côtés pour garantir la même règle partout (même motif de placeholder) :
  * - src/features/tools.js   → validateCommand à l'ENREGISTREMENT (POST/PUT/import → 400 explicite) ;
@@ -38,7 +38,32 @@
  * word.startsWith('-') sur le mot final, pas sur la valeur brute — « ls -{{q}} » avec q=l produisait
  * l'option -l. Un mot résolu commençant par « - » est refusé sauf allowDashArgs ou nombre négatif
  * (isNegativeNumber), et seulement pour les mots contenant un placeholder (les mots littéraux du
- * template restent le choix de l'auteur : « git -c x log {{ref}} » reste accepté).
+ * template restent le choix de l'auteur : « ls -l {{d}} » reste accepté).
+ *
+ * RÈGLE (S7f) — CORRECTION STRUCTURELLE FINALE : la denylist de programmes (RE_DANGEROUS_PROGRAM)
+ * ne suffit pas — la relecture de 6b00042 a prouvé 8 RCE résiduelles via le vrai pont MCP
+ * (git -c core.fsmonitor={{q}} / core.sshCommand / ext::…, tar --to-command, script -c,
+ * flock/setsid, rsync -e, ncat --sh-exec, curl file://, cp vers tools.json). On passe à une
+ * ALLOWLIST. Règles appliquées à un template AVEC placeholder (mode argv, sans shell), à
+ * l'ENREGISTREMENT (tools.js validateCommand → 400) ET à l'exécution (buildArgv/substShell →
+ * { ok:false } → isError, RIEN exécuté) :
+ *   1. le PREMIER mot est un mot LITTÉRAL (pas de placeholder), sans « / » ni « . » initial, et sa
+ *      basename appartient à SAFE_PROGRAMS (allowlist curatée, read-only/bénins) — tout autre
+ *      programme est refusé (message : template STATIQUE sans placeholder pour les commandes
+ *      avancées, ou outil type:http pour le réseau). Export de SAFE_PROGRAMS + isSafeProgram(word) ;
+ *   2. AUCUN placeholder dans un mot de la forme clé=valeur (RE_KEYVAL_PH = /^[A-Za-z0-9_.-]+=.*{{/
+ *      sur chaque mot) → refusé (anti config-exécuteurs : git -c core.pager=…, ssh -o, …) ;
+ *   3. toute valeur résolue (mot après substitution) ressemblant à une URL (RE_URL =
+ *      /^[a-z][a-z0-9+.-]*:\/\//i) passe le NETGUARD existant (import isBlockedIp depuis
+ *      core/netguard.js) : bloque file: et tout schéma non http(s), et pour http(s) bloque les
+ *      IP/host privés ou internes (IP littérale → isBlockedIp, localhost/​.internal/​.local →
+ *      bloqué). Refus si le netguard bloque (isBlockedUrl) ;
+ *   4. règle « - » conservée sur le MOT RÉSOLU (sauf allowDashArgs ou nombre négatif) ;
+ *   5. protection du DATA_DIR : si un mot résolu contient un chemin dont le realpath est DANS le
+ *      dataDir (VIBECODEWEB_DATA_DIR / data/, opts.dataDir) → refusé (anti écrasement de
+ *      tools.json & co par un outil command — wordHitsDataDir) ;
+ *   6. les templates SANS placeholder restent en shell:true (sh -c) — écrits par l'admin
+ *      authentifié uniquement (documenté dans tools/list).
  *
  * buildArgv(tpl, values, opts) → { ok:true, cmd, args } | { ok:false, reason } PUR : rejoue
  * TOUS les checks statiques du mode argv (whitelist + premier mot) puis découpe le template sur
@@ -53,6 +78,15 @@
  *
  * Node >= 20, stdlib uniquement. Voir CONTRACT.md §13.4 / §49.
  */
+
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+// S7f règle 3 — netguard (source UNIQUE core/netguard.js, importée ici comme demandé) : le blocage
+// SSRF (schémas non http(s), IP/host privés ou internes) s'applique aussi aux mots « URL » d'un
+// template argv, y compris les valeurs résolues des placeholders.
+import { isBlockedIp } from './netguard.js';
 
 // placeholder {{param}} d'un template command — motif unique partagé des deux côtés
 export const RE_PLACEHOLDER = /\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g;
@@ -92,6 +126,108 @@ export function isDangerousProgram(word) {
   if (!w) return false;
   const base = w.includes('/') ? w.split('/').pop() : w;
   return RE_DANGEROUS_PROGRAM.test(base);
+}
+
+/* ================= S7f — ALLOWLIST de programmes sûrs (correction structurelle FINALE) =================
+ * La denylist RE_DANGEROUS_PROGRAM ne suffit pas (relecture de 6b00042 : 8 RCE résiduelles via le
+ * vrai pont MCP — git -c core.fsmonitor={{q}}, tar --to-command, script -c, flock/setsid,
+ * rsync -e, ncat --sh-exec, curl file://, cp…). En mode argv, le programme (1er mot) doit appartenir
+ * à cette ALLOWLIST curatée de programmes read-only/bénins : tout autre programme est refusé. */
+export const SAFE_PROGRAMS = [
+  'ls', 'cat', 'echo', 'printf', 'grep', 'egrep', 'fgrep', 'wc', 'head', 'tail', 'tac',
+  'sort', 'uniq', 'cut', 'tr', 'paste', 'date', 'stat', 'du', 'df', 'file', 'which', 'type',
+  'readlink', 'basename', 'dirname', 'realpath', 'md5sum', 'sha1sum', 'sha256sum', 'base64',
+  'od', 'diff', 'cmp', 'seq', 'hostname', 'uname', 'whoami', 'id', 'groups', 'tty',
+];
+const SAFE_PROGRAMS_SET = new Set(SAFE_PROGRAMS);
+
+/** Vrai si la BASENAME du mot appartient à l'ALLOWLIST SAFE_PROGRAMS (S7f). « /bin/ls » → « ls » → vrai. */
+export function isSafeProgram(word) {
+  const w = String(word || '');
+  if (!w) return false;
+  const base = w.includes('/') ? w.split('/').pop() : w;
+  return SAFE_PROGRAMS_SET.has(base);
+}
+
+// S7f règle 2 — un mot de la forme clé=valeur contenant un placeholder est un « config-exécuteur »
+// (git -c core.pager={{q}}, core.fsmonitor={{q}}, ssh -o …) : la valeur serait exécutée COMME COMMANDE.
+export const RE_KEYVAL_PH = /^[A-Za-z0-9_.-]+=.*\{\{/;
+
+// S7f règle 3 — un mot ressemblant à une URL (schéma://…) doit passer le netguard.
+export const RE_URL = /^[a-z][a-z0-9+.-]*:\/\//i;
+
+/**
+ * S7f règle 3 — vrai si le mot ressemble à une URL ET que le netguard (core/netguard.js) la bloque :
+ * schéma non http(s) (file:, ftp:, ext::, gopher:…) → bloqué ; http(s) → l'hôte est un IP littérale
+ * → isBlockedIp (loopback, RFC1918, CGNAT, link-local 169.254.169.254, NAT64, ULA… — la logique
+ * existante, réutilisée telle quelle) ; hôte « localhost »/« *.localhost »/« *.internal »/« *.local »
+ * → bloqué. (Le parser WHATWG normalise les formes d'IP exotiques — 0x7f000001, 2130706433 — en
+ * IPv4 dotted, donc net.isIP les attrape.) Aucun programme de l'ALLOWLIST ne fait de réseau : la
+ * résolution DNS d'un hôte public n'est pas nécessaire ici, le filtre reste une défense en
+ * profondeur synchrone (les outils type:http, eux, passent par safeLookup à la requête).
+ */
+export function isBlockedUrl(word) {
+  const s = String(word || '');
+  if (!RE_URL.test(s)) return false;
+  let u;
+  try {
+    u = new URL(s);
+  } catch {
+    return true; // ressemble à une URL mais illisible → refuser par défaut
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return true; // file:, ftp:, … → refusé
+  let host = u.hostname || '';
+  host = host.replace(/^\[(.*)\]$/, '$1'); // [IPv6] → IPv6
+  if (!host) return true;
+  if (net.isIP(host)) return isBlockedIp(host); // IP littérale → denylist netguard (CWE-918)
+  const h = host.toLowerCase();
+  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.internal') || h.endsWith('.local')) return true;
+  return false; // hôte public : aucun programme allowlisté ne fait de requête réseau
+}
+
+/* ================= S7f règle 5 — protection du DATA_DIR ================= */
+
+const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+/** dataDir effectif : opts.dataDir (pont/tools.js) || VIBECODEWEB_DATA_DIR || <racine>/data. */
+function dataDirOf(opts) {
+  const d = (opts && opts.dataDir) || process.env.VIBECODEWEB_DATA_DIR || path.join(PROJECT_ROOT, 'data');
+  return path.resolve(String(d));
+}
+
+/**
+ * S7f règle 5 — vrai si le mot (résolu) désigne un chemin DANS le dataDir : le mot contient
+ * littéralement le dataDir, ou bien (mot « chemin » : absolu, avec « / », ou en « . ») résolu
+ * contre le cwd fils (opts.cwd) / le cwd du process tombe dans le dataDir (lexicalement, ou via
+ * realpath quand le chemin existe — attrape aussi les symlinks pointant dans le dataDir).
+ * Anti écrasement/écriture de tools.json & co par un outil command (« cp {{a}} {{b}} »…).
+ */
+export function wordHitsDataDir(word, opts) {
+  const w = String(word || '');
+  if (!w) return false;
+  const dd = dataDirOf(opts);
+  let ddReal = dd;
+  try {
+    ddReal = fs.realpathSync(dd);
+  } catch { /* dataDir absent → forme résolue */ }
+  if (w.includes(ddReal) || (dd !== ddReal && w.includes(dd))) return true;
+  const pathLike = path.isAbsolute(w) || w.includes('/') || w.startsWith('.');
+  const bases = [];
+  if (opts && opts.cwd) bases.push(path.resolve(String(opts.cwd)));
+  bases.push(process.cwd());
+  for (const base of bases) {
+    const abs = path.resolve(base, w);
+    // check lexical : réservé aux mots « chemin » (sinon un cwd imbriqué dans le dataDir tout bloquerait)
+    if (pathLike && (abs === ddReal || abs.startsWith(ddReal + path.sep) || abs === dd || abs.startsWith(dd + path.sep))) return true;
+    // check d'existence : tout mot qui EXISTE et dont le realpath est dans le dataDir (symlink compris)
+    try {
+      if (fs.existsSync(abs)) {
+        const real = fs.realpathSync(abs);
+        if (real === ddReal || real.startsWith(ddReal + path.sep)) return true;
+      }
+    } catch { /* ignore */ }
+  }
+  return false;
 }
 
 /**
@@ -144,14 +280,51 @@ function reasonDashWord(word) {
   );
 }
 
+// S7f — messages explicites des nouvelles règles (tous commencent par « template refusé (audit S7f) »
+// ou « mot … refusé (audit S7f) » ; « audit S7f » matche aussi /audit S7/ des tests).
+function reasonNotAllowlisted(first) {
+  return (
+    `template refusé (audit S7f) — le programme « ${String(first).slice(0, 60)} » (1er mot) n'est PAS dans ` +
+    `l'ALLOWLIST des programmes sûrs (${SAFE_PROGRAMS.join(' ')}) : les interpréteur/relanceur (sh, bash, awk, sed, ` +
+    'python3.14, tclsh8.6, timeout, env, xargs, find, sudo, sqlite3…) et les outils réseau/écriture (curl, wget, ' +
+    'ssh, git, cp, tar, rsync, ncat, script, flock…) en sont exclus — utilisez un template STATIQUE sans placeholder ' +
+    'pour les commandes avancées, ou un outil type:http pour le réseau'
+  );
+}
+
+function reasonKeyValPlaceholder(word) {
+  return (
+    `template refusé (audit S7f) — le mot « ${String(word).slice(0, 60)} » est de la forme clé=valeur AVEC un ` +
+    'placeholder : les « config-exécuteurs » (git -c core.pager={{q}}, core.fsmonitor={{q}}, core.sshCommand={{q}}, ' +
+    'ssh -o …, tar --to-command=…) exécuteraient la valeur COMME COMMANDE → refusé'
+  );
+}
+
+function reasonBlockedUrl(word) {
+  return (
+    `mot « ${String(word).slice(0, 80)} » refusé (audit S7f) — URL bloquée par le netguard : schéma non http(s) ` +
+    '(file:, ftp:, ext::…) interdit, ou hôte/IP privé ou interne (127.0.0.1, 169.254.169.254, RFC1918, ::1…) — SSRF'
+  );
+}
+
+function reasonDataDir(word, dd) {
+  return (
+    `mot « ${String(word).slice(0, 80)} » refusé (audit S7f) — chemin dans le DATA_DIR (${String(dd).slice(0, 120)}) : ` +
+    'protection de tools.json & co contre toute écriture/écrasement par un outil command'
+  );
+}
+
 /**
  * Checks STATIQUES du mode argv (template AVEC placeholder), partagés par checkTemplateSafe
- * (enregistrement) et buildArgv (exécution, défense en profondeur) :
- * whitelist de caractères + premier mot littéral (pas de placeholder, pas un programme dangereux,
- * pas un chemin) + aucun mot « programme » dangereux ailleurs dans le template.
+ * (enregistrement, opts.dataDir/cwd optionnels) et buildArgv (exécution, défense en profondeur) :
+ * whitelist de caractères (S7d) + premier mot littéral (S7e : pas de placeholder, pas un chemin)
+ * + S7f règle 1 : la basename du premier mot doit appartenir à l'ALLOWLIST SAFE_PROGRAMS (remplace
+ * la denylist RE_DANGEROUS_PROGRAM, insuffisante) + S7f règle 2 : aucun placeholder dans un mot
+ * clé=valeur + garde-fou sur tous les mots littéraux (programme dangereux) + S7f règles 3/5 sur les
+ * mots LITTÉRAUX (leur valeur résolue est eux-mêmes : URL → netguard, chemin → DATA_DIR).
  * Retourne { ok:true } | { ok:false, reason }.
  */
-function checkArgvStatic(s) {
+function checkArgvStatic(s, opts) {
   // S7d — whitelist de caractères sur le template sans ses placeholders
   const rest = s.replace(RE_PLACEHOLDER, '');
   if (!RE_SIMPLE_CHARS.test(rest)) return { ok: false, reason: REASON_WHITELIST };
@@ -159,13 +332,26 @@ function checkArgvStatic(s) {
   const first = tplWords.length > 0 ? tplWords[0] : '';
   // S7e (a) — AUCUN placeholder dans le PREMIER mot : le programme doit être un mot littéral du template
   if (RE_HAS_PLACEHOLDER.test(first)) return { ok: false, reason: reasonFirstWordPlaceholder(first) };
-  // S7e (b) — premier mot = programme : pas un interpréteur/relanceur (basename, casse-insensitive)
-  if (isDangerousProgram(first)) return { ok: false, reason: reasonDangerousProgram(first) };
   // S7e (c) — premier mot = chemin relatif/absolu (« ./evil », « /tmp/x ») → refusé en mode argv
   if (first.includes('/') || first.startsWith('.')) return { ok: false, reason: reasonProgramPath(first) };
-  // garde-fou sur TOUS les mots (héritage S7d, regex élargie S7e) : « source {{q}} », « . {{q}} »…
+  // S7f règle 1 — ALLOWLIST : la basename du 1er mot doit être un programme sûr (curaté, read-only/bénin).
+  // (Couvre aussi l'ancienne règle S7e (b) : tout programme de RE_DANGEROUS_PROGRAM est hors allowlist.)
+  if (!isSafeProgram(first)) return { ok: false, reason: reasonNotAllowlisted(first) };
+  // S7f règle 2 — AUCUN placeholder dans un mot de la forme clé=valeur (anti config-exécuteurs :
+  // « git -c core.pager={{q}} », « core.fsmonitor={{q}} », « ssh -o X={{q}} », « tar --x={{q}} »…)
+  for (const w of tplWords) {
+    if (RE_KEYVAL_PH.test(w)) return { ok: false, reason: reasonKeyValPlaceholder(w) };
+  }
+  // garde-fou sur TOUS les mots littéraux (héritage S7d/S7e) : « source {{q}} », « . {{q}} »…
   for (const w of rest.split(' ').filter(Boolean)) {
     if (isDangerousProgram(w)) return { ok: false, reason: reasonDangerousProgram(w) };
+  }
+  // S7f règles 3 + 5 sur les mots LITTÉRAUX (sans placeholder) : leur mot résolu est eux-mêmes.
+  // Les mots À placeholder ne sont testés qu'après substitution, dans buildArgv.
+  for (const w of tplWords) {
+    if (RE_HAS_PLACEHOLDER.test(w)) continue;
+    if (RE_URL.test(w) && isBlockedUrl(w)) return { ok: false, reason: reasonBlockedUrl(w) };
+    if (wordHitsDataDir(w, opts)) return { ok: false, reason: reasonDataDir(w, dataDirOf(opts)) };
   }
   return { ok: true };
 }
@@ -173,47 +359,63 @@ function checkArgvStatic(s) {
 /**
  * Fonction pure : { ok:true, shell:boolean } | { ok:false, reason }.
  * - shell:true  → pas de placeholder : commande statique de l'auteur, exécutée via sh -c ;
- * - shell:false → template avec placeholder conforme (whitelist + premier mot littéral sûr,
+ * - shell:false → template avec placeholder conforme (whitelist + premier mot littéral de
+ *   l'ALLOWLIST + pas de clé=valeur avec placeholder + URL/dataDir sur les mots littéraux,
  *   cf. checkArgvStatic) : exécution en argv, SANS shell.
- * Voir l'en-tête du module pour la règle complète (audit S7d + S7e).
+ * opts optionnel : { dataDir, cwd } (règle S7f 5 — protection du DATA_DIR).
+ * Voir l'en-tête du module pour la règle complète (audit S7d + S7e + S7f).
  */
-export function checkTemplateSafe(tpl) {
+export function checkTemplateSafe(tpl, opts) {
   const s = typeof tpl === 'string' ? tpl : String(tpl);
   if (!RE_HAS_PLACEHOLDER.test(s)) {
     // AUCUN placeholder → aucune substitution → commande statique de l'auteur (sh -c comme avant)
     return { ok: true, shell: true };
   }
-  const chk = checkArgvStatic(s);
+  const chk = checkArgvStatic(s, opts);
   if (!chk.ok) return chk;
   return { ok: true, shell: false };
 }
 
 /**
  * Construction PURE de l'argv d'un template avec placeholder (exécution sans shell) :
- * rejoue d'abord TOUS les checks statiques du mode argv (checkArgvStatic) → { ok:false, reason }
- * si le premier mot contient un placeholder, est un programme dangereux ou est un chemin ;
- * sinon découpe le template sur les espaces, remplace chaque placeholder dans chaque mot par la
- * valeur brute (argToString) — le mot entier devient UN SEUL élément d'argv — puis applique la
- * règle « - » au MOT RÉSOLU (word.startsWith('-') sur le mot final, pas sur la valeur brute) pour
- * chaque mot contenant un placeholder : refusé sauf allowDashArgs (opts.allowDashArgs) ou nombre
- * négatif (isNegativeNumber).
+ * rejoue d'abord TOUS les checks statiques du mode argv (checkArgvStatic : whitelist, 1er mot
+ * littéral de l'ALLOWLIST SAFE_PROGRAMS, pas de clé=valeur avec placeholder, URL/dataDir sur les
+ * mots littéraux) → { ok:false, reason } ; sinon découpe le template sur les espaces, remplace
+ * chaque placeholder dans chaque mot par la valeur brute (argToString) — le mot entier devient UN
+ * SEUL élément d'argv — puis applique sur chaque MOT RÉSOLU :
+ *   - S7e règle « - » (word.startsWith('-') sur le mot final, pas sur la valeur brute), seulement
+ *     pour les mots contenant un placeholder : refusé sauf allowDashArgs ou nombre négatif ;
+ *   - S7f règle 3 : un mot résolu ressemblant à une URL (RE_URL) doit passer le netguard
+ *     (isBlockedUrl → isBlockedIp de core/netguard.js) ;
+ *   - S7f règle 5 : un mot résolu pointant dans le DATA_DIR (wordHitsDataDir) → refusé.
+ * opts : { allowDashArgs, dataDir, cwd }.
  * Retourne { ok:true, cmd, args } (cmd = premier mot, args = les suivants) | { ok:false, reason }.
  */
 export function buildArgv(tpl, values, opts) {
   const allowDashArgs = !!(opts && opts.allowDashArgs);
   const s = typeof tpl === 'string' ? tpl : String(tpl);
-  const chk = checkArgvStatic(s);
+  const chk = checkArgvStatic(s, opts);
   if (!chk.ok) return { ok: false, reason: chk.reason };
   const words = s.split(' ').filter((w) => w.length > 0);
   const argv = words.map((w) => w.replace(RE_PLACEHOLDER, (m, key) => argToString(values, key)));
-  // S7e — règle « - » sur le MOT RÉSOLU (pas la valeur brute) : « ls -{{q}} » avec q=l → « -l »
-  // = option → refusé. Seuls les mots contenant un placeholder sont testés (les mots littéraux
-  // du template sont le choix de l'auteur : « git -c x log {{ref}} » passe).
   for (let i = 0; i < words.length; i++) {
-    if (!RE_HAS_PLACEHOLDER.test(words[i])) continue;
+    const hadPh = RE_HAS_PLACEHOLDER.test(words[i]);
     const w = argv[i];
-    if (w.startsWith('-') && !isNegativeNumber(w) && !allowDashArgs) {
+    // S7e — règle « - » sur le MOT RÉSOLU (pas la valeur brute) : « ls -{{q}} » avec q=l → « -l »
+    // = option → refusé. Seuls les mots contenant un placeholder sont testés (les mots littéraux
+    // du template sont le choix de l'auteur : « grep -c {{q}} f » passe).
+    if (hadPh && w.startsWith('-') && !isNegativeNumber(w) && !allowDashArgs) {
       return { ok: false, reason: reasonDashWord(w) };
+    }
+    // S7f règle 3 — tout mot RÉSOLU ressemblant à une URL passe le netguard (file:, schémas non
+    // http(s), IP/host privés ou internes → refusé). Ex. « curl -s {{u}} » n'existe plus (règle 1),
+    // mais « cat {{f}} » avec f=file:///etc/passwd ou « grep {{q}} http://169.254.169.254/x » aussi.
+    if (RE_URL.test(w) && isBlockedUrl(w)) {
+      return { ok: false, reason: reasonBlockedUrl(w) };
+    }
+    // S7f règle 5 — protection du DATA_DIR (tools.json & co) contre toute écriture par un outil command
+    if (wordHitsDataDir(w, opts)) {
+      return { ok: false, reason: reasonDataDir(w, dataDirOf(opts)) };
     }
   }
   return { ok: true, cmd: argv.length > 0 ? argv[0] : '', args: argv.slice(1) };

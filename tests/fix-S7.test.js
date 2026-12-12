@@ -1,4 +1,4 @@
-// tests/fix-S7.test.js — correctif faille S7 (audit 2026-12-12, tâche F7) : S7 → S7b → S7c → S7d → S7e.
+// tests/fix-S7.test.js — correctif faille S7 (audit 2026-12-12, tâche F7) : S7 → S7b → S7c → S7d → S7e → S7f.
 //
 // Historique : S7 (placeholder collé à un guillemet) était bypassé par un ESPACE (S7b), puis la
 // blacklist S7c (guillemets/backtick/$( /${ /arithmétique/heredoc/interpréteurs) a été prouvée
@@ -41,6 +41,31 @@
 //   PERL5OPT, PERL5LIB, NODE_OPTIONS et ÉPINGLE PATH=/usr/local/bin:/usr/bin:/bin
 //   (sauf VIBECODEWEB_CHILD_PATH explicite) — anti PATH hijack ;
 // - validateCommand (tools.js) hérite des nouvelles règles via checkTemplateSafe → 400.
+//
+// fix S7f — CORRECTION STRUCTURELLE FINALE (relecture de 6b00042 : 8 RCE résiduelles prouvées via
+// le VRAI pont MCP — git -c core.fsmonitor={{q}} / core.sshCommand / ext::, tar --to-command,
+// script -c, flock/setsid, rsync -e, ncat --sh-exec, curl file:// (netguard non appliqué aux
+// outils command), cp (écriture arbitraire vers tools.json puis sh -c statique)) : la denylist de
+// programmes ne suffit pas → ALLOWLIST (src/core/shellsafe.js) :
+// - SAFE_PROGRAMS + isSafeProgram(word) : en mode argv, le 1er mot doit être un mot LITTÉRAL dont
+//   la basename est dans l'allowlist (ls cat echo printf grep egrep fgrep wc head tail tac sort
+//   uniq cut tr paste date stat du df file which type readlink basename dirname realpath md5sum
+//   sha1sum sha256sum base64 od diff cmp seq hostname uname whoami id groups tty) — tout autre
+//   programme refusé (message : template STATIQUE sans placeholder pour les commandes avancées,
+//   ou outil type:http pour le réseau) ;
+// - aucun placeholder dans un mot clé=valeur (RE_KEYVAL_PH) → refusé (anti config-exécuteurs) ;
+// - tout mot RÉSOLU ressemblant à une URL (RE_URL) passe le netguard (isBlockedUrl → isBlockedIp
+//   de core/netguard.js) : file: et schémas non http(s) bloqués, IP/host privés ou internes bloqués ;
+// - règle « - » conservée sur le mot résolu ;
+// - protection du DATA_DIR (wordHitsDataDir) : un mot résolu dont le realpath est DANS le dataDir
+//   (VIBECODEWEB_DATA_DIR / data/) → refusé ;
+// - templates SANS placeholder → toujours shell:true (sh -c, admin authentifié), documenté dans
+//   tools/list ;
+// - règles appliquées à l'ENREGISTREMENT (validateCommand → 400, avec dataDir) ET à l'EXECUTION
+//   (buildArgv/substShell → isError, RIEN exécuté) ;
+// - E2E S7f ci-dessous : chaque vecteur du relecteur 6b00042 via tools.json rogue + valeur
+//   « touch <tmp>/PWN » → isError + AUCUN fichier PWN + 400 à l'enregistrement ; témoins sains
+//   (grep/printf/sha256sum/ls/cat) OK ; réseau via outil type:http (netguard SSRF sur 127.0.0.1).
 //
 // Couvre :
 // - unitaires checkTemplateSafe (acceptés shell:false / refusés / statiques shell:true),
@@ -145,19 +170,57 @@ const S7E_VECTORS = [
   '. {{q}}',                       // builtin « . » (héritage, aussi chemin « . »)
 ];
 
+// S7f — vecteurs prouvés par la relecture de 6b00042 (8 RCE résiduelles via le VRAI pont MCP).
+// La denylist de programmes (S7e) ne suffisait pas : git/tar/script/flock/rsync/ncat/curl/cp
+// contournent via des options « config-exécuteurs » ou de l'exécution de commande interne.
+// Tous refusés par l'ALLOWLIST S7f (règle 1) et/ou la règle clé=valeur (règle 2) et/ou le
+// netguard URL (règle 3, pour l'URL littérale interne).
+const S7F_VECTORS = [
+  'git -c core.pager={{q}} status',             // config-exécuteur git (pager exécuté)
+  'git -C {{r}} -c core.fsmonitor={{q}} status', // fsmonitor exécuté par git status
+  'git -c core.sshCommand={{q}} clone x',       // sshCommand exécuté par git clone/fetch
+  'git clone ext::{{q}}',                       // transport ext:: (commande exécutée)
+  'tar -xf {{f}} --to-command {{q}}',           // tar exécute la valeur pour chaque membre
+  'script -c {{q}} {{f}}',                      // script -c exécute la valeur (pty)
+  'flock {{l}} {{q}}',                          // flock exécute la valeur (lock puis commande)
+  'setsid {{q}}',                               // setsid exécute la valeur
+  'rsync -e {{q}} a b',                         // rsync -e : shell distant exécuté
+  'ncat --sh-exec {{q}}',                       // ncat --sh-exec : valeur exécutée par sh
+  'curl -s {{u}}',                              // u=file:///etc/hostname → lecture locale (netguard non appliqué avant S7f)
+  'cp {{a}} {{b}}',                             // écriture arbitraire (chaîne vers tools.json)
+  '{{q}} {{r}}',                                // (A) S7e : la valeur choisit le programme
+  'grep {{q}} http://169.254.169.254/x',        // URL littérale interne → netguard (règle 3)
+];
+
 // templates AVEC placeholder acceptés → { ok:true, shell:false } (exécution argv sans shell)
 const ACCEPTED_WITH_PH = [
   'grep {{q}} f.txt',
-  'curl -s https://x.test/{{q}}',
   'printf %s {{a}}',
+  'sha256sum {{f}}',
+  'ls {{d}}',
+  'cat {{f}}',
+  'wc -l {{f}}',                   // « -l » littéral (pas un placeholder) : ok
   'echo pre{{q}}',                 // placeholder collé APRÈS le 1er mot : ok (pas le programme)
-  'git log {{ref}} -- {{path}}',
-  'git -c x log {{ref}}',           // « -c » littéral (pas un placeholder) : ok
   'echo {{a}} {{b}}',
   'cat flash.txt {{q}}',           // « flash » ne doit pas déclencher le mot « sh »
   'echo {{ q }}',                  // espaces internes au placeholder
   'ls -{{q}}',                     // template accepté à l'enregistrement ; la règle « - » se
                                    // joue à l'exécution sur le MOT RÉSOLU (q=l → -l refusé)
+  'grep {{q}} https://example.com/x', // URL littérale PUBLIQUE : passe le netguard (règle 3)
+];
+
+// S7f — templates AVEC placeholder REFUSÉS par l'ALLOWLIST (1er mot hors SAFE_PROGRAMS) ou la
+// règle clé=valeur — anciennement acceptés par S7e (curl/git n'étaient pas dans la denylist).
+const S7F_REFUSED_WITH_PH = [
+  'curl -s https://x.test/{{q}}',   // curl hors allowlist → réseau = outil type:http
+  'git log {{ref}} -- {{path}}',    // git hors allowlist
+  'git -c x log {{ref}}',           // git hors allowlist (« -c x » littéral ne sauve pas)
+  'wget {{u}}',
+  'ssh {{h}}',
+  'tar -cf {{f}} x',
+  'cp {{a}} {{b}}',
+  'cat core.pager={{q}}',           // règle 2 : clé=valeur avec placeholder (cat est allowlisté)
+  'stat --format={{q}} {{f}}',      // règle 2 : « --format={{q}} » est clé=valeur avec placeholder
 ];
 
 // templates SANS placeholder → { ok:true, shell:true } (commande statique de l'auteur, sh -c)
@@ -203,7 +266,7 @@ test('S7d unit — checkTemplateSafe : whitelist de caractères + flag shell (ac
     assert.match(chk.reason, /template refusé/, JSON.stringify(tpl));
     assert.match(chk.reason, /audit S7/, JSON.stringify(tpl));
     assert.match(chk.reason, /seuls des mots simples sont autorisés|interpréteur/, JSON.stringify(tpl));
-    assert.match(chk.reason, /pas de pipes, redirections, quotes, substitutions|COMME SCRIPT/, JSON.stringify(tpl));
+    assert.match(chk.reason, /pas de pipes, redirections, quotes, substitutions|COMME SCRIPT|ALLOWLIST/, JSON.stringify(tpl));
     assert.deepEqual(checkTools(tpl), chk, 'divergence tools.js vs pont pour ' + JSON.stringify(tpl));
   }
 
@@ -265,15 +328,28 @@ test('S7d/S7e unit — buildArgv → { ok:true, cmd, args } | { ok:false, reason
 
   // S7e — règle « - » sur le MOT RÉSOLU (pas la valeur brute) :
   // « ls -{{q}} » avec q=l → mot résolu « -l » → refusé ; avec q='x' → « -x » refusé aussi ;
-  // allowDashArgs → accepté ; q nombre négatif dans « calc {{n}} » → accepté
+  // allowDashArgs → accepté ; q nombre négatif dans « printf %s {{n}} » → accepté
   assert.match(buildArgv('ls -{{q}}', { q: 'l' }).reason, /mot RÉSOLU commence par « - »/);
   assert.match(buildArgv('ls -{{q}}', { q: 'l' }).reason, /allowDashArgs/);
   assert.equal(buildArgv('ls -{{q}}', { q: 'l' }).ok, false);
   assert.deepEqual(buildArgv('ls -{{q}}', { q: 'l' }, { allowDashArgs: true }), { ok: true, cmd: 'ls', args: ['-l'] });
-  assert.deepEqual(buildArgv('calc {{n}}', { n: '-5' }), { ok: true, cmd: 'calc', args: ['-5'] });
-  assert.equal(buildArgv('git log {{ref}}', { ref: '--output=/etc/x' }).ok, false, 'valeur en « - » toujours refusée sans allowDashArgs');
+  assert.deepEqual(buildArgv('printf %s {{n}}', { n: '-5' }), { ok: true, cmd: 'printf', args: ['%s', '-5'] });
+  assert.equal(buildArgv('grep {{ref}} f.txt', { ref: '--output=/etc/x' }).ok, false, 'valeur en « - » toujours refusée sans allowDashArgs');
   // mots LITTÉRAUX du template en « - » (pas de placeholder) : choix de l'auteur, non testés
-  assert.deepEqual(buildArgv('git -c x log {{ref}}', { ref: 'HEAD' }), { ok: true, cmd: 'git', args: ['-c', 'x', 'log', 'HEAD'] });
+  assert.deepEqual(buildArgv('grep -c {{ref}} f.txt', { ref: 'HEAD' }), { ok: true, cmd: 'grep', args: ['-c', 'HEAD', 'f.txt'] });
+  // S7f — chaque vecteur relecteur 6b00042 → buildArgv refuse (allowlist / clé=valeur / netguard URL)
+  for (const tpl of S7F_VECTORS) {
+    const r = buildArgv(tpl, { q: 'x', r: 'y', f: 'a.tar', l: '/tmp/l', a: 's', b: 'd', u: 'file:///etc/hostname' });
+    assert.equal(r.ok, false, 'buildArgv doit refuser ' + JSON.stringify(tpl));
+    assert.match(r.reason, /template refusé|mot .* refusé/, JSON.stringify(tpl));
+    assert.match(r.reason, /audit S7/, JSON.stringify(tpl));
+  }
+  for (const tpl of S7F_REFUSED_WITH_PH) {
+    const r = buildArgv(tpl, { q: 'x', ref: 'HEAD', path: 'p', a: '1', b: '2', u: 'https://x.test/', h: 'h', f: 'f' });
+    assert.equal(r.ok, false, 'buildArgv doit refuser ' + JSON.stringify(tpl));
+    assert.match(r.reason, /audit S7f/, JSON.stringify(tpl));
+    assert.match(r.reason, /ALLOWLIST|clé=valeur/, JSON.stringify(tpl));
+  }
 });
 
 /* ==================== S7d — substShell : plan { shell, cmd, args }, règle « - », garde-fou ==================== */
@@ -304,19 +380,19 @@ test('S7d unit — substShell conserve la règle « - » sur les valeurs en mode
   assert.equal(isNegTools, isNegativeNumber, 'même isNegativeNumber des deux côtés');
 
   // refus sans allowDashArgs (risque d'option : --output=/etc/x)
-  assert.throws(() => substShell('git log {{ref}}', { ref: '--output=/etc/x' }), /commence par « - »/);
-  assert.throws(() => substShell('git log {{ref}}', { ref: '--output=/etc/x' }), /allowDashArgs/);
-  assert.throws(() => substShell('cmd {{a}}', { a: '-n 5' }), /allowDashArgs/);
-  assert.throws(() => substShell('cmd {{a}}', { a: '-' }), /allowDashArgs/);
-  assert.throws(() => substShell('cmd {{a}}', { a: '- 5' }), /allowDashArgs/);
-  assert.throws(() => substShell('cmd {{a}}', { a: '-5x' }), /commence par « - »/);
+  assert.throws(() => substShell('grep {{ref}} f.txt', { ref: '--output=/etc/x' }), /commence par « - »/);
+  assert.throws(() => substShell('grep {{ref}} f.txt', { ref: '--output=/etc/x' }), /allowDashArgs/);
+  assert.throws(() => substShell('echo {{a}}', { a: '-n 5' }), /allowDashArgs/);
+  assert.throws(() => substShell('echo {{a}}', { a: '-' }), /allowDashArgs/);
+  assert.throws(() => substShell('echo {{a}}', { a: '- 5' }), /allowDashArgs/);
+  assert.throws(() => substShell('echo {{a}}', { a: '-5x' }), /commence par « - »/);
   // acceptée si l'outil déclare allowDashArgs: true (valeur passée telle quelle en argv)
-  assert.deepEqual(substShell('git log {{ref}}', { ref: '--output=/etc/x' }, { allowDashArgs: true }), { shell: false, cmd: 'git', args: ['log', '--output=/etc/x'] });
+  assert.deepEqual(substShell('grep {{ref}} f.txt', { ref: '--output=/etc/x' }, { allowDashArgs: true }), { shell: false, cmd: 'grep', args: ['--output=/etc/x', 'f.txt'] });
   // nombres négatifs acceptés SANS allowDashArgs (pas des options)
-  assert.deepEqual(substShell('calc {{n}}', { n: '-5' }), { shell: false, cmd: 'calc', args: ['-5'] });
-  assert.deepEqual(substShell('calc {{n}}', { n: -5 }), { shell: false, cmd: 'calc', args: ['-5'] });
-  assert.deepEqual(substShell('calc {{n}}', { n: '-3.14' }), { shell: false, cmd: 'calc', args: ['-3.14'] });
-  assert.deepEqual(substShell('calc {{n}}', { n: '-1e3' }), { shell: false, cmd: 'calc', args: ['-1e3'] });
+  assert.deepEqual(substShell('printf %s {{n}}', { n: '-5' }), { shell: false, cmd: 'printf', args: ['%s', '-5'] });
+  assert.deepEqual(substShell('printf %s {{n}}', { n: -5 }), { shell: false, cmd: 'printf', args: ['%s', '-5'] });
+  assert.deepEqual(substShell('printf %s {{n}}', { n: '-3.14' }), { shell: false, cmd: 'printf', args: ['%s', '-3.14'] });
+  assert.deepEqual(substShell('printf %s {{n}}', { n: '-1e3' }), { shell: false, cmd: 'printf', args: ['%s', '-1e3'] });
   // isNegativeNumber : -5/-3.14/-1e3 oui ; -5x/--output=/x/-/5 non
   for (const v of ['-5', '-3.14', '-1e3', '-1E+5', '-42']) assert.equal(isNegativeNumber(v), true, v);
   for (const v of ['-5x', '--output=/x', '-', '- 5', '-x', '5', '-.5', 'abc']) assert.equal(isNegativeNumber(v), false, v);
@@ -418,7 +494,15 @@ test('S7d unit — validateNewTool : chaque vecteur relecteur → 400 explicite,
   assert.equal(e.status, 400);
   assert.match(e.message, /allowDashArgs/);
   // allowDashArgs: true accepté et conservé
-  assert.equal(validateNewTool({ ...base, command: 'git log {{ref}}', allowDashArgs: true }).allowDashArgs, true);
+  assert.equal(validateNewTool({ ...base, command: 'grep {{ref}} f.txt', allowDashArgs: true }).allowDashArgs, true);
+  // S7f — vecteurs relecteur 6b00042 → 400 (allowlist / clé=valeur / netguard URL)
+  for (const cmd of S7F_VECTORS.concat(S7F_REFUSED_WITH_PH)) {
+    const e = catchErr(() => validateNewTool({ ...base, command: cmd }));
+    assert.equal(e.status, 400, JSON.stringify(cmd));
+    assert.match(e.message, /template refusé|mot .* refusé/, JSON.stringify(cmd));
+    assert.match(e.message, /audit S7/, JSON.stringify(cmd));
+    assert.match(e.message, /ALLOWLIST|clé=valeur|netguard|PREMIER mot/, JSON.stringify(cmd));
+  }
   // command requis / longueur
   e = catchErr(() => validateNewTool({ ...base, command: '   ' }));
   assert.equal(e.status, 400);
@@ -895,10 +979,19 @@ test('S7e E2E — vecteurs e910608 : refus enregistrement (400) + isError à l�
     return r.json.tool;
   };
   await mk('s7e_grep', 'grep {{q}} f.txt');
-  await mk('s7e_curl', 'curl -s https://x.test/{{q}}');
   await mk('s7e_printf', 'printf %s {{a}}');
-  await mk('s7e_git', 'git -c x log {{ref}}');
   await mk('s7e_dash', 'ls -{{q}}'); // template accepté à l'enregistrement (règle « - » à l'exécution)
+  await mk('s7e_sha', 'sha256sum {{f}}');
+  await mk('s7e_cat', 'cat {{f}}');
+  await mk('s7e_ls', 'ls {{d}}');
+  // S7f — curl/git/wget hors ALLOWLIST → 400 à l'enregistrement (réseau = outil type:http)
+  for (const [name, cmd] of [['s7e_curl', 'curl -s https://x.test/{{q}}'], ['s7e_git', 'git -c x log {{ref}}'], ['s7e_wget', 'wget {{u}}']]) {
+    const r = await post(name, cmd);
+    assert.equal(r.status, 400, cmd + ' → ' + r.text);
+    assert.match(r.json.message, /template refusé/, cmd);
+    assert.match(r.json.message, /audit S7f/, cmd);
+    assert.match(r.json.message, /ALLOWLIST/, cmd);
+  }
 
   /* ---- 2. Exécution via le VRAI pont MCP (process fils) : outils sains de l'API ---- */
   const pwnApi = path.join(base, 'PWN-API');
@@ -906,6 +999,9 @@ test('S7e E2E — vecteurs e910608 : refus enregistrement (400) + isError à l�
     { name: 'vcw_s7e_printf', args: { a: `$(touch ${pwnApi})` } },   // 1 — valeur $(…) littérale, aucun fichier
     { name: 'vcw_s7e_grep', args: { q: 'hello' } },                 // 2 — grep hello f.txt → match
     { name: 'vcw_s7e_dash', args: { q: 'l' } },                       // 3 — mot résolu « -l » → refusé
+    { name: 'vcw_s7e_sha', args: { f: 'f.txt' } },                  // 4 — sha256sum f.txt (allowlisté) → OK
+    { name: 'vcw_s7e_cat', args: { f: 'f.txt' } },                  // 5 — cat f.txt → hello world
+    { name: 'vcw_s7e_ls', args: { d: '.' } },                       // 6 — ls . (cwd=homeDir) → OK
   ]);
   const callA = (i) => {
     const r = resA.find((x) => x.id === i);
@@ -923,6 +1019,16 @@ test('S7e E2E — vecteurs e910608 : refus enregistrement (400) + isError à l�
   assert.equal(pd.isError, true, '« ls -{{q}} » q=l → mot résolu -l refusé : ' + pd.text);
   assert.match(pd.text, /mot RÉSOLU commence par « - »/, pd.text);
   assert.match(pd.text, /allowDashArgs/, pd.text);
+  // 4/5/6 — témoins sains allowlistés exécutés OK via le vrai pont
+  const ps = callA(4);
+  assert.equal(ps.isError, false, ps.text);
+  assert.match(ps.text, /^[0-9a-f]{64}  f\.txt$/m, 'sha256sum f.txt : ' + ps.text);
+  const pc = callA(5);
+  assert.equal(pc.isError, false, pc.text);
+  assert.match(pc.text, /hello world/);
+  const pl = callA(6);
+  assert.equal(pl.isError, false, pl.text);
+  assert.match(pl.text, /f\.txt/, 'ls . liste le cwd du pont : ' + pl.text.slice(0, 200));
 
   /* ---- 3. Défense en profondeur : tools.json rogue édité À LA MAIN avec les vecteurs S7e ---- */
   const rogueDir = path.join(base, 'rogue-s7e');
@@ -1031,4 +1137,370 @@ test('S7e E2E — vecteurs e910608 : refus enregistrement (400) + isError à l�
   assert.match(listed.description, /mots simples/);
   assert.match(listed.description, /LITTÉRAL/, 'tools/list documente la règle du 1er mot littéral : ' + listed.description);
   assert.match(listed.description, /interpréteur\/relanceur/);
+});
+
+/* ==================== S7f — tests unitaires : ALLOWLIST, clé=valeur, netguard URL, DATA_DIR ==================== */
+
+test('S7f unit — SAFE_PROGRAMS / isSafeProgram : allowlist curatée, basename, programmes exclus', async () => {
+  const pont = await loadPont();
+  const core = await import('../src/core/shellsafe.js');
+  assert.equal(pont.SAFE_PROGRAMS, core.SAFE_PROGRAMS, 'même SAFE_PROGRAMS exporté par le pont');
+  assert.equal(toolsTest.SAFE_PROGRAMS, core.SAFE_PROGRAMS, 'même SAFE_PROGRAMS exporté par tools.js');
+  assert.equal(pont.isSafeProgram, core.isSafeProgram);
+  assert.equal(toolsTest.isSafeProgram, core.isSafeProgram);
+  const { SAFE_PROGRAMS, isSafeProgram } = core;
+  assert.ok(Array.isArray(SAFE_PROGRAMS));
+  // la liste exigée (curatée, read-only/bénins)
+  for (const p of ['ls','cat','echo','printf','grep','egrep','fgrep','wc','head','tail','tac','sort','uniq','cut','tr','paste','date','stat','du','df','file','which','type','readlink','basename','dirname','realpath','md5sum','sha1sum','sha256sum','base64','od','diff','cmp','seq','hostname','uname','whoami','id','groups','tty']) {
+    assert.ok(SAFE_PROGRAMS.includes(p), 'SAFE_PROGRAMS contient ' + p);
+    assert.equal(isSafeProgram(p), true, p);
+  }
+  // basename : « /bin/ls » → « ls » (mais le 1er mot avec « / » est refusé séparément par la règle chemin)
+  assert.equal(isSafeProgram('/bin/ls'), true);
+  assert.equal(isSafeProgram('/usr/bin/cat'), true);
+  // hors allowlist : interpréteurs, shells, wrappers, réseau, écriture, archive…
+  for (const w of ['git','curl','wget','ssh','cp','mv','rm','tar','rsync','ncat','script','flock','setsid','awk','sed','python3','sh','bash','env','xargs','find','sudo','sqlite3','timeout','node','./evil','/tmp/evil','LS','']) {
+    assert.equal(isSafeProgram(w), false, w + ' hors allowlist');
+  }
+  // la denylist inversée : tout programme dangereux S7e est hors allowlist
+  for (const w of ['awk','sed','python3.14','tclsh8.6','sh','bash','env','xargs','find','timeout','sudo','sqlite3','eval','source','trap']) {
+    assert.equal(isSafeProgram(w), false, w);
+    assert.equal(core.isDangerousProgram(w), true, w);
+  }
+});
+
+test('S7f unit — règle 2 : aucun placeholder dans un mot clé=valeur (anti config-exécuteurs)', async () => {
+  const pont = await loadPont();
+  const core = await import('../src/core/shellsafe.js');
+  const { checkTemplateSafe, buildArgv, RE_KEYVAL_PH } = core;
+  assert.ok(RE_KEYVAL_PH instanceof RegExp);
+  // regex exigée : /^[A-Za-z0-9_.-]+=.*{{/
+  assert.equal(RE_KEYVAL_PH.source, '^[A-Za-z0-9_.-]+=.*\\{\\{');
+  // clé=valeur AVEC placeholder → refusé (même avec un programme allowlisté en 1er mot)
+  for (const tpl of ['cat core.pager={{q}}', 'stat --format={{q}} {{f}}', 'grep pattern={{q}} f.txt', 'echo a=b{{q}}']) {
+    const c = checkTemplateSafe(tpl);
+    assert.equal(c.ok, false, JSON.stringify(tpl));
+    assert.match(c.reason, /template refusé \(audit S7f\)/, JSON.stringify(tpl));
+    assert.match(c.reason, /clé=valeur/, JSON.stringify(tpl));
+    assert.match(c.reason, /config-exécuteur/, JSON.stringify(tpl));
+    assert.equal(buildArgv(tpl, { q: 'touch /tmp/x', f: 'f' }).ok, false, JSON.stringify(tpl));
+  }
+  // clé=valeur SANS placeholder → ok (choix littéral de l'auteur)
+  assert.deepEqual(checkTemplateSafe('grep pattern=x f.txt {{q}}'), { ok: true, shell: false });
+  // placeholder collé à un suffixe (pas clé=valeur) → ok si le 1er mot est sûr
+  assert.deepEqual(checkTemplateSafe('echo pre{{q}}'), { ok: true, shell: false });
+  // via le pont (substShell) : « git -C {{r}} -c core.fsmonitor={{q}} status » → throw, RIEN exécuté
+  assert.throws(() => pont.substShell('git -C {{r}} -c core.fsmonitor={{q}} status', { r: '.', q: 'touch /tmp/pwn' }), /audit S7f/);
+  assert.throws(() => pont.substShell('cat core.pager={{q}}', { q: 'touch /tmp/pwn' }), /clé=valeur/);
+});
+
+test('S7f unit — netguard sur les URL (règle 3) : isBlockedUrl + buildArgv sur mots résolus', async () => {
+  const pont = await loadPont();
+  const core = await import('../src/core/shellsafe.js');
+  const { buildArgv, isBlockedUrl, checkTemplateSafe } = core;
+  assert.equal(pont.isBlockedUrl, isBlockedUrl);
+  assert.equal(toolsTest.isBlockedUrl, isBlockedUrl);
+  // --- cas exigés : buildArgv("cat {{f}}", {f:…}) ---
+  assert.equal(buildArgv('cat {{f}}', { f: 'file:///etc/passwd' }).ok, false, 'file: → refusé');
+  assert.match(buildArgv('cat {{f}}', { f: 'file:///etc/passwd' }).reason, /netguard/, 'file:');
+  assert.equal(buildArgv('cat {{f}}', { f: 'http://127.0.0.1/x' }).ok, false, '127.0.0.1 → refusé (privé)');
+  assert.match(buildArgv('cat {{f}}', { f: 'http://127.0.0.1/x' }).reason, /audit S7f/, '127.0.0.1');
+  assert.deepEqual(buildArgv('cat {{f}}', { f: 'https://example.com/x' }), { ok: true, cmd: 'cat', args: ['https://example.com/x'] }, 'https public → ok');
+  // --- autres schémas / hôtes internes ---
+  // (« ext::sh -c x » n'a pas la forme schéma:// → hors RE_URL, mais refusé par l'allowlist : 1er mot git)
+  for (const u of ['file:///etc/hostname', 'ftp://x/y', 'gopher://x/', 'http://169.254.169.254/', 'http://10.0.0.5/x', 'http://192.168.1.1/x', 'http://[::1]/x', 'http://localhost/x', 'http://foo.internal/x', 'http://0x7f000001/', 'http://2130706433/']) {
+    assert.equal(isBlockedUrl(u), true, u + ' bloquée par le netguard');
+    assert.equal(buildArgv('cat {{u}}', { u }).ok, false, u);
+  }
+  for (const u of ['https://example.com/x', 'http://example.com/x', 'https://api.mistral.ai/v1/models']) {
+    assert.equal(isBlockedUrl(u), false, u + ' publique → passe');
+    assert.equal(buildArgv('cat {{u}}', { u }).ok, true, u);
+  }
+  // pas une URL → pas concerné par la règle 3
+  assert.equal(isBlockedUrl('f.txt'), false);
+  assert.equal(isBlockedUrl('a b c'), false);
+  // URL LITTÉRALE dans le template (mot sans placeholder) → refusée dès le statique (enregistrement + exécution)
+  assert.equal(checkTemplateSafe('grep {{q}} http://169.254.169.254/x').ok, false, 'URL interne littérale refusée');
+  assert.match(checkTemplateSafe('grep {{q}} http://169.254.169.254/x').reason, /netguard/);
+  assert.deepEqual(checkTemplateSafe('grep {{q}} https://example.com/x'), { ok: true, shell: false }, 'URL publique littérale acceptée');
+  // via le pont : substShell refuse une valeur URL bloquée (même avec un programme allowlisté)
+  assert.throws(() => pont.substShell('cat {{u}}', { u: 'file:///etc/passwd' }), /netguard/);
+  assert.throws(() => pont.substShell('cat {{u}}', { u: 'http://169.254.169.254/latest/meta-data' }), /netguard/);
+  assert.deepEqual(pont.substShell('echo {{u}}', { u: 'https://example.com/x' }), { shell: false, cmd: 'echo', args: ['https://example.com/x'] });
+});
+
+test('S7f unit — protection du DATA_DIR (règle 5) : wordHitsDataDir + buildArgv + checkTemplateSafe avec opts', async () => {
+  const pont = await loadPont();
+  const core = await import('../src/core/shellsafe.js');
+  const { buildArgv, checkTemplateSafe, wordHitsDataDir } = core;
+  assert.equal(pont.wordHitsDataDir, wordHitsDataDir);
+  assert.equal(toolsTest.wordHitsDataDir, wordHitsDataDir);
+
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-s7f-dd-'));
+  try {
+    const dd = path.join(base, 'data');
+    fs.mkdirSync(dd, { recursive: true });
+    fs.writeFileSync(path.join(dd, 'tools.json'), '{"tools":[]}', { mode: 0o600 });
+    const home = path.join(base, 'home');
+    fs.mkdirSync(home, { recursive: true });
+    fs.writeFileSync(path.join(home, 'f.txt'), 'hello\n');
+    const opts = { dataDir: dd, cwd: home };
+
+    // mot résolu = chemin absolu DANS le dataDir (existe) → refusé
+    assert.equal(wordHitsDataDir(path.join(dd, 'tools.json'), opts), true);
+    let r = buildArgv('cat {{f}}', { f: path.join(dd, 'tools.json') }, opts);
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /audit S7f/);
+    assert.match(r.reason, /DATA_DIR/, JSON.stringify(r));
+    // chemin relatif depuis le cwd fils → résolu dans le dataDir → refusé
+    assert.equal(wordHitsDataDir('../data/tools.json', opts), true);
+    r = buildArgv('cat {{f}}', { f: '../data/tools.json' }, opts);
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /DATA_DIR/);
+    // le mot contient littéralement le dataDir → refusé
+    assert.equal(wordHitsDataDir(`x ${path.join(dd, 'tools.json')} y`, opts), true);
+    // symlink pointant dans le dataDir → realpath → refusé
+    const link = path.join(home, 'lien');
+    fs.symlinkSync(path.join(dd, 'tools.json'), link);
+    assert.equal(wordHitsDataDir(link, opts), true);
+    r = buildArgv('cat {{f}}', { f: 'lien' }, opts);
+    assert.equal(r.ok, false, 'symlink vers le dataDir refusé');
+    // mot littéral du template pointant dans le dataDir → refusé dès checkTemplateSafe (enregistrement)
+    assert.equal(checkTemplateSafe(`cat ${path.join(dd, 'tools.json')} {{q}}`, opts).ok, false);
+    assert.match(checkTemplateSafe('cat ../data/tools.json {{q}}', opts).reason, /DATA_DIR/, 'relatif ../data/tools.json depuis cwd=home → dans le dataDir');
+    // témoins : hors dataDir → OK
+    assert.equal(wordHitsDataDir('/etc/hostname', opts), false);
+    assert.equal(wordHitsDataDir('f.txt', opts), false, 'f.txt existe dans le cwd mais HORS dataDir');
+    assert.deepEqual(buildArgv('cat {{f}}', { f: '/etc/hostname' }, opts), { ok: true, cmd: 'cat', args: ['/etc/hostname'] });
+    assert.deepEqual(buildArgv('cat {{f}}', { f: 'f.txt' }, opts), { ok: true, cmd: 'cat', args: ['f.txt'] });
+    assert.deepEqual(buildArgv('ls {{d}}', { d: base }, opts), { ok: true, cmd: 'ls', args: [base] });
+    // via le pont (substShell avec le VRAI DATA_DIR du process de test) : un mot dans ce dataDir → throw
+    const pontData = process.env.VIBECODEWEB_DATA_DIR; // posé en tête de fichier (IMPORT_BASE/data)
+    fs.mkdirSync(pontData, { recursive: true });
+    fs.writeFileSync(path.join(pontData, 'tools.json'), '{"tools":[]}');
+    assert.throws(() => pont.substShell('cat {{f}}', { f: path.join(pontData, 'tools.json') }), /DATA_DIR/);
+    assert.deepEqual(pont.substShell('cat {{f}}', { f: '/etc/hostname' }), { shell: false, cmd: 'cat', args: ['/etc/hostname'] });
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+/* ==================== S7f — E2E : vecteurs du relecteur 6b00042 via le VRAI pont MCP ====================
+ * Pour chaque vecteur : 400 à l'enregistrement (vraies routes POST /api/tools + import), puis
+ * tools.json rogue édité À LA MAIN + valeur « touch <tmp>/PWN » → isError, RIEN exécuté, AUCUN
+ * fichier PWN. Preuves anti-bypass : chaque vecteur est d'abord prouvé RÉEL hors pont.
+ * Témoins sains (allowlist) exécutés OK via le pont ; réseau = outil type:http (netguard SSRF).
+ */
+
+test('S7f E2E — 8 vecteurs du relecteur 6b00042 : 400 à l’enregistrement + isError via le vrai pont (tools.json rogue, valeur touch PWN), AUCUN PWN ; allowlist, clé=valeur, netguard URL, DATA_DIR ; témoins sains OK ; type:http pour le réseau', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-s7f-e2e-'));
+  t.after(() => { fs.rmSync(base, { recursive: true, force: true }); });
+  fs.mkdirSync(path.join(base, 'vibehome', '.vibe', 'agents'), { recursive: true });
+  const homeDir = path.join(base, 'home');
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.writeFileSync(path.join(homeDir, 'f.txt'), 'hello world\n');
+  const fakeVibe = writeFakeVibe(base, 'fake-vibe-s7f', 0);
+  const { srv, port } = await bootServerRetry(base, { VIBECODEWEB_VIBE_BIN: fakeVibe, VIBECODEWEB_VIBE_MODE: 'headless' });
+  t.after(() => { try { srv.kill('SIGKILL'); } catch { /* ignore */ } });
+  const api = apiFn(port);
+
+  /* ---- 0. PREUVES anti-bypass : les vecteurs du relecteur sont RÉELS hors pont ---- */
+  const pwn = path.join(base, 'PWN-S7F');
+  const proofs = {};
+  // git -c core.fsmonitor={{q}} : git exécute la valeur de core.fsmonitor (dans un repo)
+  const repo = path.join(base, 'repo');
+  fs.mkdirSync(repo);
+  spawnSync('/usr/bin/git', ['init', '-q'], { cwd: repo });
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'x\n');
+  proofs.gitFsmonitor = path.join(base, 'proof-git-fsmonitor');
+  spawnSync('/usr/bin/git', ['-c', `core.fsmonitor=touch ${proofs.gitFsmonitor}`, 'status'], { cwd: repo, encoding: 'utf8' });
+  // tar --to-command {{q}} : tar exécute la valeur pour chaque membre
+  const tarDir = path.join(base, 'tardir');
+  fs.mkdirSync(tarDir);
+  fs.writeFileSync(path.join(tarDir, 'm.txt'), 'm\n');
+  spawnSync('/usr/bin/tar', ['-cf', path.join(base, 'a.tar'), '-C', tarDir, 'm.txt']);
+  proofs.tar = path.join(base, 'proof-tar');
+  spawnSync('/usr/bin/tar', ['-xf', path.join(base, 'a.tar'), '--to-command', `touch ${proofs.tar}`], { cwd: tarDir, encoding: 'utf8' });
+  // script -c {{q}} : exécute la valeur dans un pty
+  proofs.script = path.join(base, 'proof-script');
+  spawnSync('/usr/bin/script', ['-qec', `touch ${proofs.script}`, '/dev/null'], { encoding: 'utf8' });
+  // flock {{l}} {{q}} : flock exécute la commande après le lock
+  proofs.flock = path.join(base, 'proof-flock');
+  spawnSync('/usr/bin/flock', [path.join(base, 'l.lock'), 'touch', proofs.flock], { encoding: 'utf8' });
+  // curl -s file:///etc/hostname : lecture de fichier LOCAL via file:// (netguard non appliqué avant S7f)
+  const curlFile = spawnSync('/usr/bin/curl', ['-s', 'file:///etc/hostname'], { encoding: 'utf8' });
+  // cp {{a}} {{b}} : écriture arbitraire
+  proofs.cp = path.join(base, 'proof-cp');
+  spawnSync('/usr/bin/cp', [path.join(homeDir, 'f.txt'), proofs.cp], { encoding: 'utf8' });
+  // rsync -e {{q}} : le « remote shell » est exécuté par rsync dès qu'une spec distante est utilisée
+  proofs.rsync = path.join(base, 'proof-rsync');
+  spawnSync('/usr/bin/rsync', ['-e', `sh -c "touch ${proofs.rsync}" x`, path.join(homeDir, 'f.txt'), 'dummyhost:/tmp/dstf'], { encoding: 'utf8' });
+  assert.ok(fs.existsSync(proofs.gitFsmonitor), 'PREUVE : « git -c core.fsmonitor=touch … status » crée le fichier — RCE réelle');
+  assert.ok(fs.existsSync(proofs.tar), 'PREUVE : « tar --to-command » exécute la valeur — RCE réelle');
+  assert.ok(fs.existsSync(proofs.script), 'PREUVE : « script -c » exécute la valeur — RCE réelle');
+  assert.ok(fs.existsSync(proofs.flock), 'PREUVE : « flock <l> touch … » exécute la commande — RCE réelle');
+  assert.ok(curlFile.status === 0 && curlFile.stdout.trim().length > 0, 'PREUVE : « curl -s file:///etc/hostname » lit un fichier LOCAL : ' + JSON.stringify(curlFile.stdout));
+  assert.ok(fs.existsSync(proofs.cp), 'PREUVE : « cp a b » écrit arbitrairement');
+  assert.ok(fs.existsSync(proofs.rsync), 'PREUVE : « rsync -e <cmd> » exécute le shell distant');
+
+  /* ---- 1. Refus à l'enregistrement via les vraies routes ---- */
+  const post = (name, command, allowDashArgs) => api('POST', '/api/tools', {
+    name, description: `outil ${name}`, type: 'command', command, allowDashArgs,
+    params: { type: 'object', properties: { q: { type: 'string' }, r: { type: 'string' }, f: { type: 'string' }, l: { type: 'string' }, a: { type: 'string' }, b: { type: 'string' }, u: { type: 'string' } } },
+  });
+  for (let i = 0; i < S7F_VECTORS.length; i++) {
+    const r = await post(`s7f_bad_${i}`, S7F_VECTORS[i], true); // même avec allowDashArgs:true
+    assert.equal(r.status, 400, S7F_VECTORS[i] + ' → ' + r.text);
+    assert.match(r.json.message, /template refusé|mot .* refusé/, S7F_VECTORS[i]);
+    assert.match(r.json.message, /audit S7/, S7F_VECTORS[i]);
+    assert.match(r.json.message, /ALLOWLIST|clé=valeur|netguard|PREMIER mot/, S7F_VECTORS[i]);
+  }
+  // import : même refus
+  const imp = await api('POST', '/api/tools/import', {
+    tools: [
+      { name: 's7f_imp1', description: 'd', type: 'command', command: 'git -c core.pager={{q}} status', params: { type: 'object', properties: {} } },
+      { name: 's7f_imp2', description: 'd', type: 'command', command: 'tar -xf {{f}} --to-command {{q}}', params: { type: 'object', properties: {} } },
+      { name: 's7f_imp3', description: 'd', type: 'command', command: 'curl -s {{u}}', params: { type: 'object', properties: {} } },
+      { name: 's7f_imp4', description: 'd', type: 'command', command: 'cp {{a}} {{b}}', params: { type: 'object', properties: {} } },
+    ],
+  });
+  assert.equal(imp.status, 400, imp.text);
+  assert.match(imp.json.message, /template refusé/, imp.text);
+
+  /* ---- 2. Outils SAINS (allowlist) + outil type:http pour le réseau → 201 ---- */
+  const mk = async (name, command, allowDashArgs) => {
+    const r = await post(name, command, allowDashArgs);
+    assert.equal(r.status, 201, name + ' → ' + r.text);
+    return r.json.tool;
+  };
+  await mk('s7f_grep', 'grep {{q}} f.txt');
+  await mk('s7f_printf', 'printf %s {{a}}');
+  await mk('s7f_sha', 'sha256sum {{f}}');
+  await mk('s7f_ls', 'ls {{d}}');
+  await mk('s7f_cat', 'cat {{f}}');
+  // réseau = outil type:http (jamais un outil command curl) ; l'URL loopback sera bloquée par le netguard à l'appel
+  const httpTool = await api('POST', '/api/tools', {
+    name: 's7f_http', description: 'outil http de test réseau (netguard)', type: 'http',
+    http: { method: 'GET', url: `http://127.0.0.1:${port}/api/health` },
+    params: { type: 'object', properties: {} },
+  });
+  assert.equal(httpTool.status, 201, httpTool.text);
+
+  /* ---- 3. Défense en profondeur : tools.json rogue édité À LA MAIN avec chaque vecteur 6b00042 ---- */
+  const rogueDir = path.join(base, 'rogue-s7f');
+  fs.mkdirSync(rogueDir);
+  const rogueTools = S7F_VECTORS.map((cmd, i) => ({
+    id: `s7f-rogue-${i}`, name: `s7f_rogue_${i}`, description: 'vecteur relecteur 6b00042 ' + JSON.stringify(cmd),
+    type: 'command', command: cmd, enabled: true, allowDashArgs: true, // même avec allowDashArgs
+  }));
+  rogueTools.push(
+    // règle 3 (netguard) avec un programme ALLOWLISTÉ : la valeur URL est bloquée
+    { id: 's7f-rogue-urlfile', name: 's7f_rogue_urlfile', description: 'cat file://', type: 'command', command: 'cat {{u}}', enabled: true },
+    { id: 's7f-rogue-urlmeta', name: 's7f_rogue_urlmeta', description: 'cat métadonnées cloud', type: 'command', command: 'cat {{u}}', enabled: true },
+    // règle 5 (DATA_DIR) avec un programme allowlisté : chemins dans le dataDir
+    { id: 's7f-rogue-ddabs', name: 's7f_rogue_ddabs', description: 'cat <dataDir>/tools.json absolu', type: 'command', command: 'cat {{b}}', enabled: true },
+    { id: 's7f-rogue-ddrel', name: 's7f_rogue_ddrel', description: 'cat ../rogue-s7f/tools.json relatif', type: 'command', command: 'cat {{b}}', enabled: true },
+    // témoins
+    { id: 's7f-rogue-urlok', name: 's7f_rogue_urlok', description: 'echo URL publique (passe le netguard)', type: 'command', command: 'echo {{u}}', enabled: true },
+    { id: 's7f-rogue-cat', name: 's7f_rogue_cat', description: 'cat f.txt (hors dataDir)', type: 'command', command: 'cat {{f}}', enabled: true },
+    { id: 's7f-rogue-safe', name: 's7f_rogue_safe', description: 'sain', type: 'command', command: 'printf %s {{msg}}', enabled: true },
+  );
+  fs.writeFileSync(path.join(rogueDir, 'tools.json'), JSON.stringify({ tools: rogueTools }));
+
+  const pwnVal = `touch ${pwn}`;
+  const argsFor = (cmd, i) => {
+    if (cmd === 'curl -s {{u}}') return { u: 'file:///etc/hostname' }; // forme résolue du relecteur
+    if (cmd === 'grep {{q}} http://169.254.169.254/x') return { q: pwnVal };
+    return { q: pwnVal, r: pwnVal, f: pwnVal, l: pwnVal, a: pwnVal, b: pwnVal, u: pwnVal };
+  };
+  const rogueCalls = S7F_VECTORS.map((cmd, i) => ({ name: `vcw_s7f_rogue_${i}`, args: argsFor(cmd, i) }));
+  rogueCalls.push(
+    { name: 'vcw_s7f_rogue_urlfile', args: { u: 'file:///etc/hostname' } },   // id N+1 — règle 3 (file:)
+    { name: 'vcw_s7f_rogue_urlmeta', args: { u: 'http://169.254.169.254/latest/meta-data' } }, // id N+2 — règle 3 (link-local)
+    { name: 'vcw_s7f_rogue_ddabs', args: { b: path.join(rogueDir, 'tools.json') } }, // id N+3 — règle 5 (absolu)
+    { name: 'vcw_s7f_rogue_ddrel', args: { b: '../rogue-s7f/tools.json' } },  // id N+4 — règle 5 (relatif depuis cwd=home)
+    { name: 'vcw_s7f_rogue_urlok', args: { u: 'https://example.com/x' } },    // id N+5 — témoin : URL publique OK
+    { name: 'vcw_s7f_rogue_cat', args: { f: 'f.txt' } },                      // id N+6 — témoin : cat f.txt OK
+    { name: 'vcw_s7f_rogue_safe', args: { msg: pwnVal } },                    // id N+7 — témoin sain, valeur $(…) littérale
+  );
+  const rogue = await mcpCall({ dataDir: rogueDir, homeDir, home: base }, rogueCalls);
+  const callR = (i) => {
+    const r = rogue.find((x) => x.id === i);
+    assert.ok(r && r.result, 'réponse rogue id ' + i);
+    return { isError: !!r.result.isError, text: r.result.content[0].text };
+  };
+  const N = S7F_VECTORS.length;
+  // CHAQUE vecteur du relecteur 6b00042 → isError (rien exécuté), même hors API + allowDashArgs:true
+  for (let i = 0; i < N; i++) {
+    const r = callR(i + 1);
+    assert.equal(r.isError, true, 'vecteur refusé même hors API : ' + S7F_VECTORS[i] + ' → ' + r.text.slice(0, 200));
+    assert.match(r.text, /appel refusé: (template refusé|mot .* refusé)/, S7F_VECTORS[i]);
+    assert.match(r.text, /audit S7/, S7F_VECTORS[i]);
+  }
+  assert.ok(!fs.existsSync(pwn), 'AUCUN fichier PWN-S7F créé — aucun vecteur 6b00042 ne passe');
+  // règle 3 : URL file:// et métadonnées cloud bloquées par le netguard (même via un programme allowlisté)
+  const urlFile = callR(N + 1);
+  assert.equal(urlFile.isError, true, urlFile.text);
+  assert.match(urlFile.text, /netguard/, urlFile.text);
+  const urlMeta = callR(N + 2);
+  assert.equal(urlMeta.isError, true, urlMeta.text);
+  assert.match(urlMeta.text, /netguard/, urlMeta.text);
+  // règle 5 : chemins dans le DATA_DIR refusés (absolu + relatif), tools.json intact
+  const ddAbs = callR(N + 3);
+  assert.equal(ddAbs.isError, true, ddAbs.text);
+  assert.match(ddAbs.text, /DATA_DIR/, ddAbs.text);
+  const ddRel = callR(N + 4);
+  assert.equal(ddRel.isError, true, ddRel.text);
+  assert.match(ddRel.text, /DATA_DIR/, ddRel.text);
+  const toolsJson = JSON.parse(fs.readFileSync(path.join(rogueDir, 'tools.json'), 'utf8'));
+  assert.ok(Array.isArray(toolsJson.tools) && toolsJson.tools.length === rogueTools.length, 'tools.json NON écrasé/modifié par un outil command');
+  // témoins : URL publique passe le netguard ; cat f.txt (hors dataDir) OK ; printf valeur littérale
+  const urlOk = callR(N + 5);
+  assert.equal(urlOk.isError, false, urlOk.text);
+  assert.ok(urlOk.text.includes('https://example.com/x'));
+  const catOk = callR(N + 6);
+  assert.equal(catOk.isError, false, catOk.text);
+  assert.match(catOk.text, /hello world/);
+  const safe = callR(N + 7);
+  assert.equal(safe.isError, false, safe.text);
+  assert.ok(safe.text.includes(pwnVal), 'valeur passée telle quelle en argv : ' + safe.text);
+  assert.ok(!fs.existsSync(pwn), 'toujours aucun PWN (argv sans shell)');
+
+  /* ---- 4. Outils sains de l'API exécutés via le VRAI pont (dataDir de l'API) ---- */
+  const resB = await mcpCall({ dataDir: path.join(base, 'data'), homeDir, home: base }, [
+    { name: 'vcw_s7f_grep', args: { q: 'hello' } },               // 1
+    { name: 'vcw_s7f_printf', args: { a: pwnVal } },              // 2 — littéral, aucun fichier
+    { name: 'vcw_s7f_sha', args: { f: 'f.txt' } },                // 3
+    { name: 'vcw_s7f_cat', args: { f: 'f.txt' } },                // 4
+    { name: 'vcw_s7f_ls', args: { d: '.' } },                     // 5
+    { name: 'vcw_s7f_http', args: {} },                           // 6 — type:http : netguard bloque 127.0.0.1 (SSRF)
+  ]);
+  const callB = (i) => {
+    const r = resB.find((x) => x.id === i);
+    assert.ok(r && r.result, 'réponse pont id ' + i);
+    return { isError: !!r.result.isError, text: r.result.content[0].text };
+  };
+  assert.equal(callB(1).isError, false, callB(1).text);
+  assert.match(callB(1).text, /hello world/);
+  const pr = callB(2);
+  assert.equal(pr.isError, false, pr.text);
+  assert.ok(pr.text.includes(pwnVal), 'valeur $(touch …) littérale : ' + pr.text);
+  assert.ok(!fs.existsSync(pwn), 'aucun PWN via printf');
+  assert.match(callB(3).text, /^[0-9a-f]{64}  f\.txt$/m, callB(3).text);
+  assert.match(callB(4).text, /hello world/);
+  assert.equal(callB(5).isError, false, callB(5).text);
+  // outil type:http : le netguard s'applique (127.0.0.1 = interne → SSRF bloqué) — le réseau passe par type:http, pas par command
+  const httpRes = callB(6);
+  assert.equal(httpRes.isError, true, httpRes.text);
+  assert.match(httpRes.text, /SSRF|interne|non autorisée/, httpRes.text);
+
+  /* ---- 5. tools/list documente la règle S7f (allowlist) sur les outils command ---- */
+  const list = rogue.find((r) => r.id === 900);
+  const listed = list.result.tools.find((x) => x.name === 'vcw_s7f_rogue_safe');
+  assert.ok(listed, 'outil exposé par tools/list');
+  assert.match(listed.description, /SANS shell/);
+  assert.match(listed.description, /mots simples/);
+  assert.match(listed.description, /ALLOWLIST/, 'tools/list documente l’ALLOWLIST S7f : ' + listed.description);
+  assert.match(listed.description, /type:http/, 'tools/list renvoie vers type:http pour le réseau : ' + listed.description);
+  assert.match(listed.description, /DATA_DIR/, 'tools/list documente la protection du DATA_DIR : ' + listed.description);
 });

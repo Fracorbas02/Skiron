@@ -46,7 +46,19 @@
  *                        RÉSOLU commençant par « - » (règle testée sur le mot APRÈS substitution,
  *                        pas sur la valeur brute : « ls -{{q}} » avec q=l → option -l) — SAUF
  *                        nombre négatif (isNegativeNumber : -5, -3.14) ou si l'outil déclare
- *                        allowDashArgs:true.
+ *                        allowDashArgs:true ;
+ *     - audit S7f (relecture de 6b00042 : 8 RCE résiduelles — git -c core.fsmonitor={{q}} /
+ *       core.sshCommand / ext::, tar --to-command, script -c, flock/setsid, rsync -e,
+ *       ncat --sh-exec, curl file://, cp vers tools.json) : la denylist de programmes est
+ *       remplacée par une ALLOWLIST — en mode argv, le 1er mot (programme) doit être un mot
+ *       LITTÉRAL dont la basename est dans SAFE_PROGRAMS (ls cat echo printf grep … tty) ;
+ *       aucun placeholder dans un mot clé=valeur (git -c core.pager={{q}}, ssh -o …) ; tout
+ *       mot RÉSOLU ressemblant à une URL passe le netguard (isBlockedUrl → isBlockedIp de
+ *       core/netguard.js : file: et schémas non http(s) bloqués, IP/host privés ou internes
+ *       bloqués pour http(s)) ; tout mot résolu pointant dans le DATA_DIR (wordHitsDataDir)
+ *       est refusé (anti écrasement de tools.json) — refus à l'enregistrement (400) ET à
+ *       l'exécution (isError, rien exécuté). Les templates SANS placeholder restent en
+ *       shell:true (sh -c, écrits par l'admin authentifié uniquement, documenté dans tools/list).
  *   - Réponse tools/call : { result: { content: [{ type:'text', text }], isError? } },
  *     texte tronqué à 20000 car. ; isError:true en cas d'erreur (outil inconnu,
  *     URL invalide, réseau, timeout, exit != 0, HTTP >= 400).
@@ -69,9 +81,10 @@ import { isBlockedIp, safeLookup } from './core/netguard.js'; // SSRF VULN-01 (d
 import { withLockSync } from './core/lock.js'; // M9 — verrou cross-process partagé avec l'API web
 import { readDoc, writeDoc, RE_KIND, MEMORY_KINDS } from './core/memory.js'; // v9 §48.1 — mémoire/persona des profils
 import { writeSkillFile } from './core/skillsmd.js'; // v9 — self-improvement : vcw_skill_write
-// Audit S7d/S7e — source UNIQUE de la règle shell-safe (checkTemplateSafe + buildArgv + argToString +
-// isNegativeNumber + isDangerousProgram + RE_DANGEROUS_PROGRAM + RE_PLACEHOLDER), partagée avec
-// src/features/tools.js (même règle à l'enregistrement et à l'exécution, même motif de placeholder)
+// Audit S7d/S7e/S7f — source UNIQUE de la règle shell-safe (checkTemplateSafe + buildArgv + argToString +
+// isNegativeNumber + isDangerousProgram + RE_DANGEROUS_PROGRAM + RE_PLACEHOLDER + SAFE_PROGRAMS +
+// isSafeProgram + isBlockedUrl + wordHitsDataDir), partagée avec src/features/tools.js (même règle
+// à l'enregistrement et à l'exécution, même motif de placeholder)
 import {
   RE_PLACEHOLDER,
   RE_DANGEROUS_PROGRAM,
@@ -80,6 +93,10 @@ import {
   argToString,
   isNegativeNumber,
   isDangerousProgram,
+  SAFE_PROGRAMS,
+  isSafeProgram,
+  isBlockedUrl,
+  wordHitsDataDir,
 } from './core/shellsafe.js';
 
 /* ================= Config ================= */
@@ -1032,16 +1049,21 @@ const NATIVE_TOOLS = [
 
 /* ================= Substitution {{param}} ================= */
 
-// S7d/S7e — note ajoutée à la description des outils type=command dans tools/list pour documenter
+// S7d/S7e/S7f — note ajoutée à la description des outils type=command dans tools/list pour documenter
 // la règle d'exécution auprès de l'agent vibe (whitelist + argv sans shell pour les templates
-// avec placeholder ; sh -c réservé aux templates fixes sans placeholder).
+// avec placeholder ; sh -c réservé aux templates fixes sans placeholder écrits par l'admin).
 const COMMAND_RULE_NOTE =
   '[commande : template avec {{param}} exécuté en argv SANS shell — mots simples uniquement ' +
   '(lettres, chiffres, _ @ % + = : , . / - et espaces ; pas de pipes, redirections, quotes, ' +
-  'substitutions) ; le programme (1er mot) doit être un mot LITTÉRAL du template : pas de {{param}}, ' +
-  'pas de chemin (« ./x », « /x »), pas un interpréteur/relanceur (sh, awk, sed, python3.14, tclsh8.6, ' +
-  'timeout, env, xargs, find, sudo, sqlite3, …) ; un mot résolu commençant par « - » est refusé ' +
-  '(sauf allowDashArgs ou nombre négatif) ; template fixe sans placeholder pour du shell avancé (sh -c)]';
+  'substitutions) ; le programme (1er mot) doit être un mot LITTÉRAL appartenant à l’ALLOWLIST des programmes sûrs ' +
+  `(${SAFE_PROGRAMS.join(' ')}) : pas de {{param}} dans le 1er mot, pas de chemin (« ./x », « /x »), pas un ` +
+  'interpréteur/relanceur ni outil réseau/écriture (sh, awk, sed, python3.14, tclsh8.6, timeout, env, xargs, find, ' +
+  'sudo, sqlite3, git, curl, wget, cp, tar, rsync, ncat, script, flock…) — utilisez un template STATIQUE sans ' +
+  'placeholder pour les commandes avancées, ou un outil type:http pour le réseau ; aucun {{param}} dans un mot ' +
+  'clé=valeur (git -c core.pager=…, core.fsmonitor=…, ssh -o …) ; un mot résolu ressemblant à une URL passe le ' +
+  'netguard (file: et schémas non http(s) interdits, IP/host privés ou internes bloqués) ; un mot résolu pointant ' +
+  'dans le DATA_DIR est refusé ; un mot résolu commençant par « - » est refusé (sauf allowDashArgs ou nombre ' +
+  'négatif) ; template fixe sans placeholder → sh -c (réservé à l’admin authentifié)]';
 
 // RE_PLACEHOLDER + argToString importés de src/core/shellsafe.js (motif unique partagé avec tools.js)
 
@@ -1050,21 +1072,24 @@ function substPlain(template, args) {
   return String(template).replace(RE_PLACEHOLDER, (m, key) => argToString(args, key));
 }
 
-// Règles S7d+S7e — WHITELIST + exécution sans shell (remplace la blacklist S7c, contournable).
+// Règles S7d+S7e+S7f — WHITELIST + ALLOWLIST + exécution sans shell (remplace la blacklist S7c,
+// contournable, puis la denylist de programmes S7e, insuffisante : relecture de 6b00042).
 // checkTemplateSafe vit dans src/core/shellsafe.js (source unique, importée ci-dessus, même
 // motif de placeholder RE_PLACEHOLDER que src/features/tools.js) et renvoie :
 //   - { ok:true, shell:true }  → template SANS placeholder : commande STATIQUE de l'auteur,
 //     exécutée via sh -c comme aujourd'hui (aucune valeur substituée) ;
 //   - { ok:true, shell:false } → template AVEC placeholder conforme (whitelist de caractères
-//     + PREMIER mot littéral sûr : pas de placeholder, pas de programme dangereux
-//     RE_DANGEROUS_PROGRAM, pas de chemin) : exécuté EN ARGV, SANS SHELL ;
+//     + PREMIER mot littéral de l'ALLOWLIST SAFE_PROGRAMS (S7f), pas de chemin, pas de mot
+//     clé=valeur avec placeholder, URL/dataDir OK sur les mots littéraux) : exécuté EN ARGV,
+//     SANS SHELL ;
 //   - { ok:false, reason }     → RIEN n'est exécuté (isError) — défense en profondeur, même si
 //     le template vient d'un tools.json édité à la main.
-// En mode argv, buildArgv(tpl, args, { allowDashArgs }) REJOUE tous les checks statiques puis
-// résout les placeholders : chaque mot (placeholder remplacé par la valeur brute) devient UN
-// élément d'argv ; la règle « - » est testée sur le MOT RÉSOLU (word.startsWith('-') sur le mot
-// final, pas sur la valeur brute — « ls -{{q}} » avec q=l → option -l refusée) sauf allowDashArgs
-// ou nombre négatif (isNegativeNumber) : une valeur « --output=/x » reste un risque d'option.
+// En mode argv, buildArgv(tpl, args, { allowDashArgs, dataDir, cwd }) REJOUE tous les checks
+// statiques puis résout les placeholders : chaque mot (placeholder remplacé par la valeur brute)
+// devient UN élément d'argv ; puis sur chaque MOT RÉSOLU : règle « - » (word.startsWith('-') sur
+// le mot final, pas sur la valeur brute — « ls -{{q}} » avec q=l → option -l refusée) sauf
+// allowDashArgs ou nombre négatif (isNegativeNumber), S7f règle 3 (mot URL → netguard via
+// isBlockedUrl/isBlockedIp) et S7f règle 5 (mot pointant dans le DATA_DIR → refusé).
 // Si buildArgv renvoie { ok:false, reason } → on lève → callCommand → isError, RIEN exécuté.
 // Retourne un PLAN { shell:boolean, cmd, args } consommé par callCommand :
 //   - shell:false → { shell:false, cmd, args } (argv, spawn sans shell) ;
@@ -1072,12 +1097,15 @@ function substPlain(template, args) {
 function substShell(template, args, opts) {
   const allowDashArgs = !!(opts && opts.allowDashArgs);
   const tpl = String(template);
-  const chk = checkTemplateSafe(tpl);
+  // S7f — dataDir (DATA_DIR) + cwd fils (HOME_DIR) transmis aux règles 3/5 (URL netguard, protection dataDir)
+  const ctxOpts = { dataDir: DATA_DIR, cwd: HOME_DIR };
+  const chk = checkTemplateSafe(tpl, ctxOpts);
   if (!chk.ok) throw new Error(chk.reason);
   if (chk.shell === false) {
-    // S7e — buildArgv fait TOUS les checks (premier mot littéral non dangereux non-chemin,
-    // règle « - » sur le mot résolu) et construit l'argv pur ; si !ok → RIEN n'est exécuté
-    const built = buildArgv(tpl, args, { allowDashArgs });
+    // S7e/S7f — buildArgv fait TOUS les checks (1er mot littéral de l'ALLOWLIST, pas de clé=valeur
+    // avec placeholder, règle « - » sur le mot résolu, URL → netguard, DATA_DIR) et construit
+    // l'argv pur ; si !ok → RIEN n'est exécuté
+    const built = buildArgv(tpl, args, { allowDashArgs, ...ctxOpts });
     if (!built.ok) throw new Error(built.reason);
     return { shell: false, cmd: built.cmd, args: built.args };
   }
@@ -1085,7 +1113,7 @@ function substShell(template, args, opts) {
   return { shell: true, cmd: tpl, args: [] };
 }
 
-export { substShell, checkTemplateSafe, isNegativeNumber, buildArgv, argToString, isDangerousProgram, RE_DANGEROUS_PROGRAM };
+export { substShell, checkTemplateSafe, isNegativeNumber, buildArgv, argToString, isDangerousProgram, RE_DANGEROUS_PROGRAM, SAFE_PROGRAMS, isSafeProgram, isBlockedUrl, wordHitsDataDir };
 
 const trunc = (s) => (s.length > MAX_TEXT ? s.slice(0, MAX_TEXT) + `\n…[tronqué à ${MAX_TEXT} car.]` : s);
 
