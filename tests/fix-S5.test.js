@@ -320,16 +320,50 @@ test('S5 — plafond de la route messages (84 Mio) : 85 Mio déclarés + auth + 
   assert.match(r.body, /too_large/);
 });
 
-test('S5 — même gros corps NON authentifié → 401 (pas 413) : l\'auth passe avant le plafond', async () => {
+test('S5 — même gros corps NON authentifié → 401 (pas 413) : l\'auth passe avant le plafond (preuve déterministe « corps jamais lu »)', async () => {
+  // PUT /api/settings : plafond par défaut 1 MiB. Preuve déterministe SANS aucune mesure de
+  // durée au mur (pas d'assertion temporelle) : au socket brut on annonce Content-Length:
+  // 2 Mio (> plafond) mais on n'envoie QUE 64 Kio, puis on lit la réponse avec un timeout
+  // explicite. Recevoir une réponse 401 COMPLÈTE alors que seuls 64 Kio sur 2 Mio annoncés
+  // ont été envoyés prouve que le serveur a répondu AVANT de lire le corps — le corps n'a
+  // jamais été lu (ni bufferisé) avant la 401, et le plafond 413 n'a pas été appliqué avant
+  // l'auth. Un fetch/undici qui enverrait les 2 Mio en entier dépendrait de la course
+  // client/serveur (RST quand le serveur ferme après la réponse) → flaky sous charge.
+  const DECLARED = 2 * 1024 * 1024; // 2 Mio annoncés > plafond 1 Mio de la route
+  const chunk = Buffer.alloc(64 * 1024, 0x6d); // « m » : début du corps, le reste n'est JAMAIS envoyé
+  const noAuth = await rawRequest(PORT, {
+    method: 'PUT',
+    path: '/api/settings',
+    declared: DECLARED,
+    chunk,
+    timeoutMs: 20000, // timeout explicite et généreux — on ne mesure jamais le temps au mur
+  });
+  assert.ok(!noAuth.timedOut, 'réponse reçue avant le timeout explicite : le corps n\'a pas été attendu');
+  assert.ok(noAuth.complete, 'réponse 401 complète (headers + body) reçue');
+  assert.equal(noAuth.status, 401, `non authentifié → 401 (pas 413), reçu ${noAuth.status} — raw: ${noAuth.raw.slice(0, 200)}`);
+  assert.match(noAuth.body, /unauthorized/);
+  assert.ok(
+    noAuth.sentBytes < DECLARED,
+    `seulement ${noAuth.sentBytes} octets envoyés sur ${DECLARED} annoncés : le corps n'a jamais été lu avant la 401`
+  );
+
+  // même gros corps authentifié (+ X-Requested-With) : le plafond s'applique ALORS → 413,
+  // même preuve par socket brut (réponse complète reçue sans attendre la fin de l'envoi)
+  const authed = await rawRequest(PORT, {
+    method: 'PUT',
+    path: '/api/settings',
+    declared: DECLARED,
+    chunk,
+    headers: { Authorization: `Bearer ${TOKEN}`, 'X-Requested-With': 'vibecodeweb' },
+    timeoutMs: 20000,
+  });
+  assert.ok(!authed.timedOut && authed.complete, 'réponse 413 complète reçue sans attendre le corps');
+  assert.equal(authed.status, 413, `authentifié + corps > 1 Mio → 413, reçu ${authed.status}`);
+  assert.match(authed.body, /too_large/);
+  assert.ok(authed.sentBytes < DECLARED, '413 répondu avant lecture complète du corps (plafond après auth)');
+
+  // authentifié + corps valide SOUS le plafond (petit corps, envoi complet) → 200
   const api = apiFn(PORT);
-  // PUT /api/settings : plafond par défaut 1 MiB — 2 Mio non authentifié → 401 (auth d'abord)
-  const big = { defaultModel: 'm'.repeat(2 * 1024 * 1024) };
-  const noAuth = await api('PUT', '/api/settings', big, { auth: false });
-  assert.equal(noAuth.status, 401, 'non authentifié → 401 même avec un corps > plafond');
-  // authentifié → le plafond s'applique → 413
-  const authed = await api('PUT', '/api/settings', big);
-  assert.equal(authed.status, 413, 'authentifié + corps > 1 Mio → 413');
-  // authentifié + corps valide sous le plafond → 200
   const ok = await api('PUT', '/api/settings', { defaultAgent: '' });
   assert.equal(ok.status, 200, ok.text);
 });

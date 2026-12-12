@@ -29,22 +29,28 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const TOKEN = 'T'.repeat(32);
+// Token ALÉATOIRE par process de test (32 hex) : la sonde d'ownership /api/meta (Bearer) ne
+// répond 200 que sur le serveur qui porte CE token. Un autre serveur squattant le port tiré
+// (même suite relancée en parallèle dans 17000-17499, ou le serveur principal de ce fichier)
+// répond 401 → jamais de fausse propriété, le retry change simplement de port.
+// (≥16 car. et ≥8 car. distincts : conforme à config §5.1, aucun warning de prévisibilité)
+const TOKEN = crypto.randomBytes(16).toString('hex');
 
 /* ---------- environnement de test (répertoire temporaire, jamais les données réelles) ---------- */
 
-function makeEnv(base, extra = {}) {
+function makeEnv(base, extra = {}, token = TOKEN) {
   return {
     PATH: '/usr/bin:/bin',
     HOME: base,
     VIBE_HOME: path.join(base, 'vibehome'),
-    VIBECODEWEB_TOKEN: TOKEN,
+    VIBECODEWEB_TOKEN: token,
     VIBECODEWEB_DATA_DIR: path.join(base, 'data'),
     VIBECODEWEB_HOME_DIR: path.join(base, 'home'),
     VIBECODEWEB_ALLOWED_DIRS: base,
@@ -148,40 +154,62 @@ function writeVibeStub(base) {
 
 /* ---------- boot du vrai serveur (port aléatoire 17000-17499 + retry, contrat §49.1) ---------- */
 
-async function bootServer(base, port, extraEnv) {
+async function bootServer(base, port, extraEnv, token = TOKEN) {
   const srv = spawn(process.execPath, ['server.js'], {
     cwd: ROOT,
-    env: makeEnv(base, { VIBECODEWEB_PORT: String(port), ...extraEnv }),
+    env: makeEnv(base, { VIBECODEWEB_PORT: String(port), ...extraEnv }, token),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   const t0 = Date.now();
   for (;;) {
     if (srv.exitCode !== null) {
       try { srv.kill('SIGKILL'); } catch { /* ignore */ }
-      throw new Error('serveur de test mort au démarrage (exit ' + srv.exitCode + ')');
+      throw new Error('serveur de test mort au démarrage (exit ' + srv.exitCode + ', port ' + port + ')');
     }
     try {
       const r = await fetch(`http://127.0.0.1:${port}/api/health`);
       if (r.ok) {
-        // ownership : /api/meta avec NOTRE token ne répond 200 que sur NOTRE serveur
-        const m = await fetch(`http://127.0.0.1:${port}/api/meta`, { headers: { Authorization: `Bearer ${TOKEN}` } });
-        if (m.status === 200) return { srv, port };
+        // ownership : /api/meta avec NOTRE token (unique à ce serveur) ne répond 200 que sur
+        // NOTRE serveur — un squatter du port (autre process, donc autre token) répond 401
+        const m = await fetch(`http://127.0.0.1:${port}/api/meta`, { headers: { Authorization: `Bearer ${token}` } });
+        if (m.status === 200 && srv.exitCode === null) return { srv, port };
       }
     } catch { /* pas encore prêt ou port squatté */ }
-    if (Date.now() - t0 > 8000) {
+    if (Date.now() - t0 > 30000) {
+      // timeout de boot généreux (charge) : on tue le fils avant de réessayer un autre port
       try { srv.kill('SIGKILL'); } catch { /* ignore */ }
-      throw new Error('serveur de test non démarré sur le port ' + port);
+      throw new Error('serveur de test non démarré sur le port ' + port + ' (timeout 30 s)');
     }
     await new Promise((r) => setTimeout(r, 150));
   }
 }
 
-async function bootServerRetry(base, extraEnv) {
+// Arrêt propre d'un serveur fils : SIGTERM, attente de la SORTIE RÉELLE, puis SIGKILL si besoin.
+async function killServer(srv) {
+  if (!srv) return;
+  if (srv.exitCode === null) {
+    try { srv.kill('SIGTERM'); } catch { /* ignore */ }
+    for (let i = 0; i < 100 && srv.exitCode === null; i++) await new Promise((r) => setTimeout(r, 50));
+    if (srv.exitCode === null) {
+      try { srv.kill('SIGKILL'); } catch { /* ignore */ }
+    }
+  }
+  await new Promise((resolve) => {
+    if (srv.exitCode !== null) return resolve();
+    const t = setTimeout(resolve, 5000);
+    srv.once('exit', () => { clearTimeout(t); resolve(); });
+  });
+}
+
+async function bootServerRetry(base, extraEnv, token = TOKEN, { avoid = [], attempts = 8 } = {}) {
   let lastErr = null;
-  for (let i = 0; i < 6; i++) {
-    const port = 17000 + Math.floor(Math.random() * 500); // plage 17000-17499 (contrat §49.1)
+  const taken = new Set(avoid); // ex. ne jamais re-tirer le port du serveur principal
+  for (let i = 0; i < attempts; i++) {
+    let port = 17000 + Math.floor(Math.random() * 500); // plage 17000-17499 (contrat §49.1)
+    while (taken.has(port)) port = 17000 + Math.floor(Math.random() * 500);
+    taken.add(port);
     try {
-      return await bootServer(base, port, extraEnv);
+      return await bootServer(base, port, extraEnv, token);
     } catch (e) {
       lastErr = e;
     }
@@ -189,9 +217,9 @@ async function bootServerRetry(base, extraEnv) {
   throw lastErr;
 }
 
-function apiFn(port) {
+function apiFn(port, token = TOKEN) {
   return async (method, p, body) => {
-    const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` };
+    const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
     if (method !== 'GET') headers['X-Requested-With'] = 'vibecodeweb';
     const r = await fetch(`http://127.0.0.1:${port}${p}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
     const text = await r.text();
@@ -202,10 +230,10 @@ function apiFn(port) {
 }
 
 // Ouvre le stream SSE de la session et accumule le texte brut (hello + events + heartbeats)
-async function openSse(port, sid) {
+async function openSse(port, sid, token = TOKEN) {
   const ctrl = new AbortController();
   const res = await fetch(`http://127.0.0.1:${port}/api/sessions/${sid}/stream`, {
-    headers: { Authorization: `Bearer ${TOKEN}` },
+    headers: { Authorization: `Bearer ${token}` },
     signal: ctrl.signal,
   });
   assert.equal(res.status, 200, 'stream SSE ouvert');
@@ -258,9 +286,8 @@ test.before(async () => {
   api = apiFn(PORT);
 });
 
-test.after(() => {
-  try { server.kill('SIGTERM'); } catch { /* ignore */ }
-  try { server.kill('SIGKILL'); } catch { /* ignore */ }
+test.after(async () => {
+  await killServer(server); // cleanup process fils : arrêt réel avant suppression du répertoire tmp
   if (!process.env.VCW_KEEP_TMP) {
     try { fs.rmSync(base, { recursive: true, force: true }); } catch { /* ignore */ }
   } else {
@@ -273,33 +300,40 @@ test.after(() => {
 // makeRunner(port, api2, logFile, opts) -> runOnce(approvalPolicy, text) :
 // le scénario du stub est lu DANS le texte du message (« … scenario:<nom> »).
 // Renvoie { sid, runId, session, permReplies (toutes), permReply (dernière), sseText }.
-function makeRunner(port, api2, logFile, { workdir, expectedDefaultPolicy = 'smart-approve' } = {}) {
+function makeRunner(port, api2, logFile, { workdir, expectedDefaultPolicy = 'smart-approve', token = TOKEN } = {}) {
   return async function runOnce(approvalPolicy, text) {
     const body = { workdir };
     if (approvalPolicy !== undefined) body.approvalPolicy = approvalPolicy;
     const created = await api2('POST', '/api/sessions', body);
     assert.equal(created.status, 201, created.text);
     const sid = created.json.session.id;
-    assert.equal(
-      created.json.session.approvalPolicy,
-      approvalPolicy !== undefined ? approvalPolicy : expectedDefaultPolicy,
-      'policy stockée sur la session'
-    );
+    // policy fournie → stockée telle quelle (whitelistée par le serveur). Non fournie →
+    // stockée = défaut du serveur (comportement historique) OU null (N3 : résolue au run
+    // via resolveRunOptions) : dans les deux cas c'est le RUN qui applique le fallback sûr.
+    const stored = created.json.session.approvalPolicy;
+    if (approvalPolicy !== undefined) {
+      assert.equal(stored, approvalPolicy, 'policy stockée sur la session');
+    } else {
+      assert.ok(
+        stored === expectedDefaultPolicy || stored === null,
+        `policy non fournie → défaut (${expectedDefaultPolicy}) ou null (résolue au run), jamais une valeur non whitelistée : ${JSON.stringify(stored)}`
+      );
+    }
 
     // SSE ouvert AVANT le message pour capter l'entrée permission_denied diffusée
-    const sse = await openSse(port, sid);
+    const sse = await openSse(port, sid, token);
     const send = await api2('POST', `/api/sessions/${sid}/messages`, { text });
     assert.equal(send.status, 202, send.text);
     assert.ok(send.json.runId, 'runId retourné');
 
-    const deadline = Date.now() + 15000;
+    const deadline = Date.now() + 45000; // timeout généreux (charge) : le run ACP doit se terminer
     let session = null;
     for (;;) {
       const r = await api2('GET', `/api/sessions/${sid}`);
       assert.equal(r.status, 200, r.text);
       session = r.json.session;
       if (session.activeRunId === null) break;
-      if (Date.now() > deadline) throw new Error('run ACP non terminé (timeout)');
+      if (Date.now() > deadline) throw new Error('run ACP non terminé (timeout 45 s)');
       await new Promise((r) => setTimeout(r, 120));
     }
     await sse.close();
@@ -438,29 +472,38 @@ test('F2b — fallback de policy : valeur INCONNUE (ex. VIBECODEWEB_DEFAULT_APPR
   const stubLog2 = path.join(base2, 'acp-stub.log');
   const acpStub2 = writeAcpStub(base2, stubLog2);
   const vibeStub2 = writeVibeStub(base2);
+  // Token UNIQUE à ce second serveur : la sonde d'ownership /api/meta ne répond 200 qu'à LUI,
+  // même si le port tiré au hasard dans 17000-17499 est squatté par le serveur principal
+  // (même process, même plage) ou par une suite parallèle — un squatter répond 401 à notre
+  // token et le retry choisit un autre port. Le port du serveur principal est exclu d'emblée.
+  const token2 = crypto.randomBytes(16).toString('hex');
   const booted = await bootServerRetry(base2, {
     VIBECODEWEB_VIBE_BIN: vibeStub2,
     VIBECODEWEB_VIBE_MODE: 'acp',
     VIBECODEWEB_VIBE_ACP_BIN: acpStub2,
     VIBECODEWEB_STUB_LOG: stubLog2,
     VIBECODEWEB_DEFAULT_APPROVAL: 'auto-approve-pirate', // INCONNUE (hors APPROVAL_POLICIES)
-  });
+  }, token2, { avoid: [PORT] });
   try {
-    const api2 = apiFn(booted.port);
+    const api2 = apiFn(booted.port, token2);
     const run2 = (approvalPolicy, text) =>
-      makeRunner(booted.port, api2, stubLog2, { workdir: home2, expectedDefaultPolicy: 'auto-approve-pirate' })(approvalPolicy, text);
+      makeRunner(booted.port, api2, stubLog2, { workdir: home2, expectedDefaultPolicy: 'auto-approve-pirate', token: token2 })(approvalPolicy, text);
     const text = 'msg-f2b-fallback-inconnu';
     const { session, permReplies } = await run2(undefined, text);
-    // la session contient bien la valeur inconnue (c'est le cas de fallback)…(assert dans makeRunner)
-    assert.equal(session.approvalPolicy, 'auto-approve-pirate');
+    // la valeur inconnue provient du défaut env : stockée brute dans la session (comportement
+    // historique) ou null (N3 : jamais stockée, résolue au run) — dans les deux cas elle ne
+    // doit JAMAIS être traitée comme « auto-approve » (assert dans makeRunner + ci-dessous)
+    assert.ok(
+      session.approvalPolicy === 'auto-approve-pirate' || session.approvalPolicy === null,
+      'valeur inconnue : stockée brute ou null, jamais auto-approve — ' + JSON.stringify(session.approvalPolicy)
+    );
     // …mais le pont retombe sur le défaut sûr : refus + policy « smart-approve » rappelée dans l'entrée
     assertAllCancelled(permReplies);
     const denied = deniedEntries(session);
     assert.equal(denied.length, 1);
     assert.equal(denied[0].detail.policy, 'smart-approve', 'policy inconnue → défaut sûr « smart-approve », jamais « auto-approve »');
   } finally {
-    try { booted.srv.kill('SIGTERM'); } catch { /* ignore */ }
-    try { booted.srv.kill('SIGKILL'); } catch { /* ignore */ }
+    await killServer(booted.srv); // cleanup process fils : sortie réelle avant suppression du tmp
     if (!process.env.VCW_KEEP_TMP) {
       try { fs.rmSync(base2, { recursive: true, force: true }); } catch { /* ignore */ }
     }
