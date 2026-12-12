@@ -147,13 +147,23 @@ const MEM_CTX = { config: { homeDir: HOME_DIR } };
  *   - VCW_RUN_SOURCE  : 'web' | 'gateway:<platform>[:<chatId>]' | 'cron:<jobId>' | autre source ;
  *   - VCW_RUN_CHAT    : roomId si la source est gateway.
  * Règles appliquées ici quand un contexte de run est présent (VCW_RUN_SOURCE défini) :
- *   - vcw_memory_write / vcw_soul_read / vcw_memory_read : le paramètre profile est IGNORÉ et
- *     forcé à VCW_RUN_PROFILE ; une ÉCRITURE vers un autre profil → erreur explicite ; si le
- *     run n'a pas de profil actif (VCW_RUN_PROFILE vide) → écriture refusée (lecture seule).
- *   - vcw_sessions_search / vcw_sessions_read : 'gateway:<pf>:<chat>' → seules les sessions de la
- *     même room (même gateway + même chatId, via data/gateway.json) sont visibles ; 'cron:<jobId>' →
- *     sessions du même job ; 'web' → accès complet (comportement actuel) ; toute autre source
- *     (team…) → sessions de la même source uniquement. Fail-closed si la room est introuvable.
+ *   - vcw_memory_write / vcw_soul_read / vcw_memory_read / vcw_profile_memory : le paramètre
+ *     profile (name) est IGNORÉ et forcé à VCW_RUN_PROFILE ; une ÉCRITURE vers un autre profil →
+ *     erreur explicite ; si le run n'a pas de profil actif (VCW_RUN_PROFILE vide) → écriture
+ *     refusée (lecture seule) ;
+ *   - vcw_memory_search : la boucle sur les profils est restreinte à [VCW_RUN_PROFILE] ; sans
+ *     profil actif, seule la source « web » (admin) garde l'accès complet — toute autre source
+ *     (gateway/cron/système/équipe…) → aucun profil (fail-closed) ;
+ *   - vcw_sessions_search / vcw_sessions_read / vcw_sessions_fork : 'gateway:<pf>:<chat>' → seules
+ *     les sessions de la même room (même gateway + même chatId, via data/gateway.json) sont
+ *     visibles/forkables ; 'cron:<jobId>' → sessions du même job ; 'web' → accès complet
+ *     (comportement actuel) ; toute autre source (team…) → sessions de la même source uniquement.
+ *     Fail-closed si la room est introuvable.
+ *   - vcw_skill_write : refusé quand le contexte de run vient d'une source NON « web » (gateway,
+ *     cron, système, équipe…) — l'empoisonnement persistant de skills (préchargées dans toutes
+ *     les futures sessions) est réservé à la source web (admin) ;
+ *   - vcw_delegate : en contexte de run, un agent différent de VCW_RUN_PROFILE est refusé
+ *     explicitement (pas de sous-agent cross-profils depuis un chat/cron).
  * Sans contexte de run (VCW_RUN_SOURCE absent : pont lancé hors run, ex. tests en standalone)
  * → comportement historique inchangé. */
 const RE_RUN_ID = /^[A-Za-z0-9_-]{1,64}$/; // même regex que RE_ID (redéfinie ici : évaluée au chargement)
@@ -272,11 +282,14 @@ const enabledTools = () => loadTools().filter((t) => t.enabled !== false);
  *   vcw_memory_write accepte un kind? optionnel (memory|user|soul, défaut memory)
  * Aucun secret n'est jamais loggé (stderr uniquement, sans contenu).
  *
- * F6 (audit S6) — contexte du run : le serveur pose VCW_RUN_PROFILE / VCW_RUN_SOURCE /
+ * F6 (audit S6 + S6b) — contexte du run : le serveur pose VCW_RUN_PROFILE / VCW_RUN_SOURCE /
  * VCW_RUN_CHAT au spawn de vibe (héritées par ce pont). En contexte de run, le paramètre
- * profile des outils mémoire/SOUL est forcé à VCW_RUN_PROFILE (écriture vers un autre profil
- * → erreur explicite ; run sans profil → lecture seule), et vcw_sessions_search/read sont
- * restreints aux sessions de la même source/room (web = accès complet, comportement actuel).
+ * profile/name des outils mémoire/SOUL/vcw_profile_memory est forcé à VCW_RUN_PROFILE
+ * (écriture vers un autre profil → erreur explicite ; run sans profil → lecture seule),
+ * vcw_memory_search est restreint au profil actif, vcw_sessions_search/read/fork sont restreints
+ * aux sessions de la même source/room (web = accès complet, comportement actuel),
+ * vcw_skill_write est refusé hors source « web » (anti-empoisonnement persistant) et
+ * vcw_delegate refuse tout agent différent de VCW_RUN_PROFILE.
  * tools/call résout les outils NATIFS vcw_* EN PREMIER (jamais de shadow par un outil custom,
  * l'alias « vcw_<name> » vers un nom natif est refusé — S4 résidu). */
 const RE_ID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -333,8 +346,12 @@ function nativeSessionsSearch(args) {
 }
 
 function nativeProfileMemory(args) {
-  const name = String((args && args.name) || '').trim();
+  let name = String((args && args.name) || '').trim();
   if (!RE_ID.test(name)) return { isError: true, text: 'name invalide (attendu ^[A-Za-z0-9_-]{1,64}$)' };
+  // F6 (S6b) — en contexte de run avec un profil actif, le paramètre name est IGNORÉ et forcé
+  // à VCW_RUN_PROFILE (comme vcw_memory_read / vcw_soul_read) : on ne lit jamais la mémoire
+  // d'un autre profil que celui du run courant
+  if (HAS_RUN_CTX && RUN_PROFILE) name = RUN_PROFILE;
   const memDir = path.join(HOME_DIR, 'profiles', name, 'memory');
   if (!fs.existsSync(path.join(HOME_DIR, 'profiles', name, 'profile.toml'))) {
     return { isError: true, text: `profil « ${name} » introuvable` };
@@ -537,6 +554,16 @@ function nativeSkillRead(args) {
  * ~/.vibe/skills/<name>/SKILL.md (la 1re base, inscriptible ; ~/.agents/skills reste read-only).
  * Écriture 0600 atomique via writeSkillFile (validation nom, taille, anti-symlink). */
 function nativeSkillWrite(args) {
+  // F6 (S6b) — en contexte de run, une source NON « web » (gateway, cron, système, équipe…) ne
+  // peut PAS écrire de skill : une skill écrite depuis un chat/cron serait préchargée dans TOUTES
+  // les futures sessions (empoisonnement persistant cross-profils). Seule la source web (admin)
+  // conserve vcw_skill_write. Hors contexte de run (pont standalone) → comportement historique.
+  if (HAS_RUN_CTX && runSource().kind !== 'web') {
+    return {
+      isError: true,
+      text: `écriture de skill refusée depuis la source « ${RUN_SOURCE_RAW} » : l'empoisonnement persistant de skills est réservé à la source web (admin) — F6/S6`,
+    };
+  }
   const name = String((args && args.name) || '').trim();
   const description = String((args && args.description) || '').trim();
   const content = String((args && args.content) || '');
@@ -770,6 +797,16 @@ function nativeDelegate(args) {
       resolve({ isError: true, text: 'agent invalide (^[A-Za-z0-9_-]{1,64}$)' });
       return;
     }
+    // F6 (S6b) — en contexte de run, la délégation est scopée à l'agent/profil actif du run :
+    // un agent différent de VCW_RUN_PROFILE est refusé explicitement (pas de sous-agent
+    // cross-profils depuis un chat/cron/système/équipe)
+    if (HAS_RUN_CTX && agent && agent !== RUN_PROFILE) {
+      resolve({
+        isError: true,
+        text: `délégation vers l'agent « ${agent} » refusée : en contexte de run (source « ${RUN_SOURCE_RAW} »), seul l'agent actif du run (« ${RUN_PROFILE || 'aucun'} ») est autorisé — F6/S6`,
+      });
+      return;
+    }
     const model = String((args && args.model) || '').trim();
     if (model && model.length > 100) {
       resolve({ isError: true, text: 'model invalide (> 100 car.)' });
@@ -915,6 +952,13 @@ function nativeSessionFork(args) {
     return { isError: true, text: 'sessions.json illisible' };
   }
   const sessions = Array.isArray(raw) ? raw : raw && Array.isArray(raw.sessions) ? raw.sessions : [];
+  // F6 (S6b) — même garde que vcw_sessions_read (allowedSessionIds) : en contexte de run non-web,
+  // forker une session hors du périmètre (autre room / autre job / autre source) est refusé
+  // explicitement avant toute écriture de sessions.json
+  const allowed = allowedSessionIds(sessions);
+  if (allowed && !allowed.has(id)) {
+    return { isError: true, text: `session « ${id} » hors du périmètre de ce run (source « ${RUN_SOURCE_RAW} » : même room/source uniquement — F6/S6)` };
+  }
   const src = sessions.find((x) => x && x.id === id);
   if (!src) return { isError: true, text: `session « ${id} » introuvable` };
   const now = new Date().toISOString();
@@ -960,6 +1004,13 @@ function nativeMemorySearch(args) {
   } catch {
     return { text: 'Aucun profil (mémoire vide).' };
   }
+  // F6 (S6b) — en contexte de run, la boucle sur les profils est restreinte au profil actif du
+  // run ([VCW_RUN_PROFILE]) ; sans profil actif, seule la source « web » (admin) garde l'accès
+  // complet — toute autre source (gateway/cron/système/équipe…) → aucun profil (fail-closed)
+  if (HAS_RUN_CTX) {
+    if (RUN_PROFILE) profiles = profiles.filter((n) => n === RUN_PROFILE);
+    else if (runSource().kind !== 'web') profiles = [];
+  }
   const hits = [];
   for (const name of profiles.sort()) {
     const memDir = path.join(root, name, 'memory');
@@ -996,7 +1047,7 @@ const NATIVE_TOOLS = [
   },
   {
     name: 'vcw_profile_memory',
-    description: 'Lit la mémoire d\'un profil d\'agent (SOUL.md + memory/MEMORY.md + memory/USER.md sous ~/.vibecodeweb/profiles/<nom>/).',
+    description: 'Lit la mémoire d\'un profil d\'agent (SOUL.md + memory/MEMORY.md + memory/USER.md sous ~/.vibecodeweb/profiles/<nom>/). En contexte de run, name est forcé au profil actif du run (F6/S6).',
     inputSchema: { type: 'object', properties: { name: { type: 'string', description: 'nom du profil' } }, required: ['name'] },
     run: nativeProfileMemory,
   },
@@ -1059,7 +1110,7 @@ const NATIVE_TOOLS = [
   },
   {
     name: 'vcw_skill_write',
-    description: 'Écrit ou met à jour une skill dans ~/.vibe/skills/<name>/SKILL.md (self-improvement façon Hermes : quand tu formalises une procédure réutilisable, écris-la ici).',
+    description: 'Écrit ou met à jour une skill dans ~/.vibe/skills/<name>/SKILL.md (self-improvement façon Hermes : quand tu formalises une procédure réutilisable, écris-la ici). REFUSÉ en contexte de run hors source web (anti-empoisonnement persistant cross-profils — F6/S6).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1145,7 +1196,7 @@ const NATIVE_TOOLS = [
   },
   {
     name: 'vcw_delegate',
-    description: 'Délègue une sous-tâche à un sous-agent vibe isolé (workdir temporaire, session indépendante, façon Hermes « delegate ») et retourne sa réponse finale. À utiliser pour paralléliser ou isoler une tâche.',
+    description: 'Délègue une sous-tâche à un sous-agent vibe isolé (workdir temporaire, session indépendante, façon Hermes « delegate ») et retourne sa réponse finale. À utiliser pour paralléliser ou isoler une tâche. En contexte de run, agent doit être le profil actif du run (F6/S6).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1173,7 +1224,7 @@ const NATIVE_TOOLS = [
   },
   {
     name: 'vcw_sessions_fork',
-    description: 'Fork une session (façon Hermes) : crée une NOUVELLE session avec le transcript copié (vibeSessionId remis à zéro). Utile pour explorer une piste sans perdre la conversation en cours.',
+    description: 'Fork une session (façon Hermes) : crée une NOUVELLE session avec le transcript copié (vibeSessionId remis à zéro). Utile pour explorer une piste sans perdre la conversation en cours. En contexte de run non-web, seule une session du même périmètre (même room/source) peut être forkée (F6/S6).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1187,7 +1238,7 @@ const NATIVE_TOOLS = [
   },
   {
     name: 'vcw_memory_search',
-    description: 'Recherche plein texte dans la mémoire persistante de tous les profils (~/.vibecodeweb/profiles/*/memory/*.md).',
+    description: 'Recherche plein texte dans la mémoire persistante des profils (~/.vibecodeweb/profiles/*/memory/*.md). En contexte de run, restreint au profil actif du run (F6/S6).',
     inputSchema: {
       type: 'object',
       properties: { q: { type: 'string', description: 'texte à rechercher (>= 2 caractères)' } },

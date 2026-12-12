@@ -18,6 +18,9 @@
 //   approvalPolicy  = session.approvalPolicy || settings.v9.platformApprovals[source] || config.defaultApproval
 //   toolGlobs       = settings.v9.platformToolsets[source] || [] (+ NATIVE_READONLY_TOOLS forcés
 //                     quand un toolset est défini pour la source — F4 : jamais '*vcw_*') ;
+//                     S6b (relecteur verify-S3S6) : un glob « namespace entier » explicite
+//                     ('*', 'vcw_*', '*vcw_*', 'vcw*', 'vcwx_*'…) est INVALIDE — filtré ici et
+//                     dans sanitizeV9, jamais émis tel quel ;
 //                     FAIL-CLOSED (relecteur S4 finding 4) : si le toolset de la source existe
 //                     mais ne contient AUCUN glob valide, on émet quand même un --enabled-tools
 //                     restrictif (NATIVE_READONLY_TOOLS) au lieu de retomber sur « aucun
@@ -41,8 +44,31 @@ export const APPROVAL_POLICIES = ['ask', 'accept-edits', 'smart-approve', 'auto-
 // plafond du prefix SOUL injecté dans le prompt (§48.5 : tronqué à 8 000 car.)
 export const SOUL_MAX_CHARS = 8000;
 // glob d'outils autorisé dans platformToolsets (noms d'outils vibe : file_system.bash,
-// mcp__serveur__outil, *vcw_*…) — pas d'espace, pas de /, pas de contrôle
+// mcp__serveur__outil, fs_*…) — pas d'espace, pas de /, pas de contrôle
 export const RE_TOOL_GLOB = /^[A-Za-z0-9_*?[\].:-]{1,128}$/;
+// S6b (relecteur verify-S3S6) — globs « namespace entier » INTERDITS dans platformToolsets :
+// '*' matche TOUS les outils (dont les customs vcwx_* type=command exécutés sur le serveur) ;
+// 'vcw_*' / '*vcw_*' / 'vcw*' matchent tous les natifs vcw_* (dont les ÉCRITURES :
+// vcw_skill_write, vcw_memory_write, vcw_delegate, vcw_sessions_fork, kanban…) ; 'vcwx_*' matche
+// tous les customs. Un tel glob est traité comme INVALIDE (filtré dans resolveRunOptions ET dans
+// sanitizeV9) : jamais émis tel quel dans --enabled-tools ; si le toolset de la source ne contient
+// plus aucun glob valide → fail-closed (NATIVE_READONLY_TOOLS + toolsetFailClosed).
+function globToRegExp(glob) {
+  let re = '';
+  for (const ch of String(glob)) {
+    if (ch === '*') re += '.*';
+    else if (ch === '?') re += '.';
+    else re += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp(`^${re}$`);
+}
+// vrai si le glob matche tout le namespace vcw_ (natifs, dont écritures) ou tout vcwx_ (customs)
+export function isUnsafeToolGlob(glob) {
+  if (typeof glob !== 'string' || !RE_TOOL_GLOB.test(glob)) return false; // invalide syntaxiquement = filtré ailleurs
+  let re;
+  try { re = globToRegExp(glob); } catch { return true; }
+  return (re.test('vcw_memory_read') && re.test('vcw_skill_write')) || (re.test('vcwx_a') && re.test('vcwx_b'));
+}
 // F4 (audit S4, docs/AUDIT-2026-12-12.md §1 S4 / §5 F4) — liste EXPLICITE des outils natifs
 // du pont MCP « vibecodeweb-tools » en LECTURE seule, forcés quand un toolset est défini pour
 // une source. On ne force JAMAIS le glob '*vcw_*' : il laisserait passer les outils natifs en
@@ -117,7 +143,9 @@ export function resolveRunOptions(args = {}) {
   const raw = ts[source];
   if (Array.isArray(raw)) {
     toolGlobs = raw
-      .filter((g) => typeof g === 'string' && RE_TOOL_GLOB.test(g))
+      // S6b — les globs « namespace entier » ('*', 'vcw_*', '*vcw_*', 'vcwx_*'…) sont INVALIDES :
+      // jamais émis tels quels (fail-closed si plus aucun glob valide ne reste)
+      .filter((g) => typeof g === 'string' && RE_TOOL_GLOB.test(g) && !isUnsafeToolGlob(g))
       .slice(0, V9_GLOBS_MAX_PER_SOURCE);
     if (raw.length > 0 && toolGlobs.length === 0) {
       toolGlobs = [...NATIVE_READONLY_TOOLS];
@@ -230,7 +258,9 @@ export function sanitizeV9(v9) {
       if (n >= V9_SOURCES_MAX) break;
       if (!RE_SOURCE.test(k) || !Array.isArray(val)) continue;
       const globs = val
-        .filter((g) => typeof g === 'string' && RE_TOOL_GLOB.test(g))
+        // S6b — globs « namespace entier » ('*', 'vcw_*'…) retirés ici aussi : jamais persistés
+        // tels quels dans settings.json (resolveRunOptions les traiterait en fail-closed)
+        .filter((g) => typeof g === 'string' && RE_TOOL_GLOB.test(g) && !isUnsafeToolGlob(g))
         .slice(0, V9_GLOBS_MAX_PER_SOURCE);
       if (globs.length > 0) {
         m[k] = globs;

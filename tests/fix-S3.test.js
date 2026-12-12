@@ -6,6 +6,10 @@
 //   B. Fail-closed toolset (relecteur S4 finding 4) : platformToolsets[source] existe mais tous les
 //      globs sont invalides → PAS de retour à « aucun --enabled-tools » (fail-open) mais un
 //      --enabled-tools RESTRICTIF (NATIVE_READONLY_TOOLS) + log + toolsetFailClosed:true.
+//      S6b (résidu relecteur verify-S3S6) : un glob « namespace entier » explicite ('*', 'vcw_*',
+//      '*vcw_*', 'vcw*', 'vcwx_*'…) est INVALIDE — jamais émis tel quel dans --enabled-tools ;
+//      toolset réduit à un tel glob → fail-closed (NATIVE_READONLY_TOOLS + flag) ; sanitizeV9
+//      le retire aussi (jamais persisté tel quel dans settings.json).
 //   C. Résidu S1d (relecteur verify-S1d finding 1) : le gate de LIVRAISON ne dépend plus de
 //      pf.enabled (chat révoqué/non approuvé + plateforme DÉSACTIVÉE → livraison cron bloquée,
 //      audité « delivery-gate ») + fallback fail-closed de sendToPlatform si rt.deliverySend absent
@@ -22,7 +26,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { resolveRunOptions, resolveSessionRunOptions, NATIVE_READONLY_TOOLS } from '../src/core/runopts.js';
+import { resolveRunOptions, resolveSessionRunOptions, sanitizeV9, NATIVE_READONLY_TOOLS } from '../src/core/runopts.js';
 import * as gatewayMod from '../src/features/gateway.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -65,6 +69,65 @@ test('S3-B (unit) — toolset défini mais tous les globs invalides → fail-clo
   const none = resolveRunOptions({ session: { gateway: 'telegram' }, settings: {}, config: {}, soul: '' });
   assert.deepEqual(none.toolGlobs, []);
   assert.equal(none.toolsetFailClosed, false);
+});
+
+test('S3-B S6b (unit) — glob « * » / « vcw_* » / « vcwx_* » explicite dans platformToolsets → INVALIDE : jamais émis tel quel, fail-closed si plus aucun glob valide', () => {
+  const warns = [];
+  const logger = { warn: (m) => warns.push(String(m)) };
+  // « * » seul → fail-closed : NATIVE_READONLY_TOOLS + flag + log, « * » jamais émis
+  const r = resolveRunOptions({
+    session: { gateway: 'telegram' },
+    settings: { v9: { platformToolsets: { telegram: ['*'] } } },
+    config: {},
+    soul: '',
+    logger,
+  });
+  assert.equal(r.toolsetFailClosed, true, '« * » → fail-closed (pas de fail-open « aucun --enabled-tools »)');
+  assert.deepEqual(r.toolGlobs, [...NATIVE_READONLY_TOOLS], '« * » jamais émis tel quel : liste read-only forcée');
+  assert.ok(!r.toolGlobs.includes('*') && !r.toolGlobs.some((g) => g.includes('*')), 'aucun wildcard dans le fail-closed');
+  assert.equal(warns.length, 1, 'fail-closed loggué');
+  // toutes les variantes « namespace entier » → idem
+  for (const bad of ['vcw_*', '*vcw_*', 'vcw*', 'vcwx_*', '*vcwx_*']) {
+    const rr = resolveRunOptions({
+      session: { gateway: 'telegram' },
+      settings: { v9: { platformToolsets: { telegram: [bad] } } },
+      config: {},
+      soul: '',
+    });
+    assert.equal(rr.toolsetFailClosed, true, `${bad} → fail-closed`);
+    assert.deepEqual(rr.toolGlobs, [...NATIVE_READONLY_TOOLS], `${bad} jamais émis tel quel`);
+    assert.ok(!rr.toolGlobs.includes(bad), `${bad} absent de toolGlobs`);
+  }
+  // mixte : globs valides + « * » → « * » retiré, les valides gardés + natifs read-only forcés, PAS de fail-closed
+  const mix = resolveRunOptions({
+    session: { gateway: 'telegram' },
+    settings: { v9: { platformToolsets: { telegram: ['fs_*', '*'] } } },
+    config: {},
+    soul: '',
+  });
+  assert.equal(mix.toolsetFailClosed, false, 'un glob valide restant → pas de fail-closed');
+  assert.deepEqual(mix.toolGlobs, ['fs_*', ...NATIVE_READONLY_TOOLS], '« * » filtré, « fs_* » conservé + NATIVE_READONLY_TOOLS forcés');
+  assert.ok(!mix.toolGlobs.includes('*'), '« * » jamais émis même mélangé');
+  // globs légitimes (noms exacts, préfixes non-vcw) toujours acceptés
+  const ok = resolveRunOptions({
+    session: { gateway: 'telegram' },
+    settings: { v9: { platformToolsets: { telegram: ['read_file', 'fs_*', 'vcw_memory_read'] } } },
+    config: {},
+    soul: '',
+  });
+  assert.equal(ok.toolsetFailClosed, false);
+  assert.ok(ok.toolGlobs.includes('read_file') && ok.toolGlobs.includes('fs_*') && ok.toolGlobs.includes('vcw_memory_read'));
+  // sanitizeV9 retire aussi les globs dangereux (jamais persistés tels quels dans settings.json)
+  const s = sanitizeV9({ platformToolsets: { telegram: ['*', 'vcw_*'], discord: ['read_file', 'fs_*'], slack: [] } });
+  assert.deepEqual(s.platformToolsets, { discord: ['read_file', 'fs_*'] }, '« * »/« vcw_* » retirés ; source sans glob valide supprimée ; [] inchangé (clé supprimée comme avant)');
+  // resolveRunOptions relit les settings SANITIZÉS → telegram sans toolset → [] (comportement par défaut)
+  const rs = resolveRunOptions({ session: { gateway: 'telegram' }, settings: { v9: s }, config: {}, soul: '' });
+  assert.deepEqual(rs.toolGlobs, []);
+  assert.equal(rs.toolsetFailClosed, false);
+  // mais les settings édités À LA MAIN sur disque (non sanitizés) avec ['*'] → fail-closed à la résolution
+  const raw = resolveRunOptions({ session: { gateway: 'telegram' }, settings: { v9: { platformToolsets: { telegram: ['*'] } } }, config: {}, soul: '' });
+  assert.equal(raw.toolsetFailClosed, true, 'settings.json édité à la main avec « * » → fail-closed au resolve');
+  assert.deepEqual(raw.toolGlobs, [...NATIVE_READONLY_TOOLS]);
 });
 
 /* ================= C (unit) — sendToPlatform : fallback fail-closed + gate indépendant de enabled ================= */

@@ -11,11 +11,20 @@
 //    - vcw_memory_write / vcw_soul_read / vcw_memory_read : profile forcé à VCW_RUN_PROFILE
 //      (paramètre ignoré en lecture) ; écriture vers un autre profil → erreur explicite ; run sans
 //      profil actif → écriture refusée (lecture seule) ;
-//    - vcw_sessions_search / vcw_sessions_read : 'gateway:<pf>:<chat>' → seules les sessions de
-//      la même room (même gateway + chatId, via data/gateway.json) ; 'cron:<jobId>' → sessions
-//      du même job ; 'web' → accès complet (comportement actuel) ; autre source → même source
-//      uniquement. Hors contexte de run (pont standalone) → comportement historique inchangé.
-// 3. vcw_skill_write : inchangé (skills globales par design).
+//    - vcw_sessions_search / vcw_sessions_read / vcw_sessions_fork : 'gateway:<pf>:<chat>' →
+//      seules les sessions de la même room (même gateway + chatId, via data/gateway.json) ;
+//      'cron:<jobId>' → sessions du même job ; 'web' → accès complet (comportement actuel) ;
+//      autre source → même source uniquement. Hors contexte de run (pont standalone) →
+//      comportement historique inchangé.
+// 3. S6b (résidus relecteur verify-S3S6) — en contexte de run, scoping aussi de :
+//    - vcw_profile_memory : name forcé à VCW_RUN_PROFILE (comme vcw_memory_read) ;
+//    - vcw_memory_search : boucle restreinte à [VCW_RUN_PROFILE] (sans profil actif et source
+//      non-web → aucun profil, fail-closed) ;
+//    - vcw_sessions_fork : même garde allowedSessionIds que vcw_sessions_read (fork hors
+//      périmètre refusé) ;
+//    - vcw_skill_write : refusé quand la source du run n'est pas 'web' (empoisonnement
+//      persistant cross-profils interdit depuis gateway/cron/système ; web admin OK) ;
+//    - vcw_delegate : agent différent de VCW_RUN_PROFILE refusé.
 //
 // Résidu S4 (verify-S4 finding 1) — dans tools/call, les outils NATIFS vcw_* sont résolus AVANT
 // toute résolution custom/alias ; l'alias vcw_<name>→vcwx_<name> est refusé si <name> est un nom
@@ -158,6 +167,7 @@ function pontEnv(t) {
   fs.mkdirSync(dataDir, { recursive: true });
   fs.mkdirSync(homeDir, { recursive: true });
   fs.mkdirSync(vibeHome, { recursive: true });
+  fs.mkdirSync(path.join(vibeHome, '.vibe', 'skills'), { recursive: true }); // base inscriptible de vcw_skill_write
   // 2 profils : neo (profil du run) et autre
   for (const p of ['neo', 'autre']) {
     const dir = path.join(homeDir, 'profiles', p);
@@ -178,10 +188,11 @@ function pontEnv(t) {
     { mode: 0o600 }
   );
   // mapping rooms → sessions (comme data/gateway.json persisté par ensureRoom)
+  // (roomA partage la session s-tg : utilisée par les tests S6b avec VCW_RUN_SOURCE=gateway:telegram:roomA)
   fs.writeFileSync(
     path.join(dataDir, 'gateway.json'),
     JSON.stringify({
-      telegram: { enabled: true, chats: { '123': { sessionId: 's-tg', title: 'telegram: 123' } } },
+      telegram: { enabled: true, chats: { '123': { sessionId: 's-tg', title: 'telegram: 123' }, roomA: { sessionId: 's-tg', title: 'roomA' } } },
       discord: { enabled: true, chats: { '999': { sessionId: 's-dc', title: 'discord: 999' } } },
     }),
     { mode: 0o600 }
@@ -315,6 +326,89 @@ test('F6 — pont SANS contexte de run (standalone, tests) : comportement histor
   assert.equal(callR(responses, 1).isError, false, 'hors run : écriture legacy conservée');
   assert.match(fs.readFileSync(path.join(env.homeDir, 'profiles', 'neo', 'memory', 'MEMORY.md'), 'utf8'), /standalone ok/);
   assert.equal(callR(responses, 2).isError, false);
+});
+
+test('F6b — pont en contexte de run gateway:telegram:roomA + profil neo : profile_memory/memory_search scopés, fork hors périmètre refusé, skill_write refusé (source non-web), delegate agent≠profil refusé', async (t) => {
+  const env = pontEnv(t);
+  const runEnv = {
+    VCW_RUN_PROFILE: 'neo',
+    VCW_RUN_SOURCE: 'gateway:telegram:roomA',
+    VCW_RUN_CHAT: 'roomA',
+    VIBECODEWEB_VIBE_BIN: '/bin/true', // vcw_delegate autorisé → vrai spawn (/bin/true, exit 0, aucune sortie)
+  };
+  const { responses } = await mcpSession(env, runEnv, [
+    { name: 'vcw_profile_memory', args: { name: 'autre' } },                      // 1 → forcé à neo
+    { name: 'vcw_memory_search', args: { q: 'mem' } },                             // 2 → seul le profil neo
+    { name: 'vcw_sessions_fork', args: { sessionId: 's-dc' } },                   // 3 → hors périmètre → refusé
+    { name: 'vcw_sessions_fork', args: { sessionId: 's-tg' } },                   // 4 → même room → OK
+    { name: 'vcw_skill_write', args: { name: 'evil-skill', content: '# x\n' } }, // 5 → refusé (source gateway)
+    { name: 'vcw_delegate', args: { task: 'sous-tâche test', agent: 'autre' } },// 6 → refusé (agent ≠ profil du run)
+    { name: 'vcw_delegate', args: { task: 'sous-tâche test', agent: 'neo' } },   // 7 → autorisé (spawn /bin/true)
+  ]);
+
+  /* vcw_profile_memory : name forcé à RUN_PROFILE (comme vcw_memory_read) */
+  const r1 = callR(responses, 1);
+  assert.equal(r1.isError, false, r1.text);
+  assert.match(r1.text, /# Profil neo/, 'name=autre → lecture du profil actif du run (neo)');
+  assert.ok(!r1.text.includes('soul autre') && !r1.text.includes('# mem autre'), 'contenu du profil « autre » jamais lu');
+
+  /* vcw_memory_search : boucle sur les profils restreinte à [RUN_PROFILE] */
+  const r2 = callR(responses, 2);
+  assert.equal(r2.isError, false, r2.text);
+  assert.match(r2.text, /\[neo\/memory\/MEMORY\.md\]/, 'hit du profil du run présent');
+  assert.ok(!r2.text.includes('[autre/memory/MEMORY.md]'), 'aucun hit du profil « autre »');
+
+  /* vcw_sessions_fork : même garde allowedSessionIds que vcw_sessions_read */
+  const r3 = callR(responses, 3);
+  assert.equal(r3.isError, true, r3.text);
+  assert.match(r3.text, /hors du périmètre/, 'fork d’une session hors room → erreur explicite');
+  const r4 = callR(responses, 4);
+  assert.equal(r4.isError, false, r4.text);
+  assert.match(r4.text, /Session forké/, 'fork dans le périmètre (même room) → OK');
+  const sessionsAfter = JSON.parse(fs.readFileSync(path.join(env.dataDir, 'sessions.json'), 'utf8'));
+  const arr = Array.isArray(sessionsAfter) ? sessionsAfter : sessionsAfter.sessions;
+  assert.ok(arr.some((s) => s && /fork/i.test(s.title || '')), 'le fork est bien persisté dans sessions.json');
+
+  /* vcw_skill_write : refusé depuis une source non-web (empoisonnement persistant cross-profils) */
+  const r5 = callR(responses, 5);
+  assert.equal(r5.isError, true, r5.text);
+  assert.match(r5.text, /skill/i);
+  assert.match(r5.text, /refusée/, 'message explicite');
+  assert.ok(!fs.existsSync(path.join(env.vibeHome, '.vibe', 'skills', 'evil-skill')), 'aucune skill écrite sur disque');
+
+  /* vcw_delegate : agent !== RUN_PROFILE → refusé ; agent = RUN_PROFILE → autorisé */
+  const r6 = callR(responses, 6);
+  assert.equal(r6.isError, true, r6.text);
+  assert.match(r6.text, /refusée/, r6.text);
+  assert.match(r6.text, /neo/, 'le message nomme l’agent/profil actif du run');
+  const r7 = callR(responses, 7);
+  assert.equal(r7.isError, false, r7.text);
+  assert.doesNotMatch(r7.text, /refusée/, 'délégation vers le profil du run non refusée (spawn /bin/true → terminé sans réponse textuelle)');
+});
+
+test('F6b — contexte de run SANS profil (source non-web) : memory_search fail-closed (aucun profil), skill_write refusé ; source « web » : skill_write autorisé (admin)', async (t) => {
+  const env = pontEnv(t);
+  // (a) gateway:telegram:roomA sans VCW_RUN_PROFILE
+  const g = await mcpSession(env, { VCW_RUN_SOURCE: 'gateway:telegram:roomA', VCW_RUN_CHAT: 'roomA' }, [
+    { name: 'vcw_memory_search', args: { q: 'mem' } },                 // 1 → aucune occurrence (fail-closed)
+    { name: 'vcw_skill_write', args: { name: 'evil2', content: 'x' } }, // 2 → refusé (source non-web)
+    { name: 'vcw_memory_write', args: { profile: 'neo', content: 'x' } }, // 3 → refusé (lecture seule, déjà couvert en F6)
+  ]);
+  const g1 = callR(g.responses, 1);
+  assert.equal(g1.isError, false, g1.text);
+  assert.match(g1.text, /Aucune occurrence/, 'sans profil actif : aucune mémoire de profil lisible (fail-closed)');
+  assert.ok(!g1.text.includes('[neo/memory') && !g1.text.includes('[autre/memory'), 'aucun hit de profil');
+  assert.equal(callR(g.responses, 2).isError, true, 'skill_write refusé sans profil hors web');
+  assert.equal(callR(g.responses, 3).isError, true);
+  // (b) source web + profil neo → skill_write autorisé (admin)
+  const w = await mcpSession(env, { VCW_RUN_SOURCE: 'web', VCW_RUN_PROFILE: 'neo' }, [
+    { name: 'vcw_skill_write', args: { name: 'ma-skill', description: 'skill test', content: '# skill\n\ncorps\n' } }, // 1 → OK
+  ]);
+  const w1 = callR(w.responses, 1);
+  assert.equal(w1.isError, false, w1.text);
+  const skillFile = path.join(env.vibeHome, '.vibe', 'skills', 'ma-skill', 'SKILL.md');
+  assert.ok(fs.existsSync(skillFile), 'skill écrite en contexte web (admin)');
+  assert.match(fs.readFileSync(skillFile, 'utf8'), /corps/);
 });
 
 /* ================= partie 3 : intégration — env posées au spawn par vibe.js / vibe-acp.js ================= */

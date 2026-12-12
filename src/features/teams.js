@@ -73,6 +73,7 @@ import {
 } from './mcp.js';
 import { RE_AGENT_ID } from './mistral.js';
 import { sanitizedChildEnv } from '../core/config.js';
+import { runContextEnv } from '../core/vibe-acp.js'; // F6 (S6b) — contexte de run posé au spawn du membre (aucun cycle : vibe-acp.js n'importe ni teams ni features.js)
 
 /* ================= Constantes ================= */
 
@@ -458,9 +459,16 @@ export function register(ctx) {
       args.push('--output-dir', outDir);
       logger.info('team spawn membre vibe', member.agent, JSON.stringify(elidePrompt(args)));
 
+      // F6 (S6b) — contexte de run posé au spawn du membre (hérité par le pont MCP fils du vibe
+      // spawné, sinon il retomberait en accès complet) : profil = agent du membre
+      // (VCW_RUN_PROFILE → mémoire/SOUL scopées à ce profil), source explicite « team:<teamId> »
+      // → sessions hors périmètre illisibles, vcw_skill_write refusé (source hors « web »)
+      const runEnv = runContextEnv({ id: team.id, agent: member.agent }, config, {});
+      if (RE_ID.test(team.id)) runEnv.VCW_RUN_SOURCE = `team:${team.id}`;
+
       let child;
       try {
-        child = spawn(vibeBin(ctx), args, { env: sanitizedChildEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+        child = spawn(vibeBin(ctx), args, { env: { ...sanitizedChildEnv(), ...runEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
       } catch (e) {
         reject(e);
         return;

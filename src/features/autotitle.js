@@ -17,12 +17,13 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { auditCall } from './mcp.js';
 import { sanitizedChildEnv } from '../core/config.js';
+import { runContextEnv } from '../core/vibe-acp.js'; // F6 (S6b) — contexte de run posé au spawn (aucun cycle : vibe-acp.js n'importe ni autotitle ni features.js)
 
 const TITLE_TIMEOUT_MS = 60_000;
 const DELEGATE_APPROVALS = ['ask', 'accept-edits', 'smart-approve', 'auto-approve'];
 
 // mini-run vibe isolé → dernière réponse assistant (même contrat que vcw_delegate)
-function summarizeTitle(ctx, task) {
+function summarizeTitle(ctx, session, task) {
   return new Promise((resolve) => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-title-'));
     const approval = String(process.env.VIBECODEWEB_DELEGATE_APPROVAL || 'smart-approve');
@@ -34,12 +35,20 @@ function summarizeTitle(ctx, task) {
       '--approval-policy', DELEGATE_APPROVALS.includes(approval) ? approval : 'smart-approve',
       '--output-dir', path.join(tmp, 'runs'),
     ];
+    // F6 (S6b) — contexte de run FAIL-CLOSED pour ce mini-run système : runContextEnv pose le
+    // marqueur de contexte de run (VCW_RUN_SOURCE), puis la source est forcée à
+    // « system:autotitle » et AUCUN profil n'est posé (pas de VCW_RUN_PROFILE) → le pont MCP
+    // fils du vibe spawné retombe en lecture seule (écritures mémoire/skill refusées) et sans
+    // session lisible (source « system:autotitle » = hors périmètre, fail-closed).
+    const runEnv = runContextEnv({ id: session && session.id }, ctx.config, {});
+    runEnv.VCW_RUN_SOURCE = 'system:autotitle';
+    delete runEnv.VCW_RUN_PROFILE; // défensif : aucun profil pour un run système (lecture seule)
     const cleanup = () => {
       try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore */ }
     };
     let child;
     try {
-      child = spawn(ctx.config.vibeBin, runArgs, { env: sanitizedChildEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+      child = spawn(ctx.config.vibeBin, runArgs, { env: { ...sanitizedChildEnv(), ...runEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
     } catch {
       cleanup();
       resolve('');
@@ -108,7 +117,7 @@ export function register(ctx) {
           const task =
             'En 3 à 8 mots, donne un titre court pour cette conversation (français, sans ponctuation ' +
             'finale, sans guillemets, pas de préfixe) :\n\n' + excerpt;
-          const title = (await summarizeTitle(ctx, task)).replace(/^["']|["']$/g, '').trim();
+          const title = (await summarizeTitle(ctx, session, task)).replace(/^["']|["']$/g, '').trim();
           if (title) {
             session.title = title.slice(0, 80);
             session.titleAuto = false;
