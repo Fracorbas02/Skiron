@@ -7,7 +7,9 @@
 //   scoping S6 du pont MCP) ; repli LIKE %q% (échappé) si q < 3 car. (min d'un trigram).
 //   AUCUNE syntaxe MATCH n'est exposée à l'utilisateur : la requête est toujours quotée.
 // - source = tableau de sessions (legacy) ou store (listSessions/getSession) → balayage en
-//   mémoire (indexOf sur le JSON des entries), comportement historique inchangé.
+//   mémoire sur entryIndexText (P2.res : plus de JSON.stringify brut) ; un store qui expose
+//   son handle db (state.db) est redirigé vers FTS5, et la voie legacy store est plafonnée
+//   à STORE_FACADE_MAX_SESSIONS sessions chargées.
 // Utilisée par GET /api/sessions/search (server.js) et le pont MCP (vcw_sessions_search).
 
 export const SEARCH_MIN_Q = 2;
@@ -139,6 +141,10 @@ function searchSessionsDb(db, q, opts = {}) {
   return { q: query, totalSessions, hits };
 }
 
+// P2.res — plafond de la façade legacy « store » (listSessions + getSession) quand aucun handle
+// db n'est exposé : au plus 200 sessions chargées (jamais tous les transcripts en mémoire).
+export const STORE_FACADE_MAX_SESSIONS = 200;
+
 // sessions : liste des sessions (avec entries). q : texte recherché (>= 2 car., insensible à la casse).
 // Retourne { q, totalSessions, hits:[{ sessionId, title, kind, profile, projectId, ts, snippet }] }.
 function searchSessionsInMemory(sessions, q, { limit = SEARCH_MAX_HITS, before = 120, after = 240 } = {}) {
@@ -149,9 +155,11 @@ function searchSessionsInMemory(sessions, q, { limit = SEARCH_MAX_HITS, before =
   for (const s of list) {
     if (!s || typeof s !== 'object') continue;
     for (const e of s.entries || []) {
-      const blob = JSON.stringify(e);
-      const i = blob.toLowerCase().indexOf(query);
-      if (i < 0) continue;
+      // P2.res — anti-fuite : le match et le snippet portent sur entryIndexText(e) (texte
+      // affichable indexé, tronqué), JAMAIS sur JSON.stringify(e) brut — un secret placé dans
+      // un champ non indexé (detail, data, meta…) n'est ni trouvé ni exposé en snippet.
+      const text = entryIndexText(e);
+      if (!text || foldText(text).indexOf(foldText(query)) < 0) continue;
       hits.push({
         sessionId: s.id,
         title: s.title || null,
@@ -159,7 +167,7 @@ function searchSessionsInMemory(sessions, q, { limit = SEARCH_MAX_HITS, before =
         profile: s.profile || null,
         projectId: s.projectId || null,
         ts: e.ts || e.createdAt || null,
-        snippet: blob.slice(Math.max(0, i - before), i + after),
+        snippet: snippetAround(text, query, before, after),
       });
       if (hits.length >= limit) return { q: query, totalSessions: list.length, hits };
     }
@@ -168,14 +176,21 @@ function searchSessionsInMemory(sessions, q, { limit = SEARCH_MAX_HITS, before =
 }
 
 // Façade searchSessions(source, q, opts) — dispatch selon la source :
-// handle db (a .prepare) → FTS5 (P2.8) ; store (listSessions/getSession) ou tableau de
-// sessions → balayage en mémoire (legacy) ; autre → résultat vide (jamais de throw).
+// handle db (a .prepare) → FTS5 (P2.8) ; store (listSessions/getSession) exposant un handle
+// db → redirigé vers FTS5 (P2.res) ; store sans handle db ou tableau de sessions → balayage
+// en mémoire (legacy, plafonné à STORE_FACADE_MAX_SESSIONS pour un store) ; autre → vide.
 export function searchSessions(source, q, opts = {}) {
   if (Array.isArray(source)) return searchSessionsInMemory(source, q, opts);
   if (source && typeof source.prepare === 'function') return searchSessionsDb(source, q, opts);
   if (source && typeof source.listSessions === 'function' && typeof source.getSession === 'function') {
-    // store sans handle db exposé : on recharge les sessions (avec entries) et on balaye en mémoire
-    return searchSessionsInMemory(source.listSessions().map((m) => source.getSession(m.id)), q, opts);
+    // P2.res — redirige vers le handle db quand le store l'expose (state.db = source unique) :
+    // plus de rechargement de toutes les sessions (avec transcripts) en mémoire.
+    const handle = source.db || source.stateDb || null;
+    if (handle && typeof handle.prepare === 'function') return searchSessionsDb(handle, q, opts);
+    // appelant legacy (store JSON pur, sans handle db) : version PLAFONNÉE — au plus
+    // STORE_FACADE_MAX_SESSIONS sessions chargées via getSession.
+    const metas = source.listSessions().slice(0, STORE_FACADE_MAX_SESSIONS);
+    return searchSessionsInMemory(metas.map((m) => m && source.getSession(m.id)), q, opts);
   }
   return { q: String(q ?? '').trim().toLowerCase(), totalSessions: 0, hits: [] };
 }

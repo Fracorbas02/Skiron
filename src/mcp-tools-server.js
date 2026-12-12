@@ -93,7 +93,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { sanitizedChildEnv } from './core/config.js';
-import { searchSessions, snippetAround } from './core/search.js'; // P2.8 — recherche FTS5 (module pur, aucun import node:sqlite → aucun cycle avec le garde-fou boot)
+import { searchSessions, snippetAround, entryIndexText, foldText } from './core/search.js'; // P2.8 — recherche FTS5 (module pur, aucun import node:sqlite → aucun cycle avec le garde-fou boot) ; P2.res — entryIndexText/foldText pour le repli anti-fuite
 import { isBlockedIp, safeLookup } from './core/netguard.js'; // SSRF VULN-01 (définitions déplacées dans core/netguard.js)
 import { withLockSync } from './core/lock.js'; // M9 — verrou cross-process partagé avec l'API web
 import { readDoc, writeDoc, RE_KIND, MEMORY_KINDS } from './core/memory.js'; // v9 §48.1 — mémoire/persona des profils
@@ -516,6 +516,46 @@ function readTextSafe(file, max = MAX_TEXT) {
 // P2.8 — l'échappement LIKE (\, %, _) vit dans src/core/search.js (likeEscape, repli LIKE
 // < 3 car. de searchSessions) : la requête est toujours passée en paramètre SQL, jamais concaténée.
 
+// P2.res — repli JSON de vcw_sessions_search (vieux déploiement, state.db absent) :
+// balayage en mémoire des sessions de sessions.json. ANTI-FUITE : le match et le snippet
+// portent sur entryIndexText(entry) (texte affichable indexé, tronqué) + snippetAround —
+// JAMAIS sur JSON.stringify(entry) brut (un secret dans un champ non indexé — detail, data,
+// meta… — n'était ni trouvé ni exposé en clair dans le snippet).
+export function fallbackSearchSessions(sessions, q, { limit = 20, before = 120, after = 240 } = {}) {
+  const query = String(q ?? '').trim().toLowerCase();
+  const list = Array.isArray(sessions) ? sessions : [];
+  const hits = [];
+  if (query.length < 2) return { q: query, totalSessions: list.length, hits };
+  for (const s of list) {
+    if (!s || typeof s !== 'object') continue;
+    for (const e of s.entries || []) {
+      const text = entryIndexText(e);
+      if (!text || foldText(text).indexOf(foldText(query)) < 0) continue;
+      hits.push({
+        sessionId: s.id,
+        title: s.title || null,
+        kind: s.kind || 'vibe',
+        profile: s.profile || null,
+        ts: e.ts || e.createdAt || null,
+        snippet: snippetAround(text, query, before, after),
+      });
+      if (hits.length >= limit) return { q: query, totalSessions: list.length, hits };
+    }
+    if (hits.length >= limit) break;
+  }
+  return { q: query, totalSessions: list.length, hits };
+}
+
+// P2.res — dernières `maxEntries` entrées d'une session SANS charger tout le transcript :
+// SELECT … ORDER BY seq DESC LIMIT ? puis reverse (évite de charger 100 000 lignes pour en
+// copier 5 000). Retourne les lignes en ordre chronologique (seq croissant).
+export function selectLastEntryRows(tx, sessionId, maxEntries) {
+  const n = Math.max(0, Math.floor(Number(maxEntries)) || 0);
+  return tx.prepare(
+    'SELECT seq, entry_id, run_id, role, type, text, ts, data FROM entries WHERE session_id = ? ORDER BY seq DESC LIMIT ?'
+  ).all(String(sessionId), n).reverse();
+}
+
 async function nativeSessionsSearch(args) {
   const q = String((args && args.q) || '').trim().toLowerCase();
   if (!q || q.length < 2) return { isError: true, text: 'paramètre q requis (>= 2 caractères)' };
@@ -559,24 +599,9 @@ async function nativeSessionsSearch(args) {
     sessions = loadSessionsJson();
   } catch { return { isError: true, text: 'sessions.json illisible' }; }
   const scoped = allowed ? sessions.filter((s) => s && allowed.has(String(s.id))) : sessions;
-  const hits = [];
-  for (const s of scoped) {
-    for (const e of s.entries || []) {
-      const blob = JSON.stringify(e);
-      const i = blob.toLowerCase().indexOf(q);
-      if (i < 0) continue;
-      hits.push({
-        sessionId: s.id,
-        title: s.title || null,
-        kind: s.kind || 'vibe',
-        profile: s.profile || null,
-        ts: e.ts || e.createdAt || null,
-        snippet: blob.slice(Math.max(0, i - 120), i + 240),
-      });
-      if (hits.length >= 20) break;
-    }
-    if (hits.length >= 20) break;
-  }
+  // P2.res — repli en mémoire via fallbackSearchSessions : snippet depuis entryIndexText +
+  // snippetAround, JAMAIS de JSON.stringify(entry) brut (anti-fuite, voir helper ci-dessous).
+  const { hits } = fallbackSearchSessions(scoped, q, { limit: 20 });
   const scopeNote = allowed
     ? ` — accès restreint à votre source/room (${scoped.length}/${sessions.length} session(s) visibles, source « ${RUN_SOURCE_RAW} »)`
     : '';
@@ -1257,9 +1282,9 @@ async function nativeSessionFork(args) {
       }
       const src = rowToSession(row);
       const now = new Date().toISOString();
-      // dernières maxEntries entrées de la source (ordre chrono)
-      const erows = tx.prepare('SELECT seq, entry_id, run_id, role, type, text, ts, data FROM entries WHERE session_id = ? ORDER BY seq').all(id);
-      const srcEntries = erows.slice(-maxEntries);
+      // P2.res — dernières maxEntries entrées de la source (ordre chrono) SANS charger tout le
+      // transcript : SELECT … ORDER BY seq DESC LIMIT ? puis reverse (selectLastEntryRows)
+      const srcEntries = selectLastEntryRows(tx, id, maxEntries);
       const forked = {
         id: randomUUID(),
         title: titleArg || `${(src.title || 'session').slice(0, 180)} (fork)`,

@@ -762,8 +762,11 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
           break;
         }
         case 'tool_call': {
+          // P2.res — id préfixé par le runId comme toutes les entrées ACP (F10) :
+          // « acp-tool-<runId>-<toolCallId> » → deux runs avec le même toolCallId ne
+          // s'écrasent plus (upsert par id).
           pushEntry(session, {
-            id: 'acp-tool-' + (u.toolCallId || crypto.randomUUID()),
+            id: 'acp-tool-' + runId + '-' + (u.toolCallId || crypto.randomUUID()),
             type: 'tool',
             name: u.title || u.name || 'outil',
             status: u.status || 'in_progress',
@@ -776,7 +779,9 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
         case 'tool_call_update': {
           // addendum v7 §16.1.4 — id stable par toolCallId, entrée MISE À JOUR par id
           // (pushEntry fait l'upsert ; on fusionne les champs pour garder l'input initial)
-          const id = 'acp-tool-' + u.toolCallId;
+          // P2.res — même préfixe runId que le tool_call : la fusion intra-run reste correcte
+          // (même runId → même id), et deux runs ne fusionnent plus entre eux.
+          const id = 'acp-tool-' + runId + '-' + u.toolCallId;
           const prev = session.entries.find((e) => e && e.id === id) || {};
           pushEntry(session, {
             ...prev,

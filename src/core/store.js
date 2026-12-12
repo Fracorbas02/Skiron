@@ -459,6 +459,10 @@ export function createStore(dataDir, loggerOrOpts = null, maybeOpts = null) {
 
     return {
       ...common,
+      // P2.res — handle db exposé (utilisation lecture seule) : la façade
+      // searchSessions(store, …) (src/core/search.js) s'en sert pour rediriger la recherche
+      // vers FTS5 au lieu de recharger tous les transcripts en mémoire.
+      db: stateDb,
       // métadonnées SANS transcripts (pas de clé entries)
       listSessions: () => stateDb
         .prepare(`SELECT ${SESSION_COLS} FROM sessions ORDER BY rowid`)

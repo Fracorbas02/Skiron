@@ -21,6 +21,9 @@ import { runContextEnv } from '../core/vibe-acp.js'; // F6 (S6b) — contexte de
 
 const TITLE_TIMEOUT_MS = 60_000;
 const DELEGATE_APPROVALS = ['ask', 'accept-edits', 'smart-approve', 'auto-approve'];
+// P2.res — plafond de lecture du transcript pour l'extrait envoyé au mini-run :
+// getEntries(id, { limit: 50 }) (les 50 dernières entrées), JAMAIS le transcript complet.
+export const AUTOTITLE_ENTRIES_CAP = 50;
 
 // mini-run vibe isolé → dernière réponse assistant (même contrat que vcw_delegate)
 function summarizeTitle(ctx, session, task) {
@@ -108,7 +111,7 @@ export function register(ctx) {
       const store = ctx.store;
       let entries = [];
       if (session.id != null && store && typeof store.getEntries === 'function') {
-        entries = store.getEntries(session.id);
+        entries = store.getEntries(session.id, { limit: AUTOTITLE_ENTRIES_CAP }); // P2.res — plafonné à 50 entrées
       }
       if (!entries.length && Array.isArray(session.entries)) entries = session.entries;
       const firstUser = entries.find((e) => e && e.role === 'user' && (e.text || e.content));

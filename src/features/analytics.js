@@ -28,6 +28,10 @@ const LOG_FILES = ['audit.log'];
 // P2.2c — plafond de lecture du transcript par session pour les agrégats (runs/tokens) :
 // getEntries avec limit (les 5 000 dernières entrées), JAMAIS le transcript complet en mémoire.
 const ANALYTICS_ENTRIES_CAP = 5000;
+// P2.res — plafond GLOBAL d'entrées lues sur /api/analytics/summary (toutes sessions
+// confondues) : au-delà, les sessions restantes sont agrégées SANS entrées (aucune lecture
+// illimitée du store — 50 000 entrées max au total).
+export const ANALYTICS_TOTAL_ENTRIES_CAP = 50_000;
 const DEFAULT_LOG_LIMIT = 200;
 const MAX_LOG_LIMIT = 500;
 const DEFAULT_DAYS = 7;
@@ -39,6 +43,35 @@ function parseIntParam(raw, min, max) {
   const n = Number.parseInt(s, 10);
   if (n < min || n > max) return null;
   return n;
+}
+
+// P2.res — charge les entrées des sessions pour l'agrégat avec DEUX plafonds : par session
+// (perSessionCap, via getEntries limit = les plus récentes) et GLOBAL (totalCap : somme des
+// entrées lues sur toutes les sessions ; une fois le budget épuisé, aucune autre entrée n'est
+// lue). Exporté pour test unitaire.
+export function loadSessionsEntries(store, metas, { perSessionCap = ANALYTICS_ENTRIES_CAP, totalCap = ANALYTICS_TOTAL_ENTRIES_CAP } = {}) {
+  let remaining = Math.max(0, Math.floor(Number(totalCap)) || 0);
+  const out = [];
+  for (const m of metas) {
+    if (!m || typeof m !== 'object') { out.push(m); continue; }
+    if (m.id != null && store && typeof store.getEntries === 'function') {
+      if (remaining <= 0) { out.push(m); continue; } // budget global épuisé : aucune lecture
+      const limit = Math.min(perSessionCap, remaining);
+      const entries = store.getEntries(m.id, { limit });
+      remaining -= Array.isArray(entries) ? entries.length : 0;
+      out.push({ ...m, entries });
+      continue;
+    }
+    if (Array.isArray(m.entries)) { // transcript déjà en mémoire (mode JSON legacy)
+      const cap = Math.min(perSessionCap, remaining);
+      const entries = cap > 0 ? m.entries.slice(-cap) : [];
+      remaining -= entries.length;
+      out.push({ ...m, entries });
+      continue;
+    }
+    out.push(m);
+  }
+  return out;
 }
 
 export function register(ctx) {
@@ -60,16 +93,10 @@ export function register(ctx) {
     // P2.10b — listSessions() ne renvoie PAS les transcripts (mode db : state.db = source unique,
     // la clé `entries` est absente des métadonnées) → on recharge les entrées de chaque session
     // via store.getEntries(id) pour agréger runs/tokens depuis le transcript réel.
-    // P2.2c — lecture PLAFONNÉE : getEntries(id, { limit: 5000 }) (les 5 000 dernières entrées),
-    // jamais le transcript complet d'une grosse session en mémoire.
-    const sessions = metas.map((m) => {
-      if (!m || typeof m !== 'object') return m;
-      if (m.id != null && typeof store.getEntries === 'function') {
-        return { ...m, entries: store.getEntries(m.id, { limit: ANALYTICS_ENTRIES_CAP }) };
-      }
-      if (Array.isArray(m.entries)) return { ...m, entries: m.entries.slice(-ANALYTICS_ENTRIES_CAP) }; // transcript déjà en mémoire (mode JSON legacy)
-      return m;
-    });
+    // P2.2c — lecture PLAFONNÉE par session (getEntries limit 5000, les 5 000 dernières entrées).
+    // P2.res — lecture PLAFONNÉE globalement aussi : au total 50 000 entrées max lues sur le
+    // summary (loadSessionsEntries, budget global) — jamais de lecture illimitée du store.
+    const sessions = loadSessionsEntries(store, metas);
     sendJson(res, 200, summarizeSessions(sessions, { days }));
   }));
 
