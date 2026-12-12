@@ -254,12 +254,14 @@ function ensureBundledSkills(ctx) {
 
 function vibeAgentToml(p, extraTools = []) {
   // §39 — enabled_tools est une allowlist GLOB (fnmatch, cf. vibe core/utils/matching.py) :
-  // on y ajoute toujours '*vcw_*' pour ne jamais bloquer les outils MCP du serveur
+  // on y ajoute toujours '*vcw_*' pour ne jamais bloquer les outils MCP natifs du serveur
   // « vibecodeweb-tools » (mémoire vcw_memory_write, kanban vcw_kanban_*, sessions, cron…)
+  // et '*vcwx_*' (N1, F4) pour ne pas bloquer les outils PERSONNALISÉS, exposés sous
+  // « vcwx_<name> » par le pont MCP depuis F4 (l'alias « vcw_<name> » continue de fonctionner).
   // v9 — on PRÉSERVE aussi les outils déjà présents dans le TOML agent existant (ex.
   // web_search / web_fetch ajoutés à la main dans ~/.vibe/agents/<name>.toml) :
   // la synchro du profil ne doit jamais rétrécir la liste d'outils de l'agent.
-  const tools = [...new Set([...(p.tools || []), ...extraTools.filter((t) => typeof t === 'string' && t), '*vcw_*'])].slice(0, 200);
+  const tools = [...new Set([...(p.tools || []), ...extraTools.filter((t) => typeof t === 'string' && t), '*vcw_*', '*vcwx_*'])].slice(0, 200);
   return (
     `# Agent généré par VibeCodeWeb depuis le profil ~/.vibecodeweb/profiles/${p.name}/profile.toml\n` +
     `# Éditez le profil dans l'UI (vue Profils), pas ce fichier.\n` +

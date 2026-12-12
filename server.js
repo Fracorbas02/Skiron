@@ -97,6 +97,7 @@ const MAX_TEXT_LEN = 100_000;
 const MAX_BODY_MESSAGES = 84 * 1024 * 1024; // 8 images × 10 MiB encodés (MAX_IMAGES_PER_MSG × MAX_IMAGE_B64_LEN) + marge JSON
 const MAX_BODY_IMPORT = 4 * 1024 * 1024; // import de session : entries plafonnées à 2 Mo sérialisées côté handler
 const MAX_BODY_ATTACH = 2 * 1024 * 1024; // pièce jointe session : 400 000 car. + marge d'échappement JSON
+const MAX_BODY_LOGIN = 16 * 1024; // /api/login : body = {token} uniquement — route PUBLIQUE (corps lu avant auth), plafond resserré à 16 Kio
 
 // addendum §11.4 — defaults effectifs = settings persistées (data/settings.json) sinon config
 function effectiveDefaults() {
@@ -185,7 +186,7 @@ api('POST', '/api/login', ({ req, res, body, ip }) => {
   }
   audit(ip, 'login', 'auth', 'failure');
   return httpError(res, 401, 'unauthorized', 'token invalide');
-}, { public: true });
+}, { public: true, maxBody: MAX_BODY_LOGIN }); // plafond 16 Kio (défaut 1 Mio inutile : body = {token})
 
 api('POST', '/api/logout', ({ req, res, ip }) => {
   audit(ip, 'logout', 'auth', 'success');
@@ -443,7 +444,10 @@ api('POST', '/api/sessions', ({ res, body, ip }) => {
     projectId: kind === 'vibe' ? projectId || null : null, // projet lié (workdir = projects/<projectId>)
     promptId: kind === 'vibe' ? promptId || null : null,
     mode: kind === 'vibe' ? mode || null : null,
-    approvalPolicy: body.approvalPolicy || eff.defaultApprovalPolicy,
+    // N3 — policy NON figée à la création web (null si non fournie) : platformApprovals.web
+    // s'appliquera au run via resolveRunOptions (session > platformApprovals[source] > défaut),
+    // comme gateway/cron. La whitelist ci-dessus (400 si fournie et hors liste) est conservée.
+    approvalPolicy: body.approvalPolicy || null,
     // addendum v3 §12.4
     kind,
     mistralAgentId,
@@ -534,7 +538,8 @@ api('POST', '/api/sessions/import', ({ res, body, ip }) => {
     projectId: kind === 'vibe' ? projectId || null : null,
     promptId: kind === 'vibe' && typeof raw.promptId === 'string' && ID_RE.test(raw.promptId) ? raw.promptId : null,
     mode: kind === 'vibe' && ['default', 'agent', 'team'].includes(raw.mode) ? raw.mode : null,
-    approvalPolicy: raw.approvalPolicy || eff.defaultApprovalPolicy,
+    // N3 — idem import : pas de policy figée (null) → platformApprovals.web s'applique au run
+    approvalPolicy: raw.approvalPolicy || null,
     kind,
     mistralAgentId,
     vibeSessionId: null, // la session repart à neuf côté vibe

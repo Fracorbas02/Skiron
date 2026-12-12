@@ -17,15 +17,28 @@ const { __test } = await import('../src/features/profiles.js');
 const { parseToml } = await import('../src/features/mcp.js');
 const { vibeAgentToml, existingAgentTools, syncVibe } = __test;
 
-test('vibeAgentToml fusionne p.tools + outils existants + *vcw_* (dédupliqués)', () => {
+test('vibeAgentToml fusionne p.tools + outils existants + *vcw_* + *vcwx_* (dédupliqués)', () => {
   const toml = vibeAgentToml({ name: 'neo', tools: ['fs_*'] }, ['web_search', 'web_fetch', '*vcw_*']);
   const doc = parseToml(toml);
-  assert.deepEqual([...doc.enabled_tools].sort(), ['*vcw_*', 'fs_*', 'web_fetch', 'web_search']);
+  assert.deepEqual([...doc.enabled_tools].sort(), ['*vcw_*', '*vcwx_*', 'fs_*', 'web_fetch', 'web_search']);
 });
 
-test('vibeAgentToml sans extraTools garde le comportement §39 (p.tools + *vcw_*)', () => {
+test('vibeAgentToml sans extraTools garde le comportement §39 (p.tools + *vcw_* + *vcwx_*)', () => {
   const doc = parseToml(vibeAgentToml({ name: 'neo', tools: ['web_search'] }));
-  assert.deepEqual([...doc.enabled_tools].sort(), ['*vcw_*', 'web_search']);
+  assert.deepEqual([...doc.enabled_tools].sort(), ['*vcw_*', '*vcwx_*', 'web_search']);
+});
+
+test('N1 (régression S4×profils) — le TOML généré contient toujours *vcwx_* (outils custom exposés en session profil)', () => {
+  // F4 : les outils personnalisés sont exposés sous « vcwx_<name> » par le pont MCP — le glob
+  // '*vcw_*' seul ne les matche PAS (préfixe réservé aux natifs), d'où '*vcwx_*' ajouté.
+  const toml = vibeAgentToml({ name: 'neo', tools: [] });
+  assert.ok(toml.includes('"*vcwx_*"'), 'TOML brut contient "*vcwx_*"');
+  const doc = parseToml(toml);
+  assert.ok(doc.enabled_tools.includes('*vcwx_*'), 'enabled_tools contient *vcwx_*');
+  assert.ok(doc.enabled_tools.includes('*vcw_*'), 'enabled_tools contient toujours *vcw_* (natifs)');
+  // idempotent : un extraTools contenant déjà *vcwx_* ne duplique pas
+  const doc2 = parseToml(vibeAgentToml({ name: 'neo', tools: [] }, ['*vcwx_*']));
+  assert.equal(doc2.enabled_tools.filter((t) => t === '*vcwx_*').length, 1, 'pas de doublon *vcwx_*');
 });
 
 test('syncVibe préserve les enabled_tools du TOML existant même après 2 synchros', async () => {

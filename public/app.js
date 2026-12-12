@@ -5155,7 +5155,7 @@ function renderToolList() {
   for (const t of state.tools) {
     const card = el('div', 'card tool-card');
     const head = el('div', 'card-head');
-    head.appendChild(el('strong', null, 'vcw_' + t.name));
+    head.appendChild(el('strong', null, 'vcwx_' + t.name)); // F4 — exposé sous vcwx_<name> (alias vcw_<name> toujours accepté côté pont)
     head.appendChild(el('span', 'badge', t.type || ''));
     head.appendChild(el('span', 'badge ' + (t.enabled === false ? 'off' : 'ok'), t.enabled === false ? 'désactivé' : 'activé'));
     const btns = el('div', 'btn-row');
@@ -5214,7 +5214,7 @@ function onToolNew() {
 
 function editTool(t) {
   byId('tool-id').value = t.id || '';
-  byId('tool-form-title').textContent = 'Éditer vcw_' + t.name;
+  byId('tool-form-title').textContent = 'Éditer vcwx_' + t.name;
   byId('tool-name').value = t.name || '';
   byId('tool-description').value = t.description || '';
   byId('tool-type').value = t.type === 'command' ? 'command' : 'http';
@@ -5233,7 +5233,7 @@ function editTool(t) {
 function collectToolBody() {
   const name = byId('tool-name').value.trim();
   if (!/^[a-z][a-z0-9_]{1,63}$/.test(name)) {
-    throw new Error('Nom invalide : attendu ^[a-z][a-z0-9_]{1,63}$ (ex. ma_tache). L’outil sera exposé sous vcw_<nom>.');
+    throw new Error('Nom invalide : attendu ^[a-z][a-z0-9_]{1,63}$ (ex. ma_tache). L’outil sera exposé sous vcwx_<nom>.');
   }
   const type = byId('tool-type').value;
   if (type !== 'http' && type !== 'command') throw new Error('Type invalide (http | command).');
@@ -5272,7 +5272,7 @@ async function onToolSubmit(ev) {
   try {
     if (id) await api('/api/tools/' + encodeURIComponent(id), { method: 'PUT', body });
     else await api('/api/tools', { method: 'POST', body });
-    banner(id ? 'Outil vcw_' + body.name + ' mis à jour.' : 'Outil vcw_' + body.name + ' créé.', false);
+    banner(id ? 'Outil vcwx_' + body.name + ' mis à jour.' : 'Outil vcwx_' + body.name + ' créé.', false);
     toolFormReset();
     await loadTools();
   } catch (e) {
@@ -5293,10 +5293,10 @@ async function toggleTool(t) {
 }
 
 async function deleteTool(t) {
-  if (!confirm('Supprimer l’outil vcw_' + t.name + ' ?')) return;
+  if (!confirm('Supprimer l’outil vcwx_' + t.name + ' ?')) return;
   try {
     await api('/api/tools/' + encodeURIComponent(t.id), { method: 'DELETE' });
-    banner('Outil vcw_' + t.name + ' supprimé.', false);
+    banner('Outil vcwx_' + t.name + ' supprimé.', false);
     await loadTools();
   } catch (e) {
     if (e.status !== 401) banner(e.message, true);
