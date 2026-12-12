@@ -22,6 +22,13 @@
 // - unitaires resolveRunOptions / resolveSessionRunOptions : toolset 'telegram: [read_file]' →
 //   toolGlobs = ['read_file', ...NATIVE_READONLY_TOOLS], AUCUN '*vcw_*', aucun 'vcwx_*', aucun
 //   vcw_skill_write/vcw_memory_write/vcw_delegate ; sans toolset → toolGlobs = [] ;
+// - S6b (relecteur verify-S3S6) : un glob « namespace entier » explicite ('*', 'vcw_*', '*vcw_*',
+//   'vcw*', 'vcwx_*') dans platformToolsets est FILTRÉ (jamais émis tel quel dans --enabled-tools)
+//   → fail-closed (NATIVE_READONLY_TOOLS + toolsetFailClosed:true) si le toolset n'en contenait
+//   que ça ;
+// - N3 : une session web créée sans approvalPolicy a approvalPolicy === null (résolution au run
+//   via resolveRunOptions : platformApprovals.web > défaut) ; la whitelist 400 sur valeur
+//   invalide fournie à la création reste conservée ;
 // - pont MCP réel (process fils, comme vibe le lance) : tools/list expose l'outil custom en
 //   'vcwx_<name>' (PAS 'vcw_<name>') + tous les natifs vcw_* ; tools/call 'vcwx_<name>' OK ;
 //   tools/call 'vcw_<name>' (ancien nom) fonctionne via l'alias + log dépréciation ; natif
@@ -96,11 +103,27 @@ test('F4 — sans toolset pour la source : toolGlobs reste [] (comportement par 
   );
 });
 
-test('F4 — un *vcw_* EXPLICITE de l\'admin reste (choix explicite), les natifs read-only sont ajoutés quand même', () => {
+test('S6b — un glob « namespace entier » EXPLICITE de l\'admin (*vcw_*, *, vcw_*, vcw*, vcwx_*) est FILTRÉ (jamais émis tel quel) → fail-closed si plus aucun glob valide', () => {
+  // '*vcw_*' explicite matche tous les natifs vcw_* (dont les ÉCRITURES : vcw_skill_write,
+  // vcw_memory_write, vcw_delegate…) : S6b — traité comme dangereux, JAMAIS émis tel quel
   const settings = { v9: { platformToolsets: { telegram: ['*vcw_*'] } } };
   const r = resolveRunOptions({ session: { gateway: 'telegram' }, settings, config: {}, soul: '' });
-  assert.ok(r.toolGlobs.includes('*vcw_*'), 'choix explicite de l\'admin conservé');
-  for (const t of NATIVE_READONLY_TOOLS) assert.ok(r.toolGlobs.includes(t), t + ' ajouté même avec *vcw_* explicite');
+  assert.ok(!r.toolGlobs.includes('*vcw_*'), '*vcw_* explicite JAMAIS émis tel quel dans --enabled-tools');
+  assert.deepEqual(r.toolGlobs, [...NATIVE_READONLY_TOOLS], 'toolset réduit à un glob dangereux → fail-closed read-only');
+  assert.equal(r.toolsetFailClosed, true);
+  // idem pour tous les autres globs « namespace entier »
+  for (const unsafe of ['*', 'vcw_*', 'vcw*', 'vcwx_*']) {
+    const u = resolveRunOptions({ session: { gateway: 'telegram' }, settings: { v9: { platformToolsets: { telegram: [unsafe] } } }, config: {}, soul: '' });
+    assert.deepEqual(u.toolGlobs, [...NATIVE_READONLY_TOOLS], unsafe + ' seul → fail-closed read-only');
+    assert.equal(u.toolsetFailClosed, true);
+    assert.ok(!u.toolGlobs.includes(unsafe), unsafe + ' jamais émis tel quel');
+  }
+  // mélangé à un glob valide : le glob dangereux est juste retiré, pas de fail-closed, et les
+  // natifs read-only sont ajoutés quand même
+  const m = resolveRunOptions({ session: { gateway: 'telegram' }, settings: { v9: { platformToolsets: { telegram: ['*vcw_*', 'read_file'] } } }, config: {}, soul: '' });
+  assert.deepEqual(m.toolGlobs, ['read_file', ...NATIVE_READONLY_TOOLS]);
+  assert.equal(m.toolsetFailClosed, false);
+  for (const t of NATIVE_READONLY_TOOLS) assert.ok(m.toolGlobs.includes(t), t + ' ajouté même à côté d\'un glob dangereux filtré');
   // et un toolset entièrement invalide → FAIL-CLOSED (relecteur S4 finding 4) : on émet quand
   // même un --enabled-tools restrictif (NATIVE_READONLY_TOOLS seuls), jamais le fail-open « aucun
   // --enabled-tools » qui laisserait tous les outils (dont vcwx_* type=command) actifs
@@ -519,6 +542,8 @@ test('F4 — intégration : toolset telegram:[read_file] → --enabled-tools san
   const created = await api('POST', '/api/sessions', {});
   assert.equal(created.status, 201, created.text);
   const sid = created.json.session.id;
+  // N3 — policy non figée à la création web : null (résolue au run via resolveRunOptions)
+  assert.equal(created.json.session.approvalPolicy, null);
   send = await api('POST', `/api/sessions/${sid}/messages`, { text: 'hello web s4' });
   assert.equal(send.status, 202, send.text);
   await waitRunDone(sid);
