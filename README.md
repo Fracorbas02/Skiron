@@ -544,3 +544,28 @@ Nouvelles variables : `VIBECODEWEB_GATEWAY_ALLOWED_CHATS`, `VIBECODEWEB_WHATSAPP
   `GET /api/analytics/sessions/:id`, `GET /api/logs?file=audit.log&limit=1..500` (whitelist stricte).
 
 Tests : `env -u LD_LIBRARY_PATH /usr/bin/node --test tests/*.test.js` → **152 tests, 0 fail**.
+
+## Durcissement sécurité — audit du 12/12/2026 (branche `feat/persistence-and-audit-fixes`, contrat §49)
+
+Suite à `docs/AUDIT-2026-12-12.md` (failles S1–S9 prouvées), 34 commits, **321 tests, 0 fail** :
+
+- **S1 — Pairing/ACL renforcé** : le gate couvre **tous les chats** (groupes compris ; `dmOnly` = groupes
+  refusés silencieusement), allowlist par utilisateur (`VIBECODEWEB_GATEWAY_ALLOWED_USERS` +
+  `VIBECODEWEB_<PLATFORM>_ALLOWED_USERS`), codes à TTL 1 h / max 3 pending / lockout 15 min,
+  migration DM-only, re-check du gate avant chaque envoi (anti-TOCTOU), gate de livraison cron
+  indépendant de l'état live de la plateforme, HMAC WhatsApp obligatoire si allowlist whatsapp.
+- **S2/S3 — Approbations réelles** : en ACP, toute demande de permission est **refusée** sauf
+  policy `auto-approve` explicite (option `allow_once` strictement cohérente) ; `platformApprovals`
+  et `platformToolsets` s'appliquent enfin aux sessions gateway/cron/web (créées sans policy figée) ;
+  toolset invalide = **fail-closed** (natifs read-only), globs « namespace entier » jamais émis.
+- **S4/S6 — Outils MCP cloisonnés** : outils custom exposés en `vcwx_<name>` (natifs `vcw_*` réservés,
+  résolus avant tout alias) ; contexte du run transmis au pont (`VCW_RUN_*`) → mémoire/SOUL scopées
+  au profil de la session, sessions restreintes à la même room/source, `vcw_skill_write` refusé hors web.
+- **S7 — Outils `command` sans shell pour les valeurs** (`src/core/shellsafe.js`) : template avec
+  placeholder = allowlist de programmes read-only + exécution **argv sans shell** ; plus de `sh -c`
+  sur une valeur substituée. Env des fils assaini (denylist étendue, PATH épinglé).
+- **S5/S8/S9 — HTTP** : auth **avant** lecture du corps (401 sans bufferiser), `req.rawBody` pour la
+  signature HMAC WhatsApp (vérifiée sur le brut), plafonds par route (login 16 KiB, webhook 256 KiB,
+  messages 84 MiB, restore 64 MiB — nginx d'exemple et UI alignés), rate-limit double dimension
+  **IP dur 100/60 s + empreinte d'identifiant par IP** (anti brute-force du token).
+- Voir `CONTRACT.md` §49.3 pour le détail des contrats et `.env.example` pour les nouvelles variables.

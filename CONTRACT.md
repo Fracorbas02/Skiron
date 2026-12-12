@@ -54,7 +54,17 @@ cookie `vcw_session` **ou** header `Authorization: Bearer <VIBECODEWEB_TOKEN>`.
 Toute méthode mutante (POST/PUT/PATCH/DELETE) exige en plus le header
 `X-Requested-With: vibecodeweb` (anti-CSRF, defense in depth avec SameSite=Strict).
 
-Corps JSON uniquement, `Content-Type: application/json`, taille max 1 MiB (413 sinon).
+Corps JSON uniquement, `Content-Type: application/json`. **Authentification AVANT lecture du corps**
+(fix S5) : pour toute route non publique, le cookie/Bearer (+ `X-Requested-With` sur les mutantes) est
+vérifié avant `parseJsonBody` — un client non authentifié reçoit 401/403 sans que son corps soit
+lu/bufferisé (drainé via `req.resume()`). La lecture conserve le Buffer brut dans `req.rawBody`
+(utilisé pour la vérification HMAC du webhook WhatsApp, fix S8).
+Routes publiques (`{public:true}` à l'enregistrement) : `/api/health`, `/api/login` (corps ≤ 16 KiB),
+webhooks WhatsApp GET/POST (corps ≤ 256 KiB, gate `preBody` = rate-limit + secret de path AVANT
+lecture du corps). Toutes les autres routes : auth d'abord.
+Taille max du corps **par route** (`maxBody`, 413 sinon) : défaut 1 MiB ; `POST /api/sessions/:id/messages`
+84 MiB (8 images × 10 MiB) ; `POST /api/sessions/import` 4 MiB ; PJ session 2 MiB ; PJ équipe 4 MiB ;
+`POST /api/backup/restore` 64 MiB.
 Erreurs : `{ "error": "<code>", "message": "..." }` — codes : `unauthorized`, `forbidden`,
 `not_found`, `bad_request`, `conflict`, `rate_limited`, `too_large`, `internal`.
 
@@ -925,7 +935,7 @@ constant** (HMAC-SHA256 + `crypto.timingSafeEqual`) :
   enabled/cursors/chats) — couvert par un test qui scanne le bundle.
 - `POST /api/backup/restore` body = bundle → **validation stricte** (format, version, ids `RE_ID`,
   plafonds : 1000 sessions, 50 profils, 100 fichiers/profil, 200 ko/fichier, 200 skills, 100 agents ;
-  cap corps 1 MiB de httpd) puis réécriture : fichiers `data/*.json` en **atomique 0600**,
+  cap corps 64 MiB) puis réécriture : fichiers `data/*.json` en **atomique 0600**,
   profils/skills/agents via `safeJoin` (segments validés, **concaténation sans `path.join` pour que
   les « .. » soient vus et rejetés**, mkdir parent + realpath + contrôle de préfixe) ; upsert en
   mémoire du store (sessions/teams/projects/settings) → `200 { ok, restored:{…}, restartRequired:true }`
@@ -1774,9 +1784,11 @@ Périmètre de la branche : `docs/AUDIT-2026-12-12.md` (commité en tête de bra
 
 À l'intérieur d'une vague, les agents travaillent en parallèle sur des fichiers disjoints ; entre deux vagues, un commit + une revue de vérification (agents relecteurs) valident le diff avant de passer à la vague suivante.
 
-### 49.3 Nouveaux contrats introduits par la phase 1 (à documenter en fin de phase)
+### 49.3 Nouveaux contrats introduits par la phase 1 — **phase 1 terminée** (34 commits, 321 tests verts)
 
-- `VIBECODEWEB_GATEWAY_ALLOWED_USERS` + `VIBECODEWEB_<PLATFORM>_ALLOWED_USERS` (F1) ; codes de pairing à péremption (1 h) ; `dmOnly:true` = groupes refusés.
-- Préfixe `vcwx_` pour les outils custom de type `command`/`http` exposés au LLM (F4) ; liste explicite d'outils natifs forcés par source.
-- Routes publiques (`opts.public`) : webhook WhatsApp + login ; auth (cookie/Bearer + `X-Requested-With`) AVANT lecture du corps ; `req.rawBody` (Buffer) conservé pour la vérification HMAC WhatsApp (F5).
-- ACP : `session/request_permission` → `cancelled` sauf policy `auto-approve` (F2).
+- **Pairing/ACL (S1)** : le gate s'applique à **tous** les chats (groupes compris) ; `dmOnly:true` = groupes non approuvés refusés silencieusement. Allowlist par utilisateur : `VIBECODEWEB_GATEWAY_ALLOWED_USERS` + `VIBECODEWEB_<PLATFORM>_ALLOWED_USERS` (TELEGRAM/DISCORD/SLACK/WHATSAPP), vérifiée sur chaque message y compris en chat approuvé (fail-closed si userId absent). Codes de pairing : TTL 1 h, max 3 pending/plateforme (hors `by:"migration"`), lockout 15 min après 5 échecs, 1 pending par chat, comparaison temps constant, code jamais loggué. Migration : DM seuls auto-approuvés (cross-check `isPrivate` × heuristique ; WhatsApp `@g.us` jamais privé). Re-check du gate au drain, avant chaque réponse de commande et avant le `sendReply` de fin de run (anti-TOCTOU) ; la **livraison** (cron → `sendToPlatform`/`gatewaySend`) est gatée indépendamment de `enabled`, fail-closed. WhatsApp : si une allowlist users whatsapp est définie, `VIBECODEWEB_WHATSAPP_APP_SECRET` devient **obligatoire** (403 sinon) et la signature HMAC est vérifiée sur `req.rawBody` (fail-closed).
+- **Approbations (S2/S3)** : ACP `session/request_permission` → `cancelled` + entrée `permission_denied` persistée, sauf policy `auto-approve` explicite ET option strictement cohérente (`optionId==='allow_once'`, `kind` absent/`allow_once`), `optionId` émis en littéral. Sessions gateway/cron créées avec `approvalPolicy: null` (+ `source:'cron'`) → `platformApprovals[source]`/`platformToolsets[source]` s'appliquent (web aussi). Toolset invalide → **fail-closed** (`NATIVE_READONLY_TOOLS` + `toolsetFailClosed`), globs « namespace entier » (`*`, `vcw_*`, `vcwx_*`, `mcp__…__*`, crochets `[…]` interdits) jamais émis.
+- **Outils MCP (S4/S6)** : outils custom exposés en **`vcwx_<name>`** (alias `vcw_<name>` déprécié, natifs résolus **avant** tout alias, noms de natifs réservés à la création) ; quand un toolset est défini pour une source, seuls les globs du toolset + `NATIVE_READONLY_TOOLS` (10 natifs read-only) sont émis. Contexte du run transmis au pont via env (`VCW_RUN_PROFILE`/`VCW_RUN_SOURCE`/`VCW_RUN_CHAT`, posée par vibe.js/vibe-acp.js/autotitle/teams) : mémoire/SOUL scopées au profil du run (écriture cross-profil refusée, lectures fail-closed sans profil hors web), `vcw_sessions_search/read/fork` restreints à la même room/job/source, `vcw_skill_write` refusé hors web, `vcw_delegate` limité au profil du run.
+- **Outils `command` (S7)** : module unique `src/core/shellsafe.js`. Template **sans** placeholder → `sh -c` (statique, admin). Template **avec** placeholder → whitelist de caractères + exécution **argv sans shell** (`spawn(cmd, args, {shell:false})`) ; 1er mot = programme de l'allowlist `SAFE_PROGRAMS` (read-only), littéral, sans chemin ; pas de placeholder en 1er mot ni en mot `clé=valeur` ; denylist d'options dangereuses (longues + fragments, même avec `allowDashArgs`) ; règle « - » sur le mot résolu (sauf nombre négatif / `allowDashArgs`) ; netguard sur toute URL résolue (schémas non http(s) bloqués, IP/host privés bloqués) ; protection lexical+realpath du `dataDir`. Appliqué à l'enregistrement (400) ET à l'exécution (isError, rien exécuté). Env des fils assaini (`config.js`) : denylist étendue (SHELL*, BASH_ENV, LD_PRELOAD, IFS, PAGER, EDITOR, NODE_OPTIONS…), **PATH épinglé** (`VIBECODEWEB_CHILD_PATH` pour surcharger), `VIBECODEWEB_RUN_TIMEOUT_SEC` plafonné à 86400.
+- **HTTP (S5/S8/S9)** : routes publiques = `/api/health`, `/api/login` (16 KiB), webhooks WhatsApp (256 KiB + `preBody`) ; auth avant lecture du corps partout ailleurs ; `req.rawBody` conservé ; rate-limit double dimension **IP dur (100/60 s) + empreinte d'identifiant keyed par IP** (5/60 s login, 20/60 s bearer), maps LRU plafonnées. Cookie HMAC stateless : révocation côté serveur non faite (dette actée).
+- **Déploiement (B10)** : `deploy/nginx-site.conf.example` a des `location` dédiées (90m messages, 64m restore, 4m import/PJ) et 1m ailleurs ; plafond UI restore aligné à 64 MiB.
