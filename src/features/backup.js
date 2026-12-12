@@ -21,9 +21,10 @@
  *   teams/projects/settings rechargés EN MÉMOIRE depuis les fichiers restaurés) ; les headers
  *   d'outils masqués (••••••) du bundle reprennent la valeur existante de tools.json (même règle
  *   que l'import d'outils — jamais « •••••• » persisté, l'outil HTTP reste fonctionnel)
- *   → 200 { ok, restored:{…, maskedHeadersKept}, snapshot:'state-snapshots/<ts>',
- *   restartRequired:true } (champ gardé pour compat UI ; les stores features cron/gateway/tools
- *   ne se rechargeant qu'au boot, un redémarrage reste conseillé pour l'intégralité du bundle).
+ *   → 200 { ok, restored:{…, maskedHeadersKept, gatewayReloaded, pairingReloaded}, snapshot:'state-snapshots/<ts>',
+ *   restartRequired:true } (champ gardé pour compat UI ; les stores features gateway/pairing sont
+ *   rechargés EN MÉMOIRE via ctx.gatewayReloadFromDisk juste après l'écriture des fichiers data —
+ *   cron/tools ne se rechargeant qu'au boot, un redémarrage reste conseillé pour l'intégralité du bundle).
  *
  * Sécurité : bundle ≤ 1 MiB (cap httpd), format vérifié, ids RE_ID, segments de chemins validés
  * (pas de « .. »), realpath + préfixe avant chaque écriture, fichiers écrits en 0600 atomique,
@@ -522,7 +523,7 @@ export function register(ctx) {
   ctx.app.post('/api/backup/restore', wrap(ctx, 'POST', '/api/backup/restore', async (c) => {
     const v = validateBundle(c.body, ctx); // H1 : revalidation complète (workdir sandbox, ids, existence)
     const dir = dataDir(ctx);
-    const restored = { dataFiles: 0, sessions: 0, teams: 0, projects: 0, profiles: 0, skills: 0, vibeAgents: 0, maskedHeadersKept: 0 };
+    const restored = { dataFiles: 0, sessions: 0, teams: 0, projects: 0, profiles: 0, skills: 0, vibeAgents: 0, maskedHeadersKept: 0, gatewayReloaded: false, pairingReloaded: false };
 
     // F13(a) — SNAPSHOT AUTOMATIQUE D'ABORD (audit B8) : copie des data/*.json + state.db
     // (VACUUM INTO) dans data/state-snapshots/<ts>/ + manifest minimal, AVANT toute écriture.
@@ -544,6 +545,27 @@ export function register(ctx) {
       }
       writeAtomic0600(path.join(dir, file), JSON.stringify(content, null, 2));
       restored.dataFiles++;
+    }
+    // p3c (audit B8) — RECHARGEMENT EN MÉMOIRE des stores features gateway/pairing via le hook
+    // exposé par src/features/gateway.js (commit c06a70b) : après writeAtomic0600 de
+    // data/gateway.json + data/pairing.json, les stores EN MÉMOIRE de la feature gateway
+    // garderaient sinon leur ancien contenu et le prochain persist() (poll, toggle, mapping de
+    // chat, approve/reject pairing) RÉÉCRirait les fichiers restaurés avec l'ancien état. Le hook
+    // recharge gateway.json + pairing.json depuis le disque SANS persister (mutation in place :
+    // toutes les closures voient le nouvel état). Hook absent (feature gateway non chargée) :
+    // on ne fait rien, pas d'erreur. Compteurs gatewayReloaded/pairingReloaded dans la réponse
+    // pour l'observabilité + l'audit.
+    if (typeof ctx.gatewayReloadFromDisk === 'function') {
+      try {
+        const r = ctx.gatewayReloadFromDisk() || {};
+        restored.gatewayReloaded = Boolean(r.gateway);
+        restored.pairingReloaded = Boolean(r.pairing);
+      } catch (e) {
+        // fail-closed doux : les fichiers sont déjà restaurés sur disque, on signale juste le warn
+        if (ctx.logger && typeof ctx.logger.warn === 'function') {
+          ctx.logger.warn(`backup.restore: gatewayReloadFromDisk a échoué: ${String((e && e.message) || e).slice(0, 120)}`);
+        }
+      }
     }
     // P2.10b — sessions restaurées VIA LE STORE, jamais d'écriture de sessions.json, et EN
     // TRANSACTION (vérifié) : session inconnue → insertSession(s) (mode db : UNE transaction =
@@ -574,7 +596,9 @@ export function register(ctx) {
     //    supprimées de la mémoire, comme du fichier) ;
     //  - sessions : upsert ci-dessus (state.db = source unique).
     // Le champ restartRequired reste présent pour compat UI (les stores features
-    // cron/gateway/tools/pairing ne se rechargeant qu'au boot, un redémarrage reste conseillé).
+    // cron/tools ne se rechargeant qu'au boot, un redémarrage reste conseillé).
+    // p3c : gateway/pairing, eux, sont rechargés en mémoire juste après l'écriture des
+    // fichiers data via ctx.gatewayReloadFromDisk (voir plus haut).
     if (v.data.settings && typeof ctx.store.getSettings === 'function') {
       const live = ctx.store.getSettings();
       if (live && typeof live === 'object') {
