@@ -15,8 +15,11 @@
 //   validations 400/401/403/404 ; pairing.json en 0600 ; code jamais loggué (audit + logs serveur).
 //   S1d : gate de LIVRAISON — sendToPlatform (export B2, utilisé par la livraison cron v9) et
 //   ctx.gatewaySend (§24, livraison legacy) re-vérifient le gate avant tout sendReply
-//   (isRoomAllowed + isApproved si pairing actif sur la plateforme live + userGateDenies si
-//   pertinent) → refus = aucun envoi, audité « gateway.message.dropped / delivery-gate » ;
+//   (isRoomAllowed + isApproved si pairing actif + userGateDenies si pertinent) → refus = aucun
+//   envoi, audité « gateway.message.dropped / delivery-gate ». Fix S1d/S3 (675dd3c, fail-closed) :
+//   le gate de livraison suit l'état du PAIRING, PAS le live (enabled) de la plateforme —
+//   plateforme désactivée + chat non approuvé/révoqué → livraison quand même REFUSÉE ; chat
+//   approuvé → livraison OK même plateforme off. `enabled` ne sert plus qu'au gate ENTRANT ;
 //   handleCommand re-vérifie gateDeniesAtDrain avant chaque reply() (commande après révocation →
 //   aucune réponse) ; whatsapp « …@g.us » = groupe (jamais auto-approuvé) ; chatId hors RE_ID
 //   ignorés à la migration.
@@ -427,7 +430,7 @@ test('core/pairing (unit) : generateCode — 6 car. alphanum ; store : roundtrip
 
 /* ================= Export sendToPlatform (B3 l'importe en lecture seule) ================= */
 
-test('sendToPlatform (export gateway.js) : envoi OK + 404/503/400', async () => {
+test('sendToPlatform (export gateway.js) : S1d/S3 — chat approuvé → envoi OK même plateforme OFF (le gate suit le pairing, pas enabled) ; chat non approuvé → false + audit « delivery-gate » ; 404/503/400', async () => {
   // register dans le process de test avec un ctx mock (les plateformes lisent l'env à ce moment)
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-gw-unit-'));
   const savedEnv = { ...process.env };
@@ -437,22 +440,42 @@ test('sendToPlatform (export gateway.js) : envoi OK + 404/503/400', async () => 
   delete process.env.DISCORD_BOT_TOKEN;
   delete process.env.SLACK_BOT_TOKEN;
   try {
+    // S1d/S3 (675dd3c) — aucun gateway.json ici → plateforme telegram OFF (enabled:false), MAIS le
+    // pairing reste actif (config par défaut) : le gate de livraison ne dépend plus de enabled.
+    // On seed pairing.json avec le chat 424242 APPROUVÉ → la livraison sortante passe quand même.
+    fs.mkdirSync(path.join(dir, 'data'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'data', 'pairing.json'), JSON.stringify({
+      migrated: true,
+      config: { allowAllUsers: false, pairingRequired: true, dmOnly: true },
+      pending: {},
+      approved: { 'telegram:424242': { platform: 'telegram', chatId: '424242', label: 'T', approvedAt: new Date().toISOString(), by: 'admin' } },
+    }), { mode: 0o600 });
+    const audits = [];
     const mock = {
       app: { get() {}, post() {}, put() {}, patch() {}, delete() {} },
       config: { homeDir: path.join(dir, 'home'), dataDir: path.join(dir, 'data'), defaultModel: 'm', defaultAgent: '', defaultApproval: 'smart-approve' },
       store: { getSettings: () => ({}), getSession: () => null, insertSession() {}, saveSession() {} },
-      logger: { info() {}, warn() {}, error() {}, audit() {} },
+      logger: { info() {}, warn() {}, error() {}, audit(i, a, t, s) { audits.push([i, a, t, s]); } },
       vibe: { onRunFinished() {}, hasActiveRun: () => false, startRun: async () => ({}), stopSession: () => false },
       auth: { authenticate: () => true },
     };
     gatewayMod.register(mock);
-    // envoi OK vers le mock Telegram
+    // envoi OK vers le mock Telegram (chat approuvé, plateforme off : le pairing est actif mais le chat passe)
     const before = tgSent.length;
     const ok = await gatewayMod.sendToPlatform(mock, 'telegram', '424242', 'hello depuis sendToPlatform');
     assert.equal(ok, true);
     assert.ok(tgSent.length > before);
     assert.equal(String(tgSent[tgSent.length - 1].chat_id), '424242');
     assert.equal(String(tgSent[tgSent.length - 1].text), 'hello depuis sendToPlatform');
+    // S1d/S3 — même plateforme OFF, un chat NON approuvé reste REFUSÉ (fail-closed, indépendant de enabled)
+    const beforeNA = tgSent.length;
+    const okNA = await gatewayMod.sendToPlatform(mock, 'telegram', '777777', 'hello non approuvé');
+    assert.equal(okNA, false, 'S1d/S3 : plateforme off + chat non approuvé → sendToPlatform = false');
+    assert.equal(tgSent.length, beforeNA, 'S1d/S3 : aucun sendMessage parti vers le chat non approuvé même plateforme off');
+    assert.ok(
+      audits.some((a) => a[1] === 'gateway.message.dropped' && a[2] === 'telegram:777777' && a[3] === 'delivery-gate'),
+      'S1d/S3 : audit « gateway.message.dropped / delivery-gate » même plateforme off (clé platform:chatId, jamais de contenu)'
+    );
     // plateforme inconnue → 404
     await assert.rejects(() => gatewayMod.sendToPlatform(mock, 'signal', '1', 'x'), (e) => e.status === 404 && e.code === 'not_found');
     // plateforme non configurée (pas de token discord) → 503
@@ -470,12 +493,13 @@ test('sendToPlatform (export gateway.js) : envoi OK + 404/503/400', async () => 
   }
 });
 
-test('S1d (unit) — sendToPlatform : gate de livraison avant tout sendReply (plateforme live + pairing actif + chat non approuvé → false, aucun envoi, audit « delivery-gate » ; chat approuvé → true ; plateforme désactivée → pas de barrière pairing sur la livraison)', async () => {
+test('S1d/S3 (unit) — sendToPlatform : gate de livraison avant tout sendReply, INDÉPENDANT de enabled (fix 675dd3c, fail-closed) — plateforme live : chat non approuvé → false + audit « delivery-gate », aucun envoi ; chat approuvé → true ; plateforme OFF : chat non approuvé → false + audit « delivery-gate », aucun envoi ; chat approuvé → true (livraison OK)', async () => {
   const savedEnv = { ...process.env };
   process.env.TELEGRAM_BOT_TOKEN = 'unit-tok-s1d';
   process.env.VIBECODEWEB_TELEGRAM_API_BASE = `http://127.0.0.1:${tgPort}`;
   // poll à 3600 s : le poller in-process ne doit PAS vider tgQueue (partagé avec le serveur fils
-  // des tests d'intégration) — la gate de livraison lit store.data.enabled, pas le poller
+  // des tests d'intégration) — la gate de livraison suit l'état du PAIRING (pairing.json),
+  // indépendant de enabled (fix S1d/S3), pas le poller
   process.env.VIBECODEWEB_GATEWAY_POLL_SEC = '3600';
   delete process.env.DISCORD_BOT_TOKEN;
   delete process.env.SLACK_BOT_TOKEN;
@@ -527,20 +551,44 @@ test('S1d (unit) — sendToPlatform : gate de livraison avant tout sendReply (pl
     assert.equal(String(tgSent[tgSent.length - 1].text), 'hello approuvé s1d');
     assert.ok(!audits2.some((a) => a[1] === 'gateway.message.dropped'), 'pas de drop quand le gate passe');
 
-    // (3) plateforme DÉSACTIVÉE (gateway.json absent → enabled:false) → aucune barrière de pairing
-    // sur la livraison sortante (aucun entrant traité : poll off / webhook 404) — la livraison suit
-    // alors la configuration admin explicite (comme POST /api/gateway/:platform/send)
+    // (3) plateforme DÉSACTIVÉE (gateway.json absent → enabled:false) — RÉSIDU S1d/S3 (675dd3c) :
+    // le gate de livraison ne dépend PLUS de enabled (fail-closed) — `enabled` ne sert plus qu'au
+    // gate ENTRANT (poll off / webhook 404). Chat NON approuvé → livraison REFUSÉE (false, aucun
+    // envoi, audité « delivery-gate ») ; chat approuvé → livraison OK quand même (pairing actif).
     const dir3 = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-gw-s1d-off-'));
     dirs.push(dir3);
     fs.mkdirSync(path.join(dir3, 'data'), { recursive: true });
+    // pairing.json par défaut (gate actif : pairingRequired=true, allowAllUsers=false) + aucun chat approuvé
+    fs.writeFileSync(path.join(dir3, 'data', 'pairing.json'), JSON.stringify({
+      migrated: true, config: { allowAllUsers: false, pairingRequired: true, dmOnly: true }, pending: {}, approved: {},
+    }), { mode: 0o600 });
     const audits3 = [];
     const m3 = mkMock(dir3, audits3);
     gatewayMod.register(m3);
     const before3 = tgSent.length;
-    const ok3 = await gatewayMod.sendToPlatform(m3, 'telegram', '424242', 'hello off s1d');
-    assert.equal(ok3, true, 'plateforme désactivée → livraison non bloquée par le pairing');
-    assert.equal(tgSent.length, before3 + 1);
-    assert.ok(!audits3.some((a) => a[1] === 'gateway.message.dropped'));
+    const ok3 = await gatewayMod.sendToPlatform(m3, 'telegram', '424242', 'hello off non approuvé s1d');
+    assert.equal(ok3, false, 'S1d/S3 : plateforme OFF + chat NON approuvé → sendToPlatform = false (fail-closed, indépendant de enabled)');
+    assert.equal(tgSent.length, before3, 'S1d/S3 : AUCUN sendMessage parti vers le chat non approuvé même plateforme off');
+    assert.ok(
+      audits3.some((a) => a[1] === 'gateway.message.dropped' && a[2] === 'telegram:424242' && a[3] === 'delivery-gate'),
+      'S1d/S3 : audit « gateway.message.dropped / delivery-gate » même plateforme off (clé platform:chatId, jamais de contenu)'
+    );
+
+    // (3b) même plateforme OFF, chat APPROUVÉ (pairing.json ré-écrit) → livraison OK (le pairing est actif)
+    fs.writeFileSync(path.join(dir3, 'data', 'pairing.json'), JSON.stringify({
+      migrated: true, config: { allowAllUsers: false, pairingRequired: true, dmOnly: true }, pending: {},
+      approved: { 'telegram:424242': { platform: 'telegram', chatId: '424242', label: 'T', approvedAt: new Date().toISOString(), by: 'admin' } },
+    }), { mode: 0o600 });
+    const audits3b = [];
+    const m3b = mkMock(dir3, audits3b);
+    gatewayMod.register(m3b); // relit pairing.json (chat approuvé)
+    const before3b = tgSent.length;
+    const ok3b = await gatewayMod.sendToPlatform(m3b, 'telegram', '424242', 'hello off approuvé s1d');
+    assert.equal(ok3b, true, 'S1d/S3 : plateforme OFF + chat approuvé → livraison OK (le gate suit l\'état du pairing, pas enabled)');
+    assert.equal(tgSent.length, before3b + 1);
+    assert.equal(String(tgSent[tgSent.length - 1].chat_id), '424242');
+    assert.equal(String(tgSent[tgSent.length - 1].text), 'hello off approuvé s1d');
+    assert.ok(!audits3b.some((a) => a[1] === 'gateway.message.dropped'), 'pas de drop quand le gate passe');
   } finally {
     for (const k of ['TELEGRAM_BOT_TOKEN', 'VIBECODEWEB_TELEGRAM_API_BASE', 'VIBECODEWEB_GATEWAY_POLL_SEC']) {
       if (savedEnv[k] === undefined) delete process.env[k];
