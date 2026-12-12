@@ -32,6 +32,11 @@ const ENV_DENYLIST = new Set([
 // secret demain (CWE-526)
 const RE_ENV_NAME_SENSITIVE = /TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE/i;
 
+// S7d — SHELL et TOUTE variable SHELL* sont TOUJOURS retirés de l'env des fils (ils gagnent
+// sur toute allowlist) : un shell fils qui hériterait de SHELL (ex. SHELL=/tmp/evil) verrait
+// « $SHELL -c … » de l'audit S7 réinterpréter cette valeur comme un binaire à exécuter.
+const RE_ENV_NAME_SHELL = /^SHELL/;
+
 // M4 — allowlist explicite des noms "sûrs" conservés même s'ils matchent le filtre.
 // CWE-526 — le filtre « nom sensible » gagne TOUJOURS sur l'allowlist VIBECODEWEB_* :
 // une variable nommée VIBECODEWEB_*_KEY/TOKEN/SECRET/… ne doit jamais partir vers un fils
@@ -50,6 +55,7 @@ export function sanitizedChildEnv() {
   // filtre générique sur les noms restants
   for (const k of Object.keys(e)) {
     if (ENV_DENYLIST.has(k)) { delete e[k]; continue; } // défense en profondeur
+    if (RE_ENV_NAME_SHELL.test(k)) { delete e[k]; continue; } // S7d — jamais de SHELL/SHELL* chez les fils
     if (!RE_ENV_NAME_SENSITIVE.test(k)) continue;
     if (envNameAllowed(k)) continue;
     delete e[k];
@@ -226,7 +232,8 @@ export function loadConfig(env = process.env) {
     defaultAgent: env.VIBECODEWEB_DEFAULT_AGENT || '',
     defaultApproval: env.VIBECODEWEB_DEFAULT_APPROVAL || 'smart-approve',
     maxTurns: parseIntEnv('VIBECODEWEB_MAX_TURNS', env.VIBECODEWEB_MAX_TURNS, 25),
-    runTimeoutSec: parseIntEnv('VIBECODEWEB_RUN_TIMEOUT_SEC', env.VIBECODEWEB_RUN_TIMEOUT_SEC, 900),
+    // S7d — plafond dur du timeout d'un run : max 86400 s (24 h), quoi qu'écrive l'env
+    runTimeoutSec: parseIntEnv('VIBECODEWEB_RUN_TIMEOUT_SEC', env.VIBECODEWEB_RUN_TIMEOUT_SEC, 900, { max: 86400 }),
     trustProxy: parseBoolEnv(env.VIBECODEWEB_TRUST_PROXY, false),
     sessionTtlSec: parseIntEnv('VIBECODEWEB_SESSION_TTL_SEC', env.VIBECODEWEB_SESSION_TTL_SEC, 43200),
     publicDir: path.join(PROJECT_ROOT, 'public'),

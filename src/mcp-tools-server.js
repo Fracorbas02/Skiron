@@ -18,24 +18,25 @@
  *     - type http    → requête node http/https (url http(s) obligatoire, timeout 30 s,
  *                      body templatisé — JAMAIS les en-têtes : toute valeur de header
  *                      contenant « {{ » fait rejeter l'appel) ;
- *     - type command → substitution shell-safe (valeur entre single quotes, '
- *                      échappé en '\'' ) puis spawn('sh', ['-c', cmd]), cwd = homeDir
- *                      (VIBECODEWEB_HOME_DIR ou ~/.vibecodeweb), timeout 30 s.
- *                      Durcissement audit S7c : substShell REFUSE (isError), via la fonction
- *                      pure checkTemplateSafe du module partagé src/core/shellsafe.js, tout
- *                      template qui contient un placeholder {{param}} ET un guillemet
- *                      (" ou '), un backtick, « $( », « ${ »/« $[ »/« (( », un heredoc
- *                      « << », une process substitution « <( »/« >( », ou un mot-clé
- *                      d'interpréteur (eval, exec, sh, bash, …, python3, node, …) — MÊME
- *                      séparés du placeholder par des espaces (echo " {{q}} " → RCE prouvé ;
- *                      « echo $[ {{q}} ] » / « (( {{q}} )) » → la valeur quotée est re-parsée
- *                      par l'évaluateur arithmétique → RCE prouvé sur sh=bash 5.3 ; idem
- *                      « sh -c {{q}} » passé comme script à un interpréteur) — même si le
- *                      template vient d'un tools.json édité à la main. Un template SANS
- *                      placeholder garde ses quotes. Refuse aussi une valeur d'argument
- *                      commençant par « - » (risque d'option, ex. --output=/chemin) SAUF
- *                      nombre négatif (isNegativeNumber : -5, -3.14) ou si l'outil déclare
- *                      allowDashArgs:true.
+ *     - type command → exécution via substShell (règle S7d, source unique src/core/shellsafe.js) :
+ *                      - template SANS placeholder {{param}} → commande STATIQUE de l'auteur,
+ *                        spawn('sh', ['-c', cmd]) comme aujourd'hui (aucune valeur substituée) ;
+ *                      - template AVEC placeholder → REFUSÉ (isError, RIEN exécuté) s'il ne
+ *                        contient, une fois les placeholders retirés, QUE des mots simples
+ *                        (lettres, chiffres, _ @ % + = : , . / - et espaces) — pas de backslash,
+ *                        $, quote, backtick, ; | & < > ( ) { } ~ * ? # ! tab newline, et aucun
+ *                        mot « programme » dangereux (sh, bash, eval, env, source, « . », …) ;
+ *                        sinon il est exécuté EN ARGV, SANS SHELL :
+ *                        buildArgv découpe le template sur les espaces, chaque mot (placeholder
+ *                        remplacé par la valeur brute) devient UN élément d'argv, puis
+ *                        spawn(cmd, args, { shell:false }) — la valeur n'est JAMAIS réinterprétée
+ *                        (plus de RCE possible : « e\val {{q}} », « $0/$SHELL -c {{q}} »,
+ *                        « trap {{q}} DEBUG; … », « source {{q}} », « > {{q}} », « | »/« ; »/« & »…
+ *                        sont tous refusés) — même si le template vient d'un tools.json édité
+ *                        à la main. cwd = homeDir (VIBECODEWEB_HOME_DIR ou ~/.vibecodeweb),
+ *                        timeout 30 s. Refuse aussi une valeur d'argument commençant par « - »
+ *                        (risque d'option, ex. --output=/chemin) SAUF nombre négatif
+ *                        (isNegativeNumber : -5, -3.14) ou si l'outil déclare allowDashArgs:true.
  *   - Réponse tools/call : { result: { content: [{ type:'text', text }], isError? } },
  *     texte tronqué à 20000 car. ; isError:true en cas d'erreur (outil inconnu,
  *     URL invalide, réseau, timeout, exit != 0, HTTP >= 400).
@@ -58,10 +59,17 @@ import { isBlockedIp, safeLookup } from './core/netguard.js'; // SSRF VULN-01 (d
 import { withLockSync } from './core/lock.js'; // M9 — verrou cross-process partagé avec l'API web
 import { readDoc, writeDoc, RE_KIND, MEMORY_KINDS } from './core/memory.js'; // v9 §48.1 — mémoire/persona des profils
 import { writeSkillFile } from './core/skillsmd.js'; // v9 — self-improvement : vcw_skill_write
-// Audit S7c — source UNIQUE de la règle shell-safe (checkTemplateSafe + isNegativeNumber +
-// RE_PLACEHOLDER), partagée avec src/features/tools.js (même règle à l'enregistrement et à
-// l'exécution, même motif de placeholder)
-import { RE_PLACEHOLDER, checkTemplateSafe, isNegativeNumber } from './core/shellsafe.js';
+// Audit S7d — source UNIQUE de la règle shell-safe (checkTemplateSafe + buildArgv + argToString +
+// isNegativeNumber + isDangerousProgram + RE_PLACEHOLDER), partagée avec src/features/tools.js
+// (même règle à l'enregistrement et à l'exécution, même motif de placeholder)
+import {
+  RE_PLACEHOLDER,
+  checkTemplateSafe,
+  buildArgv,
+  argToString,
+  isNegativeNumber,
+  isDangerousProgram,
+} from './core/shellsafe.js';
 
 /* ================= Config ================= */
 
@@ -1013,58 +1021,76 @@ const NATIVE_TOOLS = [
 
 /* ================= Substitution {{param}} ================= */
 
-// RE_PLACEHOLDER importé de src/core/shellsafe.js (motif unique partagé avec tools.js)
+// S7d — note ajoutée à la description des outils type=command dans tools/list pour documenter
+// la règle d'exécution auprès de l'agent vibe (whitelist + argv sans shell pour les templates
+// avec placeholder ; sh -c réservé aux templates fixes sans placeholder).
+const COMMAND_RULE_NOTE =
+  '[commande : template avec {{param}} exécuté en argv SANS shell — mots simples uniquement ' +
+  '(lettres, chiffres, _ @ % + = : , . / - et espaces ; pas de pipes, redirections, quotes, ' +
+  'substitutions) ; template fixe sans placeholder pour du shell avancé (sh -c)]';
 
-function argToString(args, key) {
-  if (!args || !Object.prototype.hasOwnProperty.call(args, key)) return '';
-  const v = args[key];
-  return typeof v === 'string' ? v : JSON.stringify(v);
-}
+// RE_PLACEHOLDER + argToString importés de src/core/shellsafe.js (motif unique partagé avec tools.js)
 
 // Substitution « plain » (url, body, headers http) : la valeur est insérée telle quelle.
 function substPlain(template, args) {
   return String(template).replace(RE_PLACEHOLDER, (m, key) => argToString(args, key));
 }
 
-// Règle robuste audit S7c — checkTemplateSafe vit dans src/core/shellsafe.js (source unique,
-// importée ci-dessus, même motif de placeholder RE_PLACEHOLDER que src/features/tools.js) :
-// si le template contient AU MOINS UN placeholder {{…}}, il ne doit contenir AUCUN guillemet
-// (" ou '), backtick, « $( », « ${ »/« $[ »/« (( », heredoc « << », process substitution
-// « <( »/« >( », ni mot-clé d'interpréteur (word-boundary) — MÊME séparés du placeholder par
-// des espaces. Raison : à l'exécution chaque valeur est placée entre '…' par substShell ; un
-// guillemet/backtick autour du placeholder (même avec des espaces, ex. echo " {{q}} ") rend
-// ces '…' littéraux et la valeur n'est plus protégée ; et dans un contexte RÉINTERPRÉTÉ
-// (arithmétique « $[ {{q}} ] » / « (( {{q}} )) », substitution de paramètre « ${ {{q}} } »,
-// heredoc non quoté, process substitution, ou comme script d'un interpréteur « sh -c {{q}} »)
-// la valeur quotée est RE-PARSÉE → la commande qu'elle contient s'exécute → RCE (prouvé par
-// le relecteur sur sh=bash 5.3). Un template SANS placeholder garde ses quotes.
-
-// Substitution shell-safe pour sh -c : chaque valeur entre single quotes,
-// ' échappé en '\''  →  'a'\''b'  (impossible de sortir du quoting).
-// Durcissement audit S7c (lève une Error, traduite en isError par callCommand) :
-// - checkTemplateSafe(tpl) !ok → template refusé (défense en profondeur, même si le
-//   template vient d'un tools.json édité à la main) ;
-// - opts.allowDashArgs !== true → toute valeur commençant par « - » est refusée
-//   (sinon l'argument est pris pour une option : git log {{ref}} + --output=/chemin),
-//   SAUF un nombre négatif (isNegativeNumber : -5, -3.14 — « - » suivi d'un nombre).
+// Règle S7d — WHITELIST + exécution sans shell (remplace la blacklist S7c, contournable).
+// checkTemplateSafe vit dans src/core/shellsafe.js (source unique, importée ci-dessus, même
+// motif de placeholder RE_PLACEHOLDER que src/features/tools.js) et renvoie :
+//   - { ok:true, shell:true }  → template SANS placeholder : commande STATIQUE de l'auteur,
+//     exécutée via sh -c comme aujourd'hui (aucune valeur substituée) ;
+//   - { ok:true, shell:false } → template AVEC placeholder conforme à la whitelist de caractères
+//     (lettres, chiffres, _ @ % + = : , . / - et espaces uniquement) : exécuté EN ARGV, SANS
+//     SHELL — buildArgv découpe le template sur les espaces et chaque mot (placeholder remplacé
+//     par la valeur brute) devient UN élément d'argv ; spawn(cmd, args, { shell:false }) : la
+//     valeur n'est JAMAIS réinterprétée (plus de guillemet/backtick/$( )/arithmétique/heredoc
+//     possibles, donc plus de RCE — « e\val {{q}} », « $0 -c {{q}} », « trap {{q}} DEBUG; … »,
+//     « source {{q}} », « echo {{q}} > {{q}} », « ls | grep {{q}} »… sont refusés) ;
+//   - { ok:false, reason }     → RIEN n'est exécuté (isError) — défense en profondeur, même si
+//     le template vient d'un tools.json édité à la main.
+// La règle « - » est conservée sur les valeurs en mode argv (sauf allowDashArgs ou nombre
+// négatif, isNegativeNumber) : une valeur « --output=/x » reste un risque d'option.
+// Retourne un PLAN { shell:boolean, cmd, args } consommé par callCommand :
+//   - shell:false → { shell:false, cmd, args } (argv, spawn sans shell) ;
+//   - shell:true  → { shell:true, cmd:tpl, args:[] } (sh -c, aucun placeholder donc aucune substitution).
 function substShell(template, args, opts) {
   const allowDashArgs = !!(opts && opts.allowDashArgs);
   const tpl = String(template);
   const chk = checkTemplateSafe(tpl);
   if (!chk.ok) throw new Error(chk.reason);
-  return tpl.replace(RE_PLACEHOLDER, (m, key) => {
-    const raw = argToString(args, key);
-    if (!allowDashArgs && raw.startsWith('-') && !isNegativeNumber(raw)) {
+  if (chk.shell === false) {
+    // exécution en argv, SANS shell : règle « - » conservée sur chaque valeur substituée
+    if (!allowDashArgs) {
+      const re = new RegExp(RE_PLACEHOLDER.source, 'g');
+      let m;
+      while ((m = re.exec(tpl)) !== null) {
+        const raw = argToString(args, m[1]);
+        if (raw.startsWith('-') && !isNegativeNumber(raw)) {
+          throw new Error(
+            `valeur de « ${m[1]} » refusée (audit S7d) : elle commence par « - » (risque d'option, ex. --output=…) ` +
+              'et l\'outil n\'a pas déclaré allowDashArgs: true (les nombres négatifs comme -5 sont acceptés)'
+          );
+        }
+      }
+    }
+    const { cmd, args: argv } = buildArgv(tpl, args);
+    // garde-fou : si le 1er mot contient un placeholder, le programme résolu dépend d'une valeur
+    // (« {{q}} -c {{r}} » avec q=« sh ») → on refuse que ce programme soit un interpréteur
+    if (isDangerousProgram(cmd)) {
       throw new Error(
-        `valeur de « ${key} » refusée (audit S7c) : elle commence par « - » (risque d'option, ex. --output=…) et l'outil n'a pas déclaré allowDashArgs: true (les nombres négatifs comme -5 sont acceptés)`
+        `programme « ${String(cmd).slice(0, 60)} » refusé (audit S7d) : résolu depuis une valeur de placeholder, ` +
+          'c\'est un interpréteur/relanceur de commande (sh, bash, env, …) — RIEN n\'est exécuté'
       );
     }
-    const v = raw.replace(/'/g, `'\\''`);
-    return `'${v}'`;
-  });
+    return { shell: false, cmd, args: argv };
+  }
+  // pas de placeholder → commande statique de l'auteur, aucune substitution, sh -c comme avant
+  return { shell: true, cmd: tpl, args: [] };
 }
 
-export { substShell, checkTemplateSafe, isNegativeNumber };
+export { substShell, checkTemplateSafe, isNegativeNumber, buildArgv, argToString, isDangerousProgram };
 
 const trunc = (s) => (s.length > MAX_TEXT ? s.slice(0, MAX_TEXT) + `\n…[tronqué à ${MAX_TEXT} car.]` : s);
 
@@ -1161,26 +1187,32 @@ function callHttp(tool, args) {
 
 function callCommand(tool, args) {
   return new Promise((resolve) => {
-    let cmd;
+    let plan;
     try {
-      // audit S7c : substShell peut refuser l'appel (valeur en « - » non nombre négatif sans
-      // allowDashArgs, ou template avec placeholder dans un contexte réinterprété :
-      // guillemet/backtick/$( /${ /arithmétique/heredoc/process substitution/interpréteur)
+      // audit S7d : substShell renvoie un PLAN { shell, cmd, args } et peut refuser l'appel
+      // (template avec placeholder hors whitelist de caractères, mot « programme » dangereux,
+      // valeur en « - » non nombre négatif sans allowDashArgs, programme résolu depuis une valeur)
       // → isError, RIEN n'est exécuté
-      cmd = substShell(tool.command, args, { allowDashArgs: tool.allowDashArgs === true });
+      plan = substShell(tool.command, args, { allowDashArgs: tool.allowDashArgs === true });
     } catch (e) {
       resolve({ isError: true, text: trunc(`appel refusé: ${String((e && e.message) || e).slice(0, 300)}`) });
       return;
     }
     let child;
     try {
-      child = spawn('sh', ['-c', cmd], {
+      const common = {
         cwd: HOME_DIR,
-        env: sanitizedChildEnv(), // jamais de VIBECODEWEB_TOKEN dans les commandes exécutées
+        env: sanitizedChildEnv(), // jamais de VIBECODEWEB_TOKEN (ni SHELL*) dans les commandes exécutées
         stdio: ['ignore', 'pipe', 'pipe'],
-      });
+      };
+      // S7d — template AVEC placeholder (shell:false) → exécution EN ARGV, SANS SHELL :
+      // spawn(cmd, args, { shell:false }) — les valeurs ne passent JAMAIS par un interpréteur.
+      // Template SANS placeholder (shell:true) → commande statique de l'auteur, sh -c comme avant.
+      child = plan.shell
+        ? spawn('sh', ['-c', plan.cmd], common)
+        : spawn(plan.cmd, plan.args, { ...common, shell: false });
     } catch (e) {
-      resolve({ isError: true, text: trunc(`spawn sh impossible: ${String(e.message).slice(0, 300)}`) });
+      resolve({ isError: true, text: trunc(`spawn impossible: ${String(e.message).slice(0, 300)}`) });
       return;
     }
     let out = '';
@@ -1275,7 +1307,10 @@ async function handleMessage(msg) {
         const tools = [
           ...enabledTools().map((t) => ({
             name: `vcw_${t.name}`,
-            description: typeof t.description === 'string' ? t.description : '',
+            // S7d — documente la règle d'exécution des commandes dans tools/list
+            description:
+              (typeof t.description === 'string' ? t.description : '') +
+              (t.type === 'command' ? ` ${COMMAND_RULE_NOTE}` : ''),
             inputSchema:
               t.params && typeof t.params === 'object' && !Array.isArray(t.params)
                 ? t.params
