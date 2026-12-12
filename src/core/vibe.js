@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { sanitizedChildEnv } from './config.js';
 import { assertWorkdir, RE_ID } from './paths.js';
-import { createAcpBridge, applySkillsPrefix } from './vibe-acp.js'; // §16.1.3 — skills préchargées (helper partagé, aucun cycle : vibe-acp n'importe pas vibe)
+import { createAcpBridge, applySkillsPrefix, runContextEnv } from './vibe-acp.js'; // §16.1.3 — skills préchargées + F6 : contexte du run (env VCW_RUN_*) posé au spawn (helper partagé, aucun cycle : vibe-acp n'importe pas vibe)
 import { resolveSessionRunOptions } from './runopts.js'; // addendum v9 §48.5 (B5) — options de run façon Hermes (module pur)
 import { readProfileSoul } from '../features/profiles.js'; // §48.5 — SOUL du profil de l'agent (lecture seule ; aucun cycle : profiles.js n'importe que mcp.js → core/config.js)
 
@@ -208,7 +208,13 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
 
     let child;
     try {
-      child = spawn(config.vibeBin, args, { env: sanitizedChildEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+      // F6 (S6) — env de contexte du run posée au spawn (héritée par le pont MCP fils du process
+      // vibe) : VCW_RUN_PROFILE / VCW_RUN_SOURCE / VCW_RUN_CHAT — après sanitizedChildEnv() pour
+      // que ces valeurs explicites priment
+      child = spawn(config.vibeBin, args, {
+        env: { ...sanitizedChildEnv(), ...runContextEnv(session, config, opts) },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
     } catch (err) {
       finish(runId, null, null, err, '');
       throw err;

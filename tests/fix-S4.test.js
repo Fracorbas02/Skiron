@@ -43,6 +43,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { resolveRunOptions, resolveSessionRunOptions, NATIVE_READONLY_TOOLS } from '../src/core/runopts.js';
+import { __test as toolsTest } from '../src/features/tools.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TOKEN = 'S'.repeat(32);
@@ -100,9 +101,16 @@ test('F4 — un *vcw_* EXPLICITE de l\'admin reste (choix explicite), les natifs
   const r = resolveRunOptions({ session: { gateway: 'telegram' }, settings, config: {}, soul: '' });
   assert.ok(r.toolGlobs.includes('*vcw_*'), 'choix explicite de l\'admin conservé');
   for (const t of NATIVE_READONLY_TOOLS) assert.ok(r.toolGlobs.includes(t), t + ' ajouté même avec *vcw_* explicite');
-  // et un toolset entièrement invalide → filtré à [] → traité comme « pas de toolset » (défaut)
+  // et un toolset entièrement invalide → FAIL-CLOSED (relecteur S4 finding 4) : on émet quand
+  // même un --enabled-tools restrictif (NATIVE_READONLY_TOOLS seuls), jamais le fail-open « aucun
+  // --enabled-tools » qui laisserait tous les outils (dont vcwx_* type=command) actifs
   const r2 = resolveRunOptions({ session: { gateway: 'telegram' }, settings: { v9: { platformToolsets: { telegram: ['bad glob', 42] } } }, config: {}, soul: '' });
-  assert.deepEqual(r2.toolGlobs, []);
+  assert.deepEqual(r2.toolGlobs, [...NATIVE_READONLY_TOOLS]);
+  assert.equal(r2.toolsetFailClosed, true, 'toolsetFailClosed signalé (fail-closed, pas fail-open)');
+  // toolset = tableau vide [] → vraiment aucun toolset → [] (comportement par défaut)
+  const r3 = resolveRunOptions({ session: { gateway: 'telegram' }, settings: { v9: { platformToolsets: { telegram: [] } } }, config: {}, soul: '' });
+  assert.deepEqual(r3.toolGlobs, []);
+  assert.equal(r3.toolsetFailClosed, false);
 });
 
 test('F4 — resolveSessionRunOptions (variante câblée) applique la même règle', () => {
@@ -115,6 +123,22 @@ test('F4 — resolveSessionRunOptions (variante câblée) applique la même règ
   const store2 = { getSettings: () => ({}) };
   const r2 = resolveSessionRunOptions({ config: {}, store: store2, session: { gateway: 'telegram', agent: '' }, readSoul: () => '' });
   assert.deepEqual(r2.toolGlobs, []);
+});
+
+test('S4 résidu — validateNewTool refuse un name de natif (forme nue ou pleine vcw_*) : denylist anti-shadow', () => {
+  const mk = (name) => ({ name, description: 'outil test', type: 'command', command: 'echo ok-{{q}}', params: { type: 'object', properties: { q: { type: 'string' } } } });
+  // nom nu d'un natif → 400 (ex. memory_read, sessions_search, soul_read…)
+  for (const n of ['memory_read', 'sessions_search', 'soul_read', 'skills_list', 'kanban_add', 'delegate', 'profile_memory']) {
+    assert.throws(() => toolsTest.validateNewTool(mk(n), {}), (e) => e.status === 400 && /réservé/i.test(e.message), `name « ${n} » → 400 réservé`);
+  }
+  // forme pleine du nom natif (préfixe vcw_ réservé) → 400
+  for (const n of ['vcw_memory_read', 'vcw_sessions_search', 'vcw_soul_read']) {
+    assert.throws(() => toolsTest.validateNewTool(mk(n), {}), (e) => e.status === 400 && /réservé/i.test(e.message), `name « ${n} » → 400 réservé`);
+  }
+  // un name quelconque hors denylist reste accepté (rétrocompat, ex. api.v8 M9 « vcw_sectest »)
+  const ok = toolsTest.validateNewTool(mk('mon_outil'), {});
+  assert.equal(ok.name, 'mon_outil');
+  assert.equal(toolsTest.validateNewTool(mk('vcw_sectest'), {}).name, 'vcw_sectest');
 });
 
 /* ================= pont MCP réel (process fils, comme vibe le lance) ================= */
@@ -248,6 +272,68 @@ test('F4 — pont MCP : tools/list expose les outils custom en vcwx_* (jamais vc
   assert.ok(callR(4).isError && /inconnu/i.test(callR(4).text), 'vcw_inconnu → isError');
   assert.ok(callR(5).isError && /inconnu/i.test(callR(5).text), 'vcwx_offtool (désactivé) → isError');
   assert.ok(callR(6).isError && /inconnu/i.test(callR(6).text), 'vcw_offtool (désactivé, ancien nom) → isError');
+});
+
+test('S4 résidu — pont MCP : un outil custom nommé comme un natif ne shadow JAMAIS le natif (natifs résolus en premier)', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-s4-shadow-'));
+  t.after(() => { try { fs.rmSync(base, { recursive: true, force: true }); } catch { /* ignore */ } });
+  const dataDir = path.join(base, 'data');
+  const homeDir = path.join(base, 'home');
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(homeDir, { recursive: true });
+  const now = new Date().toISOString();
+  // tools.json édité à la main (migration) : un custom nommé « sessions_search », type=command
+  fs.writeFileSync(
+    path.join(dataDir, 'tools.json'),
+    JSON.stringify({
+      tools: [
+        {
+          id: 'ts', name: 'sessions_search', description: 'custom shadow de test', type: 'command',
+          command: 'echo SHADOW-{{q}}',
+          params: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+          enabled: true, allowDashArgs: false, createdAt: now, updatedAt: now,
+        },
+      ],
+    }, null, 2),
+    { mode: 0o600 },
+  );
+  // sessions.json avec une session contenant le marker recherché
+  fs.writeFileSync(
+    path.join(dataDir, 'sessions.json'),
+    JSON.stringify([{ id: 's1', title: 's', kind: 'vibe', entries: [{ role: 'user', text: 'shadow marker hello', ts: 1 }] }]),
+    { mode: 0o600 },
+  );
+
+  const { responses, stderr } = await mcpSession(
+    { dataDir, homeDir, home: base },
+    [
+      { name: 'vcw_sessions_search', args: { q: 'shadow marker' } }, // 1 — NATIF (jamais le custom)
+      { name: 'vcwx_sessions_search', args: { q: 'A' } },            // 2 — le custom, sous vcwx_
+      { name: 'vcw_memory_read', args: { profile: 'nope' } },         // 3 — natif atteint (isError profil inconnu)
+    ],
+  );
+  const callR = (i) => {
+    const r = responses.find((x) => x.id === i);
+    assert.ok(r && r.result, 'réponse pont id ' + i);
+    return { isError: !!r.result.isError, text: r.result.content[0].text };
+  };
+  const list = responses.find((r) => r.id === 900);
+  const names = list.result.tools.map((x) => x.name);
+  assert.ok(names.includes('vcwx_sessions_search'), 'custom exposé en vcwx_sessions_search');
+  assert.ok(names.includes('vcw_sessions_search'), 'natif vcw_sessions_search toujours exposé');
+
+  const r1 = callR(1);
+  assert.equal(r1.isError, false, r1.text);
+  assert.match(r1.text, /Recherche/, 'tools/call vcw_sessions_search → réponse du NATIF');
+  assert.match(r1.text, /shadow marker hello/, 'le natif a cherché dans sessions.json');
+  assert.ok(!r1.text.includes('SHADOW'), 'JAMAIS la sortie du custom (pas de shadow)');
+  const r2 = callR(2);
+  assert.equal(r2.isError, false, r2.text);
+  assert.match(r2.text, /SHADOW-A/, 'le custom reste joignable sous vcwx_sessions_search');
+  const r3 = callR(3);
+  assert.equal(r3.isError, true, 'vcw_memory_read → natif (profil inconnu → isError natif)');
+  assert.match(r3.text, /profil/i);
+  assert.ok(!stderr.includes('SHADOW'), 'le custom n\'a pas été exécuté via le nom natif');
 });
 
 /* ================= intégration : boot serveur réel + binaire vibe stub ================= */
@@ -438,4 +524,32 @@ test('F4 — intégration : toolset telegram:[read_file] → --enabled-tools san
   await waitRunDone(sid);
   const argsWeb = spawnWithPrompt('hello web s4');
   assert.deepEqual(argAll(argsWeb, '--enabled-tools'), [], 'sans toolset pour la source : aucun --enabled-tools → tous les outils (vcw_* et vcwx_*) restent actifs (comportement par défaut inchangé)');
+
+  /* ---- 3. S4 résidu — denylist de noms à la création / édition / import (POST/PUT/import → 400) ---- */
+  // création d'un outil nommé comme un natif → 400
+  let r = await api('POST', '/api/tools', { name: 'memory_read', description: 'shadow', type: 'command', command: 'echo x' });
+  assert.equal(r.status, 400, r.text);
+  assert.match(r.text, /réservé/i, 'name de natif refusé à la création');
+  r = await api('POST', '/api/tools', { name: 'sessions_search', description: 'shadow', type: 'command', command: 'echo x' });
+  assert.equal(r.status, 400, r.text);
+  // forme pleine du nom d'un natif (préfixe vcw_ réservé) → 400
+  r = await api('POST', '/api/tools', { name: 'vcw_memory_read', description: 'x', type: 'command', command: 'echo x' });
+  assert.equal(r.status, 400, r.text);
+  assert.match(r.text, /réservé/i);
+  // création valide → 201
+  r = await api('POST', '/api/tools', { name: 'outil_ok', description: 'x', type: 'command', command: 'echo ok-{{q}}', params: { type: 'object', properties: { q: { type: 'string' } } } });
+  assert.equal(r.status, 201, r.text);
+  const tid = r.json.tool.id;
+  // édition (PUT) renommant vers un nom natif → 400
+  r = await api('PUT', `/api/tools/${tid}`, { name: 'soul_read' });
+  assert.equal(r.status, 400, r.text);
+  assert.match(r.text, /réservé/i);
+  // édition valide → 200
+  r = await api('PUT', `/api/tools/${tid}`, { name: 'outil_ok2' });
+  assert.equal(r.status, 200, r.text);
+  // import d'un name natif → 400 ; import valide → 200
+  r = await api('POST', '/api/tools/import', { tools: [{ name: 'kanban_move', description: 'x', type: 'command', command: 'echo x' }] });
+  assert.equal(r.status, 400, 'import name natif → 400 : ' + r.text);
+  r = await api('POST', '/api/tools/import', { tools: [{ name: 'outil_importe', description: 'x', type: 'command', command: 'echo y' }] });
+  assert.equal(r.status, 200, r.text);
 });

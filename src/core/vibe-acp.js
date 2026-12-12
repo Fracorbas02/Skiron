@@ -307,6 +307,78 @@ export function scanSubagents(parentSessionId, { withEntries = false, maxEntries
   return subs;
 }
 
+/* ================= F6 (audit S6) — contexte du run transmis via l'env du process =================
+ * Au spawn de vibe-acp (et du pont headless, src/core/vibe.js), le serveur pose :
+ *   - VCW_RUN_PROFILE : profil actif de la session du run (session.profile || session.agent) ;
+ *   - VCW_RUN_SOURCE  : 'web' | 'gateway:<platform>[:<chatId>]' | 'cron:<jobId>' | <source> ;
+ *   - VCW_RUN_CHAT    : roomId si la source est gateway.
+ * Le process vibe les hérite, et le pont MCP stdio qu'il spawn (src/mcp-tools-server.js) s'en sert
+ * pour n'autoriser que le profil de la session courante (mémoire/SOUL) et restreindre
+ * vcw_sessions_search/read aux sessions de la même source/room (web = accès complet). */
+const RE_RUN_PLATFORM = /^[a-z][a-z0-9-]{0,19}$/; // même forme que RE_SOURCE (core/runopts.js)
+
+function cleanRunEnvVal(v, max) {
+  if (typeof v !== 'string') return '';
+  return v.replace(/[\x00-\x1f\x7f]/g, '').slice(0, max);
+}
+
+// roomId de la session via <dataDir>/gateway.json (mapping chat → sessionId, comme roomForSession
+// de src/features/gateway.js — lu ici en lecture seule pour ne pas créer de cycle d'imports)
+function roomOfSession(dataDir, sessionId) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(dataDir, 'gateway.json'), 'utf8'));
+    for (const [platform, st] of Object.entries(raw && typeof raw === 'object' ? raw : {})) {
+      const chats =
+        st && typeof st === 'object' && st.chats && typeof st.chats === 'object' && !Array.isArray(st.chats) ? st.chats : {};
+      for (const [roomId, m] of Object.entries(chats)) {
+        if (m && m.sessionId === sessionId) return { platform, roomId };
+      }
+    }
+  } catch { /* pas de gateway.json */ }
+  return null;
+}
+
+/**
+ * Env de contexte du run à poser au spawn de vibe / vibe-acp (héritée par le pont MCP fils).
+ * @param {object} session session du run (champs lus : id, gateway, source, cronJobId, profile, agent)
+ * @param {object} config  config serveur (champ lu : dataDir)
+ * @param {object} opts    opts du startRun (gateway / cronJobId passés par gateway.js / cron.js
+ *                         servent de renfort quand la session n'a pas les champs)
+ * @returns {object} ex. { VCW_RUN_PROFILE: 'neo', VCW_RUN_SOURCE: 'gateway:telegram:123', VCW_RUN_CHAT: '123' }
+ *                   — VCW_RUN_SOURCE est TOUJOURS posé ('web' par défaut) : c'est le marqueur
+ *                   "contexte de run" pour le pont (écritures mémoire scopées même en web).
+ */
+export function runContextEnv(session, config, opts = {}) {
+  const sess = session || {};
+  const env = {};
+  // profil actif de la session (profil lié, sinon agent) — validé, jamais un chemin
+  const profile = cleanRunEnvVal(sess.profile || sess.agent || '', 64);
+  if (profile && RE_ID.test(profile)) env.VCW_RUN_PROFILE = profile;
+  const gw = cleanRunEnvVal(
+    typeof sess.gateway === 'string' && sess.gateway ? sess.gateway : typeof opts.gateway === 'string' ? opts.gateway : '',
+    20
+  );
+  const cronJobId = cleanRunEnvVal(
+    typeof sess.cronJobId === 'string' && sess.cronJobId ? sess.cronJobId : typeof opts.cronJobId === 'string' ? opts.cronJobId : '',
+    64
+  );
+  let source;
+  if (gw && RE_RUN_PLATFORM.test(gw)) {
+    const room = roomOfSession((config && config.dataDir) || '', String(sess.id || ''));
+    const chatId = room && room.platform === gw ? cleanRunEnvVal(room.roomId, 128) : '';
+    source = 'gateway:' + gw + (chatId ? ':' + chatId : '');
+    if (chatId) env.VCW_RUN_CHAT = chatId;
+  } else if (cronJobId && RE_ID.test(cronJobId)) {
+    source = 'cron:' + cronJobId;
+  } else if (typeof sess.source === 'string' && RE_RUN_PLATFORM.test(sess.source)) {
+    source = sess.source;
+  } else {
+    source = 'web';
+  }
+  env.VCW_RUN_SOURCE = cleanRunEnvVal(source, 160);
+  return env;
+}
+
 export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
   const runs = new Map(); // runId -> run
 
@@ -468,7 +540,14 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
     let stderrBuf = '';
     let child;
     try {
-      child = spawn(config.acpBin, [], { cwd: workdirReal, env: sanitizedChildEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
+      // F6 (S6) — env de contexte du run posée au spawn (héritée par le pont MCP fils du process
+      // vibe-acp) : VCW_RUN_PROFILE / VCW_RUN_SOURCE / VCW_RUN_CHAT — après sanitizedChildEnv()
+      // pour que ces valeurs explicites priment
+      child = spawn(config.acpBin, [], {
+        cwd: workdirReal,
+        env: { ...sanitizedChildEnv(), ...runContextEnv(session, config, opts) },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
     } catch (err) {
       finish(runId, 'error', err);
       throw err;

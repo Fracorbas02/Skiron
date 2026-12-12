@@ -8,6 +8,13 @@
  * notamment type=command) ; le stockage interne (data/tools.json) garde `name` inchangé et
  * l'ancien nom « vcw_<name> » reste accepté en tools/call (alias déprécié, résolu vers
  * « vcwx_<name> » par le pont).
+ * S4 (résidu) — denylist de noms à l'enregistrement (POST/PUT/import → 400) : `name` ne doit
+ * être égal ni au nom plein ni au nom nu d'un outil natif du pont (NATIVE_TOOLS de
+ * src/mcp-tools-server.js, ex. « vcw_memory_read » ou « memory_read ») — le namespace « vcw_ »
+ * est réservé aux natifs ; côté pont, tools/call résout les natifs AVANT tout alias et refuse
+ * l'alias « vcw_<name> » vers un nom natif → aucun shadow de natif par un outil custom, même
+ * type=command. Les autres noms restent exposés en « vcwx_<name> » (préfixe « vcwx_ » ne matche
+ * pas le glob '*vcw_*').
  *
  * Persistance : data/tools.json (mode 0600, écriture atomique tmp + rename).
  * Tool = { id, name ^[a-z][a-z0-9_]{1,63}$, description, type:'http'|'command',
@@ -123,10 +130,26 @@ import {
   vibeHome,
   dataDir,
 } from './mcp.js';
+// S4 (résidu) — source unique des noms natifs du pont MCP (aucun cycle : mcp-tools-server.js
+// n'importe que des modules core) : sert de DENYLIST à la validation (un outil custom ne doit
+// JAMAIS porter le nom nu d'un natif ni le préfixe « vcw_ », sinon shadow du natif via l'alias
+// « vcw_<name> » du tools/call — résolu côté pont : natifs d'abord, alias refusé)
+import { NATIVE_TOOLS } from '../mcp-tools-server.js';
 
 /* ================= Constantes ================= */
 
 const RE_TOOL_NAME = /^[a-z][a-z0-9_]{1,63}$/; // §13.4
+// S4 (résidu verify-S4 finding 1) — denylist de noms issue des NATIVE_TOOLS du pont
+// (src/mcp-tools-server.js) : le namespace « vcw_ » est RÉSERVÉ aux outils natifs. Un name égal
+// au nom d'un natif — forme pleine « vcw_memory_read » OU forme nue « memory_read » — est refusé
+// à la création, à l'édition (PUT) et à l'import → 400 (anti-shadow : sinon l'alias
+// « vcw_<name> » du tools/call pourrait viser le custom au lieu du natif). Le pont résout de
+// toute façon les natifs AVANT tout alias et refuse l'alias vers un nom natif. L'outil custom
+// reste exposé en « vcwx_<name> » (préfixe « vcwx_ » choisi précisément pour ne PAS matcher '*vcw_*').
+const NATIVE_FULL_NAMES = new Set(NATIVE_TOOLS.map((t) => t.name));
+const NATIVE_BARE_NAMES = new Set(
+  NATIVE_TOOLS.map((t) => (typeof t.name === 'string' && t.name.startsWith('vcw_') ? t.name.slice(4) : t.name))
+);
 // placeholder {{param}} d'un template command — motif UNIQUE de src/core/shellsafe.js
 // (re-exporté sous l'ancien nom pour compatibilité __test)
 const RE_CMD_PLACEHOLDER = RE_PLACEHOLDER;
@@ -355,6 +378,12 @@ function validateNewTool(body, opts) {
   }
   if (typeof body.name !== 'string' || !RE_TOOL_NAME.test(body.name)) {
     throw new HttpError(400, 'bad_request', 'name invalide (attendu ^[a-z][a-z0-9_]{1,63}$)');
+  }
+  // S4 (résidu) — name = nom d'un natif du pont (forme pleine « vcw_x » ou nue « x ») refusé :
+  // le namespace « vcw_ » est réservé aux natifs (anti-shadow ; le pont résout de toute façon
+  // les natifs vcw_* en premier et refuse l'alias « vcw_<name> » vers un nom natif)
+  if (NATIVE_FULL_NAMES.has(body.name) || NATIVE_BARE_NAMES.has(body.name)) {
+    throw new HttpError(400, 'bad_request', `name « ${body.name} » réservé : c'est le nom d'un outil natif du pont MCP (vcw_${body.name.replace(/^vcw_/, '')}) — le préfixe « vcw_ » est réservé aux natifs, aucun outil custom ne peut porter ce nom (exposé en « vcwx_<name> »)`);
   }
   if (typeof body.description !== 'string' || !body.description.trim() || body.description.length > MAX_DESC) {
     throw new HttpError(400, 'bad_request', `description requise (chaîne non vide, <= ${MAX_DESC} car.)`);

@@ -139,6 +139,97 @@ const HOME_DIR = fs.realpathSync(HOME_DIR_RAW);
 // ctx.config.homeDir) : permet de réutiliser readDoc/writeDoc (validation + atomique 0600)
 const MEM_CTX = { config: { homeDir: HOME_DIR } };
 
+/* ================= F6 (audit S6) — contexte du run courant =================
+ * Le serveur pose ces variables d'env au spawn de vibe / vibe-acp (runContextEnv de
+ * src/core/vibe-acp.js, utilisé par src/core/vibe.js et src/core/vibe-acp.js) ; elles sont
+ * HÉRITÉES par ce pont MCP fils :
+ *   - VCW_RUN_PROFILE : profil actif de la session du run (session.profile || session.agent) ;
+ *   - VCW_RUN_SOURCE  : 'web' | 'gateway:<platform>[:<chatId>]' | 'cron:<jobId>' | autre source ;
+ *   - VCW_RUN_CHAT    : roomId si la source est gateway.
+ * Règles appliquées ici quand un contexte de run est présent (VCW_RUN_SOURCE défini) :
+ *   - vcw_memory_write / vcw_soul_read / vcw_memory_read : le paramètre profile est IGNORÉ et
+ *     forcé à VCW_RUN_PROFILE ; une ÉCRITURE vers un autre profil → erreur explicite ; si le
+ *     run n'a pas de profil actif (VCW_RUN_PROFILE vide) → écriture refusée (lecture seule).
+ *   - vcw_sessions_search / vcw_sessions_read : 'gateway:<pf>:<chat>' → seules les sessions de la
+ *     même room (même gateway + même chatId, via data/gateway.json) sont visibles ; 'cron:<jobId>' →
+ *     sessions du même job ; 'web' → accès complet (comportement actuel) ; toute autre source
+ *     (team…) → sessions de la même source uniquement. Fail-closed si la room est introuvable.
+ * Sans contexte de run (VCW_RUN_SOURCE absent : pont lancé hors run, ex. tests en standalone)
+ * → comportement historique inchangé. */
+const RE_RUN_ID = /^[A-Za-z0-9_-]{1,64}$/; // même regex que RE_ID (redéfinie ici : évaluée au chargement)
+const RE_RUN_PLATFORM = /^[a-z][a-z0-9-]{0,19}$/; // même forme que RE_SOURCE de core/runopts.js
+
+function cleanRunEnvVal(v, max) {
+  if (typeof v !== 'string') return '';
+  return v.replace(/[\x00-\x1f\x7f]/g, '').slice(0, max);
+}
+
+const RUN_SOURCE_RAW = cleanRunEnvVal(process.env.VCW_RUN_SOURCE, 160);
+const RUN_PROFILE_RAW = cleanRunEnvVal(process.env.VCW_RUN_PROFILE, 64);
+const RUN_CHAT_RAW = cleanRunEnvVal(process.env.VCW_RUN_CHAT, 128);
+// marqueur de contexte de run : posé par le serveur à CHAQUE spawn de vibe/vibe-acp
+const HAS_RUN_CTX = RUN_SOURCE_RAW !== '';
+// profil actif du run (validé ; valeur invalide → '' → écritures refusées, fail-closed)
+const RUN_PROFILE = RE_RUN_ID.test(RUN_PROFILE_RAW) ? RUN_PROFILE_RAW : '';
+
+function runSource() {
+  if (!HAS_RUN_CTX) return { active: false, kind: 'none' };
+  const s = RUN_SOURCE_RAW;
+  if (s === 'web') return { active: true, kind: 'web' };
+  if (s.startsWith('gateway:')) {
+    const rest = s.slice('gateway:'.length);
+    const ci = rest.indexOf(':');
+    const platform = ci >= 0 ? rest.slice(0, ci) : rest;
+    let chatId = ci >= 0 ? rest.slice(ci + 1) : '';
+    if (RUN_CHAT_RAW) chatId = RUN_CHAT_RAW; // VCW_RUN_CHAT prioritaire sur la source
+    return { active: true, kind: 'gateway', platform, chatId };
+  }
+  if (s.startsWith('cron:')) return { active: true, kind: 'cron', jobId: s.slice('cron:'.length) };
+  return { active: true, kind: 'other', source: s };
+}
+
+/* Ensemble des ids de sessions lisibles pour ce run, ou null = accès complet (web / hors run).
+ * Fail-closed : source gateway sans room retrouvée → ensemble vide. */
+function allowedSessionIds(sessions) {
+  const src = runSource();
+  if (!src.active || src.kind === 'web') return null;
+  const ids = new Set();
+  if (src.kind === 'gateway') {
+    // sessions de la même room : data/gateway.json → <platform>.chats[<chatId>].sessionId
+    if (RE_RUN_PLATFORM.test(src.platform) && src.chatId) {
+      try {
+        const gw = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'gateway.json'), 'utf8'));
+        const st = gw && typeof gw === 'object' ? gw[src.platform] : null;
+        const chats = st && typeof st.chats === 'object' && !Array.isArray(st.chats) ? st.chats : null;
+        if (chats) {
+          for (const [roomId, m] of Object.entries(chats)) {
+            if (roomId === src.chatId && m && typeof m.sessionId === 'string' && RE_RUN_ID.test(m.sessionId)) ids.add(m.sessionId);
+          }
+        }
+      } catch { /* gateway.json absent/illisible → fail-closed : aucune session */ }
+    }
+    return ids;
+  }
+  if (src.kind === 'cron') {
+    if (src.jobId && RE_RUN_ID.test(src.jobId)) {
+      for (const s of sessions) {
+        if (s && s.cronJobId === src.jobId && typeof s.id === 'string' && RE_RUN_ID.test(s.id)) ids.add(s.id);
+      }
+    }
+    return ids;
+  }
+  // autre source (team…) → même source uniquement
+  for (const s of sessions) {
+    if (!s || typeof s.id !== 'string' || !RE_RUN_ID.test(s.id)) continue;
+    const sSource =
+      typeof s.gateway === 'string' && s.gateway ? s.gateway
+      : typeof s.source === 'string' && s.source ? s.source
+      : 'web';
+    if (sSource === src.source) ids.add(s.id);
+  }
+  return ids;
+}
+
 const PROTOCOL_VERSION = '2024-11-05';
 const SERVER_NAME = 'vibecodeweb-tools';
 const SERVER_VERSION = '1.0.0';
@@ -179,7 +270,15 @@ const enabledTools = () => loadTools().filter((t) => t.enabled !== false);
  * - vcw_profiles_list   : liste les profils disponibles
  * - vcw_memory_read / vcw_soul_read (v9 §48.1) : lisent MEMORY.md / USER.md / SOUL.md d'un profil ;
  *   vcw_memory_write accepte un kind? optionnel (memory|user|soul, défaut memory)
- * Aucun secret n'est jamais loggé (stderr uniquement, sans contenu). */
+ * Aucun secret n'est jamais loggé (stderr uniquement, sans contenu).
+ *
+ * F6 (audit S6) — contexte du run : le serveur pose VCW_RUN_PROFILE / VCW_RUN_SOURCE /
+ * VCW_RUN_CHAT au spawn de vibe (héritées par ce pont). En contexte de run, le paramètre
+ * profile des outils mémoire/SOUL est forcé à VCW_RUN_PROFILE (écriture vers un autre profil
+ * → erreur explicite ; run sans profil → lecture seule), et vcw_sessions_search/read sont
+ * restreints aux sessions de la même source/room (web = accès complet, comportement actuel).
+ * tools/call résout les outils NATIFS vcw_* EN PREMIER (jamais de shadow par un outil custom,
+ * l'alias « vcw_<name> » vers un nom natif est refusé — S4 résidu). */
 const RE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
 const MAX_FILE_BYTES = 5 * 1024 * 1024; // B7 : plafond absolu de lecture d'un fichier (5 Mo)
@@ -202,8 +301,12 @@ function nativeSessionsSearch(args) {
     const raw = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'sessions.json'), 'utf8'));
     sessions = Array.isArray(raw) ? raw : raw && Array.isArray(raw.sessions) ? raw.sessions : [];
   } catch { return { isError: true, text: 'sessions.json illisible' }; }
+  // F6 (S6) — en contexte de run non-web, la recherche est restreinte aux sessions autorisées
+  // (même room gateway, même job cron, ou même source) ; null = accès complet (web / hors run)
+  const allowed = allowedSessionIds(sessions);
+  const scoped = allowed ? sessions.filter((s) => s && allowed.has(String(s.id))) : sessions;
   const hits = [];
-  for (const s of sessions) {
+  for (const s of scoped) {
     for (const e of s.entries || []) {
       const blob = JSON.stringify(e);
       const i = blob.toLowerCase().indexOf(q);
@@ -220,8 +323,11 @@ function nativeSessionsSearch(args) {
     }
     if (hits.length >= 20) break;
   }
+  const scopeNote = allowed
+    ? ` — accès restreint à votre source/room (${scoped.length}/${sessions.length} session(s) visibles, source « ${RUN_SOURCE_RAW} »)`
+    : '';
   return {
-    text: `Recherche « ${q} » dans ${sessions.length} session(s) : ${hits.length} occurrence(s)${hits.length >= 20 ? ' (tronqué à 20)' : ''}\n\n` +
+    text: `Recherche « ${q} » dans ${scoped.length} session(s)${scopeNote} : ${hits.length} occurrence(s)${hits.length >= 20 ? ' (tronqué à 20)' : ''}\n\n` +
       hits.map((h) => `[${h.sessionId}${h.title ? ' — ' + h.title : ''}${h.profile ? ' — profil ' + h.profile : ''}] ${h.ts || ''}\n${h.snippet}`).join('\n\n'),
   };
 }
@@ -246,8 +352,11 @@ function nativeProfileMemory(args) {
  * kind ∈ memory|user|soul (défaut memory) → profiles/<name>/memory/MEMORY.md | memory/USER.md | SOUL.md.
  * Réponse : JSON { profile, kind, content }. */
 function nativeMemoryRead(args) {
-  const profile = String((args && args.profile) || '').trim();
+  let profile = String((args && args.profile) || '').trim();
   if (!RE_ID.test(profile)) return { isError: true, text: 'profile invalide (attendu ^[A-Za-z0-9_-]{1,64}$)' };
+  // F6 (S6) — en contexte de run avec un profil actif, le paramètre profile est IGNORÉ et forcé
+  // à VCW_RUN_PROFILE : on ne lit jamais la mémoire d'un autre profil que celui du run courant
+  if (HAS_RUN_CTX && RUN_PROFILE) profile = RUN_PROFILE;
   const kind = args && args.kind !== undefined && args.kind !== null && args.kind !== '' ? String(args.kind) : 'memory';
   if (!RE_KIND.test(kind)) return { isError: true, text: `kind invalide (attendu ${MEMORY_KINDS.join('|')}, défaut memory)` };
   let content;
@@ -262,8 +371,10 @@ function nativeMemoryRead(args) {
 
 /* vcw_soul_read (v9 §48.1) : lit la persona (SOUL.md) d'un profil → JSON { profile, content }. */
 function nativeSoulRead(args) {
-  const profile = String((args && args.profile) || '').trim();
+  let profile = String((args && args.profile) || '').trim();
   if (!RE_ID.test(profile)) return { isError: true, text: 'profile invalide (attendu ^[A-Za-z0-9_-]{1,64}$)' };
+  // F6 (S6) — idem : forcé au profil actif du run (jamais le SOUL d'un autre profil)
+  if (HAS_RUN_CTX && RUN_PROFILE) profile = RUN_PROFILE;
   let content;
   try {
     content = readDoc(MEM_CTX, profile, 'soul');
@@ -289,6 +400,16 @@ async function nativeMemoryWrite(args) {
   const kind = args && args.kind !== undefined && args.kind !== null && args.kind !== '' ? String(args.kind) : 'memory';
   if (!RE_ID.test(name)) return { isError: true, text: 'profile invalide (attendu ^[A-Za-z0-9_-]{1,64}$)' };
   if (!RE_KIND.test(kind)) return { isError: true, text: `kind invalide (attendu ${MEMORY_KINDS.join('|')}, défaut memory)` };
+  // F6 (S6) — écriture scopée au profil actif du run : en contexte de run, une écriture vers un
+  // AUTRE profil est refusée explicitement ; sans profil actif → écriture refusée (lecture seule)
+  if (HAS_RUN_CTX) {
+    if (!RUN_PROFILE) {
+      return { isError: true, text: 'écriture mémoire refusée : ce run n\'a pas de profil actif (VCW_RUN_PROFILE non défini) — pont limité à la lecture seule (F6/S6)' };
+    }
+    if (name !== RUN_PROFILE) {
+      return { isError: true, text: `écriture vers le profil « ${name} » refusée : seul le profil actif de ce run (« ${RUN_PROFILE} ») est modifiable (F6/S6)` };
+    }
+  }
   if (!content || content.length > 8000) return { isError: true, text: 'content requis (1..8000 caractères)' };
   let current;
   try {
@@ -754,6 +875,12 @@ function nativeSessionRead(args) {
   } catch {
     return { isError: true, text: 'sessions.json illisible' };
   }
+  // F6 (S6) — en contexte de run non-web, une session hors du périmètre (autre room / autre job /
+  // autre source) est refusée explicitement
+  const allowed = allowedSessionIds(sessions);
+  if (allowed && !allowed.has(id)) {
+    return { isError: true, text: `session « ${id} » hors du périmètre de ce run (source « ${RUN_SOURCE_RAW} » : même room/source uniquement — F6/S6)` };
+  }
   const s = sessions.find((x) => x && x.id === id);
   if (!s) return { isError: true, text: `session « ${id} » introuvable` };
   const entries = (s.entries || []).slice(-maxEntries);
@@ -1070,6 +1197,11 @@ const NATIVE_TOOLS = [
   },
 ];
 
+// Exporté pour src/features/tools.js (S4 résidu) : denylist des noms réservés à la création/
+// édition/import d'un outil custom (un custom ne doit JAMAIS porter le nom nu d'un natif ni le
+// préfixe « vcw_ » — sinon shadow du natif via l'alias « vcw_<name> » du pont).
+export { NATIVE_TOOLS };
+
 /* ================= Substitution {{param}} ================= */
 
 // S7d/S7e/S7f — note ajoutée à la description des outils type=command dans tools/list pour documenter
@@ -1384,6 +1516,23 @@ async function handleMessage(msg) {
         const args = params && params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
           ? params.arguments
           : {};
+        // S4 (résidu verify-S4 finding 1) — les outils NATIFS vcw_* sont résolus EN PREMIER,
+        // AVANT toute résolution custom/alias : un outil custom ne peut JAMAIS shadow un natif
+        // (un custom nommé « sessions_search » n'est PAS atteint par « vcw_sessions_search »).
+        const native = NATIVE_TOOLS.find((t) => t.name === name);
+        if (native) {
+          log(`tools/call ${name} (natif)`);
+          const rn = (await native.run(args)) || {}; // await : certains natifs sont async (vcw_delegate)
+          send({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: String(rn.text || '').slice(0, MAX_TEXT) }],
+              ...(rn.isError ? { isError: true } : {}),
+            },
+          });
+          return;
+        }
         // F4 (audit S4) — les outils custom sont exposés sous « vcwx_<name> » (préfixe « vcw_ »
         // réservé aux natifs). Migration douce : un appel à l'ancien nom « vcw_<name> » où
         // <name> est un outil custom existant est résolu vers « vcwx_<name> » et loggé déprécié.
@@ -1391,28 +1540,19 @@ async function handleMessage(msg) {
         let aliasedFrom = '';
         if (!tool && name.startsWith('vcw_')) {
           const inner = name.slice(4);
-          const aliased = enabledTools().find((t) => t.name === inner);
-          if (aliased) {
-            tool = aliased;
-            aliasedFrom = name;
+          // S4 résidu — l'alias « vcw_<name> » → « vcwx_<name> » est REFUSÉ si « vcw_<name> » est
+          // un nom natif (anti-shadow ; défensif : les natifs sont déjà résolus ci-dessus)
+          if (NATIVE_TOOLS.some((t) => t.name === `vcw_${inner}`)) {
+            log(`tools/call ${name} : alias refusé (« vcw_${inner} » est un outil natif — shadow interdit)`);
+          } else {
+            const aliased = enabledTools().find((t) => t.name === inner);
+            if (aliased) {
+              tool = aliased;
+              aliasedFrom = name;
+            }
           }
         }
         if (!tool) {
-          // outil natif vcw_* (mémoire / historique) ?
-          const native = NATIVE_TOOLS.find((t) => t.name === name);
-          if (native) {
-            log(`tools/call ${name} (natif)`);
-            const rn = (await native.run(args)) || {}; // await : certains natifs sont async (vcw_delegate)
-            send({
-              jsonrpc: '2.0',
-              id,
-              result: {
-                content: [{ type: 'text', text: String(rn.text || '').slice(0, MAX_TEXT) }],
-                ...(rn.isError ? { isError: true } : {}),
-              },
-            });
-            return;
-          }
           send({
             jsonrpc: '2.0',
             id,
