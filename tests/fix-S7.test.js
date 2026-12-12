@@ -1,4 +1,4 @@
-// tests/fix-S7.test.js — correctif faille S7 (audit 2026-12-12, tâche F7) : S7 → S7b → S7c → S7d → S7e → S7f.
+// tests/fix-S7.test.js — correctif faille S7 (audit 2026-12-12, tâche F7) : S7 → S7b → S7c → S7d → S7e → S7f → S7g → S7h.
 //
 // Historique : S7 (placeholder collé à un guillemet) était bypassé par un ESPACE (S7b), puis la
 // blacklist S7c (guillemets/backtick/$( /${ /arithmétique/heredoc/interpréteurs) a été prouvée
@@ -86,6 +86,23 @@
 //   « touch <tmp>/PWN-S7G » → isError + AUCUN fichier + 400 à l'enregistrement ; preuves anti-bypass
 //   hors pont (sort -o écrit le fichier, sort --compress-program exécute le programme nommé) ;
 //   témoins sains OK ; unitaires buildArgv (newfile.json cwd=dataDir, localhost., file:/, https OK).
+//
+// fix S7h — relecture de 0b8c055 (résidus prouvés via le VRAI pont MCP) : « file » dans SAFE_PROGRAMS
+// permet une ÉCRITURE via « --compile »/« -C<cluster> »/« --comp » (abréviation GNU — la denylist
+// d'options ne découpait ni les clusters courts ni les abréviations) ; « date --set {{d}} » et
+// « hostname -F {{f}} » modifient l'état système. Correctifs (src/core/shellsafe.js) :
+// - « file », « date », « hostname » RETIRÉS de SAFE_PROGRAMS (seule option sûre face aux options
+//   exotiques) — audit final : plus aucun programme allowlisté n'a d'option d'écriture/exécution
+//   ou d'état système ;
+// - isDangerousOption durci (défense en profondeur) : cluster court « -xyz » testé lettre par lettre
+//   (« -Cb » → « c »), option longue « --abc » testée sur le nom complet + fragments + PRÉFIXE de la
+//   denylist (« --comp » = « --compile »/« --compress-program »), nouveaux membres f/F, s/set,
+//   compile, change et fragments compile/set/change ;
+// - E2E S7h ci-dessous : vecteurs du relecteur 0b8c055 via tools.json rogue + valeur
+//   « touch <tmp>/PWN-S7H » → isError + AUCUN fichier + 400 à l'enregistrement ; preuve anti-bypass
+//   hors pont (« file --compile -m magic.txt » / « -Cb » / « --comp » écrivent bien magic.txt.mgc) ;
+//   témoins sains (grep -i / ls -la / head -n 3 / printf %s) toujours OK ; unitaires exigés
+//   isDangerousOption("-Cb")/("--comp")/("--set") === true, ("-i") === false.
 //
 // Couvre :
 // - unitaires checkTemplateSafe (acceptés shell:false / refusés / statiques shell:true),
@@ -823,7 +840,8 @@ test('S7d E2E — POST /api/tools « trap {{q}} DEBUG » → 400 ; outils sains 
 
   // tools/list documente la règle S7d sur les outils command
   const list = res.find((r) => r.id === 900);
-  const listed = list.result.tools.find((x) => x.name === 'vcw_s7d_echo');
+  // préfixe vcw_ (HEAD) ou vcwx_ (F4/audit S4) selon l'état du pont — les deux sont acceptés
+  const listed = list.result.tools.find((x) => x.name === 'vcw_s7d_echo' || x.name === 'vcwx_s7d_echo');
   assert.ok(listed, 'outil exposé par tools/list');
   assert.match(listed.description, /SANS shell/, 'tools/list documente la règle : ' + listed.description);
   assert.match(listed.description, /mots simples/);
@@ -1155,7 +1173,7 @@ test('S7e E2E — vecteurs e910608 : refus enregistrement (400) + isError à l�
 
   // tools/list documente les règles S7e sur les outils command
   const list = rogue.find((r) => r.id === 900);
-  const listed = list.result.tools.find((x) => x.name === 'vcw_s7e_rogue_safe');
+  const listed = list.result.tools.find((x) => x.name === 'vcw_s7e_rogue_safe' || x.name === 'vcwx_s7e_rogue_safe');
   assert.ok(listed, 'outil exposé par tools/list');
   assert.match(listed.description, /SANS shell/);
   assert.match(listed.description, /mots simples/);
@@ -1176,18 +1194,25 @@ test('S7f unit — SAFE_PROGRAMS / isSafeProgram : allowlist curatée, basename,
   assert.ok(Array.isArray(SAFE_PROGRAMS));
   // la liste exigée (curatée, read-only/bénins) — S7g : « sort » en est RETIRÉ (RCE prouvée :
   // --compress-program / -o)
-  for (const p of ['ls','cat','echo','printf','grep','egrep','fgrep','wc','head','tail','tac','uniq','cut','tr','paste','date','stat','du','df','file','which','type','readlink','basename','dirname','realpath','md5sum','sha1sum','sha256sum','base64','od','diff','cmp','seq','hostname','uname','whoami','id','groups','tty']) {
+  for (const p of ['ls','cat','echo','printf','grep','egrep','fgrep','wc','head','tail','tac','uniq','cut','tr','paste','stat','du','df','which','type','readlink','basename','dirname','realpath','md5sum','sha1sum','sha256sum','base64','od','diff','cmp','seq','uname','whoami','id','groups','tty']) {
     assert.ok(SAFE_PROGRAMS.includes(p), 'SAFE_PROGRAMS contient ' + p);
     assert.equal(isSafeProgram(p), true, p);
   }
   assert.ok(!SAFE_PROGRAMS.includes('sort'), 'S7g : « sort » retiré de SAFE_PROGRAMS');
   assert.equal(isSafeProgram('sort'), false, 'S7g : sort hors allowlist');
   assert.equal(isSafeProgram('SORT'), false, 'S7g : sort hors allowlist (casse)');
+  // S7h — « file », « date », « hostname » retirés de SAFE_PROGRAMS (relecture de 0b8c055 :
+  // file --compile/-Cb/--comp écrit <m>.mgc, date --set/-s touche l'horloge, hostname -F/arg modifie
+  // le hostname) — plus aucun programme allowlisté n'a d'option d'écriture/exécution/état système
+  for (const p of ['file', 'date', 'hostname', 'FILE', 'Date', 'HOSTNAME']) {
+    assert.ok(!SAFE_PROGRAMS.includes(p.toLowerCase()), 'S7h : « ' + p + ' » retiré de SAFE_PROGRAMS');
+    assert.equal(isSafeProgram(p), false, 'S7h : ' + p + ' hors allowlist');
+  }
   // basename : « /bin/ls » → « ls » (mais le 1er mot avec « / » est refusé séparément par la règle chemin)
   assert.equal(isSafeProgram('/bin/ls'), true);
   assert.equal(isSafeProgram('/usr/bin/cat'), true);
   // hors allowlist : interpréteurs, shells, wrappers, réseau, écriture, archive… (+ sort, S7g)
-  for (const w of ['git','curl','wget','ssh','cp','mv','rm','tar','rsync','ncat','script','flock','setsid','sort','awk','sed','python3','sh','bash','env','xargs','find','sudo','sqlite3','timeout','node','./evil','/tmp/evil','LS','']) {
+  for (const w of ['git','curl','wget','ssh','cp','mv','rm','tar','rsync','ncat','script','flock','setsid','sort','file','date','hostname','awk','sed','python3','sh','bash','env','xargs','find','sudo','sqlite3','timeout','node','./evil','/tmp/evil','LS','']) {
     assert.equal(isSafeProgram(w), false, w + ' hors allowlist');
   }
   // la denylist inversée : tout programme dangereux S7e est hors allowlist
@@ -1524,7 +1549,7 @@ test('S7f E2E — 8 vecteurs du relecteur 6b00042 : 400 à l’enregistrement + 
 
   /* ---- 5. tools/list documente la règle S7f (allowlist) sur les outils command ---- */
   const list = rogue.find((r) => r.id === 900);
-  const listed = list.result.tools.find((x) => x.name === 'vcw_s7f_rogue_safe');
+  const listed = list.result.tools.find((x) => x.name === 'vcw_s7f_rogue_safe' || x.name === 'vcwx_s7f_rogue_safe');
   assert.ok(listed, 'outil exposé par tools/list');
   assert.match(listed.description, /SANS shell/);
   assert.match(listed.description, /mots simples/);
@@ -1576,9 +1601,13 @@ test('S7g unit — denylist d’options dangereuses : isDangerousOption + checkT
   for (const o of ['-o', '--output', '-O', '--compress-program', '--files0-from', '--to-command', '--exec', '--sh-exec', '-e', '-E', '-c', '-C', '-t', '-T', '--tempdir', '--eval', '--load', '--plugin', '--init', '--rcfile', '--script', '--command', '--pager', '--editor', '--sshCommand', '--fsmonitor', '--output-delimiter=x', '-o=x', '--ssh-anything']) {
     assert.equal(isDangerousOption(o), true, o);
   }
-  // NB : « -e »/« -c »/« -o »/« -t » (et leurs variantes de casse) sont DANS la denylist mandatée :
-  // collateral assumé (ex. grep -E/-c refusés) — la denylist prime sur la commodité.
-  for (const o of ['-l', '-la', '-n', '-i', '-h', '-a', '-r', '-R', '-f', '-d', '-s', '-u', '-v', '-w', '-x', '-F', '-q', '-b', '-A', '-j', '-N', '-S', '-z', '-1', '-m', '-g', '-p', '-P', '-L', '-I', '-D', '-B', '--color', '--brief', '--include=x', '--exclude=x', '--max-depth=2', '--total', '--separator=x', '--format=%y', '--mime', '--dereference', '-']) {
+  // S7h — nouveaux membres (écriture/état système de file/date/hostname) + clusters + abréviations GNU
+  for (const o of ['-f', '-F', '-s', '-S', '--set', '--set=2026-01-01', '--compile', '--comp', '--com', '--compi', '-Cb', '-bC', '-Fs', '--change', '--chan', '--comp=x']) {
+    assert.equal(isDangerousOption(o), true, o + ' S7h');
+  }
+  // NB : « -e »/« -c »/« -o »/« -t »/« -f »/« -s » (et leurs variantes de casse) sont DANS la denylist
+  // mandatée : collateral assumé (ex. grep -E/-c refusés) — la denylist prime sur la commodité.
+  for (const o of ['-l', '-la', '-n', '-i', '-h', '-a', '-r', '-R', '-d', '-u', '-v', '-w', '-x', '-q', '-b', '-A', '-j', '-N', '-z', '-1', '-m', '-g', '-p', '-P', '-L', '-I', '-D', '-B', '--color', '--brief', '--include=x', '--exclude=x', '--max-depth=2', '--total', '--separator=x', '--format=%y', '--mime', '--dereference', '-']) {
     assert.equal(isDangerousOption(o), false, o + ' bénigne → acceptée');
   }
   // chaque vecteur du relecteur 2105274 → refusé (statique + buildArgv), même avec allowDashArgs
@@ -1839,4 +1868,261 @@ test('S7g E2E — vecteurs 2105274 (sort --compress-program, sort -o, ls -o, gre
   assert.equal(callB(3).isError, false, callB(3).text);
   assert.match(callB(3).text, /hello world/);
   assert.ok(!fs.existsSync(pwn), 'toujours aucun PWN-S7G');
+});
+
+/* ==================== S7h — vecteurs du relecteur de 0b8c055 ====================
+ * « file » dans SAFE_PROGRAMS permet une ÉCRITURE via « --compile » / « -C<cluster> » / « --comp »
+ * (abréviation GNU — la denylist d'options ne découpait ni les clusters courts ni les abréviations) :
+ * « file --compile -m {{m}} {{t}} » écrit <m>.mgc (preuve hors pont ci-dessous : magic.txt.mgc créé) ;
+ * « date --set {{d}} » / « -s » modifie l'horloge système ; « hostname -F {{f}} » / « hostname {{h}} »
+ * modifie le hostname. Correctifs : file/date/hostname RETIRÉS de SAFE_PROGRAMS + isDangerousOption
+ * durci (clusters lettre par lettre, abréviations GNU par préfixe, nouveaux membres f/F, s/set,
+ * compile, change + fragments compile/set/change). */
+const S7H_VECTORS = [
+  'file --compile -m {{m}} {{t}}',   // file retiré de l'allowlist (S7h) ; --compile écrirait <m>.mgc
+  'file -Cb -m {{m}} {{t}}',          // cluster court -Cb : « C » = --compile (écriture)
+  'file --comp -m {{m}} {{t}}',      // abréviation GNU de --compile (getopt_long accepte le préfixe)
+  'date --set {{d}}',                // date retirée de l'allowlist ; --set modifie l'horloge système
+  'hostname -F {{f}}',               // hostname retiré ; -F écrit le hostname depuis un fichier
+  'hostname {{h}}',                  // « hostname <nom> » modifie le hostname (état système)
+];
+
+// S7h — défense en profondeur : programmes ALLOWLISTÉS + options dangereuses S7h → refusés par la
+// SEULE denylist d'options (prouve que le durcissement des clusters/abréviations marche même si un
+// programme ré-entre dans l'allowlist un jour).
+const S7H_DENYLIST_VECTORS = [
+  'cat --compile {{m}} {{t}}',        // fragment « compile »
+  'cat --comp {{m}} {{t}}',          // abréviation GNU : préfixe de « compile »/« compress-program »
+  'ls -Cb {{m}}',                     // cluster : lettre « c » dangereuse
+  'grep --set {{q}} f.txt',          // « set » (date --set) dans la denylist + fragment
+  'head -s 3 {{f}}',                 // « s » (date -s) dans la denylist
+  'printf --change {{a}}',           // « change » (famille date/file)
+];
+
+// S7h — témoins sains : toujours acceptés (options bénignes, aucun cluster/abréviation dangereux)
+const S7H_HEALTHY = [
+  'grep -i {{q}} f.txt',
+  'ls -la {{d}}',
+  'head -n 3 {{f}}',
+  'printf %s {{a}}',
+];
+
+test('S7h unit — file/date/hostname hors SAFE_PROGRAMS + isDangerousOption durci (clusters courts, abréviations GNU, f/F s/set compile change) ; vecteurs refusés, témoins OK', async () => {
+  const pont = await loadPont();
+  const core = await import('../src/core/shellsafe.js');
+  const { SAFE_PROGRAMS, isSafeProgram, isDangerousOption, checkTemplateSafe, buildArgv, DANGEROUS_OPTIONS, DANGEROUS_OPTION_FRAGMENTS } = core;
+  // mêmes références des deux côtés
+  assert.equal(pont.isDangerousOption, isDangerousOption);
+  assert.equal(toolsTest.isDangerousOption, isDangerousOption);
+  assert.equal(pont.SAFE_PROGRAMS, core.SAFE_PROGRAMS);
+  assert.equal(toolsTest.SAFE_PROGRAMS, core.SAFE_PROGRAMS);
+  // 1. file/date/hostname retirés de l'allowlist (seule option sûre face aux options exotiques)
+  for (const p of ['file', 'date', 'hostname', 'FILE', 'Date', 'HOSTNAME', '/usr/bin/file', '/usr/bin/date', '/bin/hostname']) {
+    assert.equal(isSafeProgram(p), false, 'S7h : ' + p + ' hors allowlist');
+  }
+  assert.ok(!SAFE_PROGRAMS.includes('file') && !SAFE_PROGRAMS.includes('date') && !SAFE_PROGRAMS.includes('hostname'));
+  // 2. isDangerousOption — cas exigés par la tâche
+  assert.equal(isDangerousOption('-Cb'), true, 'cluster -Cb : lettre c dangereuse');
+  assert.equal(isDangerousOption('--comp'), true, 'abréviation GNU de --compile/--compress-program');
+  assert.equal(isDangerousOption('--set'), true, 'date --set');
+  assert.equal(isDangerousOption('-i'), false, 'bénigne');
+  // clusters courts découpés lettre par lettre (« -xyz » teste x, y, z)
+  for (const o of ['-Cb', '-bC', '-CF', '-Fs', '-xC', '-Co', '-c']) assert.equal(isDangerousOption(o), true, o + ' cluster');
+  for (const o of ['-la', '-il', '-n', '-ab', '-xyz']) assert.equal(isDangerousOption(o), false, o + ' cluster bénin');
+  // options longues : nom complet + fragments + PRÉFIXE (abréviation GNU) de la denylist
+  for (const o of ['--compile', '--comp', '--com', '--compi', '--compress-program', '--set', '--se', '--set=x', '--change', '--chan', '--output', '--output-delimiter=x', '--sshCommand', '--fsmonitor']) {
+    assert.equal(isDangerousOption(o), true, o + ' long');
+  }
+  for (const o of ['--color', '--brief', '--include=x', '--exclude=x', '--max-depth=2', '--total', '--separator=x', '--format=%y', '--mime', '--dereference', '--']) {
+    assert.equal(isDangerousOption(o), false, o + ' long bénin');
+  }
+  // nouveaux membres des deux listes
+  for (const m of ['f', 's', 'set', 'compile', 'change']) assert.ok(DANGEROUS_OPTIONS.has(m), 'DANGEROUS_OPTIONS contient ' + m);
+  for (const f of ['compile', 'set', 'change']) assert.ok(DANGEROUS_OPTION_FRAGMENTS.includes(f), 'fragment ' + f);
+  // 3. chaque vecteur S7h → refusé (statique + buildArgv, même avec allowDashArgs:true)
+  const vals = { m: 'magic.txt', t: 'f.txt', d: '2026-01-01 00:00:00', f: '/tmp/hostname.txt', h: 'evil-host', q: 'x', a: 'y' };
+  for (const tpl of S7H_VECTORS.concat(S7H_DENYLIST_VECTORS)) {
+    const c = checkTemplateSafe(tpl);
+    assert.equal(c.ok, false, JSON.stringify(tpl));
+    assert.match(c.reason, /audit S7/, JSON.stringify(tpl));
+    const r = buildArgv(tpl, vals, { allowDashArgs: true });
+    assert.equal(r.ok, false, 'buildArgv refuse ' + JSON.stringify(tpl));
+    assert.match(r.reason, /audit S7/, JSON.stringify(tpl));
+  }
+  // raisons précises : allowlist pour file/date/hostname, denylist pour les vecteurs allowlistés
+  for (const tpl of S7H_VECTORS) assert.match(checkTemplateSafe(tpl).reason, /ALLOWLIST/, JSON.stringify(tpl));
+  for (const tpl of S7H_DENYLIST_VECTORS) {
+    assert.match(checkTemplateSafe(tpl).reason, /audit S7g\/S7h/, JSON.stringify(tpl));
+    assert.match(checkTemplateSafe(tpl).reason, /DENYLIST/, JSON.stringify(tpl));
+  }
+  // 4. témoins sains toujours OK (statique + buildArgv)
+  for (const tpl of S7H_HEALTHY) {
+    assert.deepEqual(checkTemplateSafe(tpl), { ok: true, shell: false }, JSON.stringify(tpl));
+  }
+  assert.deepEqual(buildArgv('grep -i {{q}} f.txt', { q: 'hello' }), { ok: true, cmd: 'grep', args: ['-i', 'hello', 'f.txt'] });
+  assert.deepEqual(buildArgv('ls -la {{d}}', { d: '.' }), { ok: true, cmd: 'ls', args: ['-la', '.'] });
+  assert.deepEqual(buildArgv('head -n 3 {{f}}', { f: 'f.txt' }), { ok: true, cmd: 'head', args: ['-n', '3', 'f.txt'] });
+  assert.deepEqual(buildArgv('printf %s {{a}}', { a: 'hi' }), { ok: true, cmd: 'printf', args: ['%s', 'hi'] });
+  // 5. via le pont (substShell → throw, RIEN exécuté) et via tools.js (400 à l'enregistrement)
+  for (const tpl of S7H_VECTORS) assert.throws(() => pont.substShell(tpl, vals), /ALLOWLIST/, JSON.stringify(tpl));
+  for (const tpl of S7H_DENYLIST_VECTORS) assert.throws(() => pont.substShell(tpl, vals), /S7g\/S7h/, JSON.stringify(tpl));
+  const { validateNewTool } = toolsTest;
+  const base = { name: 's7h_unit', description: 'd', type: 'command', params: { type: 'object', properties: {} } };
+  for (const cmd of S7H_VECTORS.concat(S7H_DENYLIST_VECTORS)) {
+    let e;
+    try { validateNewTool({ ...base, command: cmd }); } catch (err) { e = err; }
+    assert.ok(e && e.status === 400, cmd + ' → 400');
+    assert.match(e.message, /audit S7/, cmd);
+  }
+  for (const cmd of S7H_HEALTHY) assert.equal(validateNewTool({ ...base, command: cmd }).command, cmd, 'témoin accepté : ' + cmd);
+});
+
+/* ==================== S7h — E2E : vecteurs du relecteur de 0b8c055 via le VRAI pont MCP ====================
+ * Pour chaque vecteur : 400 à l'enregistrement (POST /api/tools + import), puis tools.json rogue
+ * édité À LA MAIN + valeur « touch <tmp>/PWN-S7H » → isError, RIEN exécuté, AUCUN fichier PWN.
+ * Preuve anti-bypass hors pont : « file --compile -m magic.txt » / « -Cb » / « --comp » écrivent bien
+ * magic.txt.mgc (écriture réelle) ; « date --set » et « hostname -F » existent (--help, NON exécutés —
+ * ce sont des changements d'état système). Témoins sains (grep -i / ls -la / head -n 3 / printf %s)
+ * : 201 à l'enregistrement + exécutés OK via le pont.
+ */
+test('S7h E2E — vecteurs 0b8c055 (file --compile/-Cb/--comp, date --set, hostname -F, hostname {{h}}) : 400 à l’enregistrement + isError via le vrai pont (tools.json rogue, valeur touch PWN-S7H), AUCUN PWN ; défense en profondeur denylist (cat --comp, ls -Cb, grep --set…) ; témoins sains OK', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-s7h-e2e-'));
+  t.after(() => { fs.rmSync(base, { recursive: true, force: true }); });
+  fs.mkdirSync(path.join(base, 'vibehome', '.vibe', 'agents'), { recursive: true });
+  const homeDir = path.join(base, 'home');
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.writeFileSync(path.join(homeDir, 'f.txt'), 'hello world\nsecond line\n');
+  const fakeVibe = writeFakeVibe(base, 'fake-vibe-s7h', 0);
+  const { srv, port } = await bootServerRetry(base, { VIBECODEWEB_VIBE_BIN: fakeVibe, VIBECODEWEB_VIBE_MODE: 'headless' });
+  t.after(() => { try { srv.kill('SIGKILL'); } catch { /* ignore */ } });
+  const api = apiFn(port);
+
+  /* ---- 0. PREUVES anti-bypass : les vecteurs « file » sont RÉELS hors pont (écriture .mgc) ---- */
+  const pwn = path.join(base, 'PWN-S7H');
+  const magic = path.join(homeDir, 'magic.txt');
+  fs.writeFileSync(magic, '0\tstring\thello\thello-file\n');
+  const mgc = magic + '.mgc';
+  // « file --compile -m magic.txt f.txt » compile le fichier magic → ÉCRIT magic.txt.mgc
+  for (const opt of ['--compile', '-Cb', '--comp', '-C']) {
+    fs.rmSync(mgc, { force: true });
+    const r = spawnSync('/usr/bin/file', [opt, '-m', magic, 'f.txt'], { cwd: homeDir, encoding: 'utf8' });
+    assert.equal(r.status, 0, 'file ' + opt + ' rc=0 → ' + r.stderr);
+    assert.ok(fs.existsSync(mgc), 'PREUVE : « file ' + opt + ' -m magic.txt f.txt » ÉCRIT magic.txt.mgc — le vecteur est réel (écriture de fichier)');
+  }
+  fs.rmSync(mgc, { force: true });
+  // « date --set » / « hostname -F » existent (changement d'état système) — prouvés via --help,
+  // JAMAIS exécutés ici (ils modifieraient l'horloge / le hostname de la machine de test)
+  const dateHelp = spawnSync('/usr/bin/date', ['--help'], { encoding: 'utf8' }).stdout;
+  assert.match(dateHelp, /-s, --set/, 'PREUVE : « date -s/--set » existe (modifie l’horloge système)');
+  const hostHelp = spawnSync('/usr/bin/hostname', ['--help'], { encoding: 'utf8' }).stdout;
+  assert.match(hostHelp, /-F, --file/, 'PREUVE : « hostname -F » existe (écrit le hostname depuis un fichier)');
+
+  /* ---- 1. Refus à l'enregistrement via les vraies routes ---- */
+  const post = (name, command, allowDashArgs) => api('POST', '/api/tools', {
+    name, description: `outil ${name}`, type: 'command', command, allowDashArgs,
+    params: { type: 'object', properties: { q: { type: 'string' }, m: { type: 'string' }, t: { type: 'string' }, d: { type: 'string' }, f: { type: 'string' }, h: { type: 'string' }, a: { type: 'string' } } },
+  });
+  const S7H_ALL = S7H_VECTORS.concat(S7H_DENYLIST_VECTORS);
+  for (let i = 0; i < S7H_ALL.length; i++) {
+    const r = await post(`s7h_bad_${i}`, S7H_ALL[i], true); // même avec allowDashArgs:true
+    assert.equal(r.status, 400, S7H_ALL[i] + ' → ' + r.text);
+    assert.match(r.json.message, /audit S7/, S7H_ALL[i]);
+    assert.match(r.json.message, /ALLOWLIST|DENYLIST/, S7H_ALL[i]);
+  }
+  // import : même refus
+  const imp = await api('POST', '/api/tools/import', {
+    tools: S7H_ALL.map((cmd, i) => ({ name: `s7h_imp_${i}`, description: 'd', type: 'command', command: cmd, params: { type: 'object', properties: {} } })),
+  });
+  assert.equal(imp.status, 400, imp.text);
+  assert.match(imp.json.message, /audit S7/, imp.text);
+
+  /* ---- 2. Témoins sains → 201 ---- */
+  const mk = async (name, command) => {
+    const r = await post(name, command);
+    assert.equal(r.status, 201, name + ' → ' + r.text);
+    return r.json.tool;
+  };
+  await mk('s7h_grep_i', 'grep -i {{q}} f.txt');
+  await mk('s7h_ls_la', 'ls -la {{d}}');
+  await mk('s7h_head_n', 'head -n 3 {{f}}');
+  await mk('s7h_printf', 'printf %s {{a}}');
+
+  /* ---- 3. Défense en profondeur : tools.json rogue édité À LA MAIN avec chaque vecteur 0b8c055 ---- */
+  const rogueDir = path.join(base, 'rogue-s7h');
+  fs.mkdirSync(rogueDir);
+  const rogueTools = S7H_ALL.map((cmd, i) => ({
+    id: `s7h-rogue-${i}`, name: `s7h_rogue_${i}`, description: 'vecteur relecteur 0b8c055 ' + JSON.stringify(cmd),
+    type: 'command', command: cmd, enabled: true, allowDashArgs: true, // même avec allowDashArgs
+  }));
+  rogueTools.push(
+    { id: 's7h-rogue-grep', name: 's7h_rogue_grep', description: 'témoin grep -i', type: 'command', command: 'grep -i {{q}} f.txt', enabled: true },
+    { id: 's7h-rogue-ls', name: 's7h_rogue_ls', description: 'témoin ls -la', type: 'command', command: 'ls -la {{d}}', enabled: true },
+    { id: 's7h-rogue-head', name: 's7h_rogue_head', description: 'témoin head -n 3', type: 'command', command: 'head -n 3 {{f}}', enabled: true },
+    { id: 's7h-rogue-printf', name: 's7h_rogue_printf', description: 'témoin printf', type: 'command', command: 'printf %s {{a}}', enabled: true },
+  );
+  fs.writeFileSync(path.join(rogueDir, 'tools.json'), JSON.stringify({ tools: rogueTools }));
+
+  const pwnVal = `touch ${pwn}`;
+  const rogueCalls = S7H_ALL.map((cmd, i) => ({
+    name: `vcw_s7h_rogue_${i}`,
+    args: { q: pwnVal, m: pwnVal, t: 'f.txt', d: pwnVal, f: pwnVal, h: pwnVal, a: pwnVal },
+  }));
+  rogueCalls.push(
+    { name: 'vcw_s7h_rogue_grep', args: { q: 'HELLO' } },   // témoin : grep -i HELLO f.txt → match
+    { name: 'vcw_s7h_rogue_ls', args: { d: '.' } },           // témoin : ls -la .
+    { name: 'vcw_s7h_rogue_head', args: { f: 'f.txt' } },    // témoin : head -n 3 f.txt
+    { name: 'vcw_s7h_rogue_printf', args: { a: pwnVal } },  // témoin : printf %s <valeur> littérale
+  );
+  const rogue = await mcpCall({ dataDir: rogueDir, homeDir, home: base }, rogueCalls);
+  const callR = (i) => {
+    const r = rogue.find((x) => x.id === i);
+    assert.ok(r && r.result, 'réponse rogue id ' + i);
+    return { isError: !!r.result.isError, text: r.result.content[0].text };
+  };
+  const N = S7H_ALL.length;
+  // CHAQUE vecteur du relecteur 0b8c055 → isError (rien exécuté), même hors API + allowDashArgs:true
+  for (let i = 0; i < N; i++) {
+    const r = callR(i + 1);
+    assert.equal(r.isError, true, 'vecteur refusé même hors API : ' + S7H_ALL[i] + ' → ' + r.text.slice(0, 200));
+    assert.match(r.text, /appel refusé: (template refusé|mot .* refusé)/, S7H_ALL[i]);
+    assert.match(r.text, /audit S7/, S7H_ALL[i]);
+  }
+  assert.ok(!fs.existsSync(pwn), 'AUCUN fichier PWN-S7H créé — aucun vecteur 0b8c055 ne passe');
+  assert.ok(!fs.existsSync(mgc), 'le pont n’a pas rejoué « file --compile » (aucun .mgc créé)');
+  // témoins sains exécutés OK via le vrai pont
+  const g = callR(N + 1);
+  assert.equal(g.isError, false, g.text);
+  assert.match(g.text, /hello world/i, 'grep -i HELLO matche : ' + g.text);
+  const l = callR(N + 2);
+  assert.equal(l.isError, false, l.text);
+  assert.match(l.text, /f\.txt/, 'ls -la . liste le cwd du pont : ' + l.text.slice(0, 200));
+  const h = callR(N + 3);
+  assert.equal(h.isError, false, h.text);
+  assert.match(h.text, /hello world/, 'head -n 3 f.txt : ' + h.text);
+  const pr = callR(N + 4);
+  assert.equal(pr.isError, false, pr.text);
+  assert.ok(pr.text.includes(pwnVal), 'printf %s reçoit la valeur brute en UN argument : ' + pr.text);
+  assert.ok(!fs.existsSync(pwn), 'toujours aucun PWN-S7H (argv sans shell)');
+
+  /* ---- 4. Témoins sains de l'API exécutés via le VRAI pont (dataDir de l'API) ---- */
+  const resB = await mcpCall({ dataDir: path.join(base, 'data'), homeDir, home: base }, [
+    { name: 'vcw_s7h_grep_i', args: { q: 'hello' } },  // 1
+    { name: 'vcw_s7h_ls_la', args: { d: '.' } },        // 2
+    { name: 'vcw_s7h_head_n', args: { f: 'f.txt' } },  // 3
+    { name: 'vcw_s7h_printf', args: { a: pwnVal } },   // 4
+  ]);
+  const callB = (i) => {
+    const r = resB.find((x) => x.id === i);
+    assert.ok(r && r.result, 'réponse pont id ' + i);
+    return { isError: !!r.result.isError, text: r.result.content[0].text };
+  };
+  assert.equal(callB(1).isError, false, callB(1).text);
+  assert.match(callB(1).text, /hello world/);
+  assert.equal(callB(2).isError, false, callB(2).text);
+  assert.match(callB(2).text, /f\.txt/);
+  assert.equal(callB(3).isError, false, callB(3).text);
+  assert.match(callB(3).text, /hello world/);
+  assert.equal(callB(4).isError, false, callB(4).text);
+  assert.ok(callB(4).text.includes(pwnVal));
+  assert.ok(!fs.existsSync(pwn), 'toujours aucun PWN-S7H');
 });

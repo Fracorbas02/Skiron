@@ -1,6 +1,6 @@
 /**
  * src/core/shellsafe.js — sécurité des templates d'outils custom type « command »
- * (audit 2026-12-12, correctifs S7 / S7b / S7c / S7d / S7e / S7f / S7g). SOURCE UNIQUE, zéro dépendance externe.
+ * (audit 2026-12-12, correctifs S7 / S7b / S7c / S7d / S7e / S7f / S7g / S7h). SOURCE UNIQUE, zéro dépendance externe.
  *
  * Importé des DEUX côtés pour garantir la même règle partout (même motif de placeholder) :
  * - src/features/tools.js   → validateCommand à l'ENREGISTREMENT (POST/PUT/import → 400 explicite) ;
@@ -73,7 +73,8 @@
  *   1. « sort » est RETIRÉ de SAFE_PROGRAMS ; audit des programmes restants (tous read-only :
  *      « date -f », « grep -f », « file -m » ne lisent qu'en lecture seule) — aucun n'a d'option
  *      d'écriture/exécution de fichiers, et la denylist d'options ci-dessous bloque leurs options
- *      dangereuses résiduelles ;
+ *      dangereuses résiduelles ; (cet audit est CORRIGÉ par S7h ci-dessous : « file »/« date »/
+ *      « hostname » avaient des options d'écriture/état système via clusters/abréviations → retirés) ;
  *   2. DENYLIST d'options dangereuses : tout MOT du template commençant par « - » (mot littéral,
  *      ou partie littérale avant un éventuel placeholder) est normalisé (tirets retirés, lowercase)
  *      et refusé s'il est dans DANGEROUS_OPTIONS {o, output, compress-program, files0-from,
@@ -89,6 +90,24 @@
  *   4. netguard argv : les points finaux du hostname sont retirés avant le check
  *      (« http://localhost./x » → « localhost » → bloqué) et TOUT schéma « xxx: » non http/https est
  *      bloqué même sans « // » (« file:/etc/passwd », « data:… » → refusé).
+ *
+ * RÈGLE (S7h) — résidus prouvés par la relecture de 0b8c055 (via le vrai pont MCP) : la denylist
+ * d'options ne découpait NI les clusters courts NI les abréviations GNU, et trois programmes de
+ * l'allowlist avaient des options d'écriture/état système. Correctifs :
+ *   1. « file », « date » et « hostname » sont RETIRÉS de SAFE_PROGRAMS (seule option sûre face aux
+ *      options exotiques : « file --compile »/« -C<cluster> »/« --comp » (abréviation GNU) compile
+ *      un fichier magic → ÉCRITURE de <m>.mgc ; « date --set »/« -s » modifie l'horloge système ;
+ *      « hostname -F <f> »/« hostname {{h}} » modifie le hostname). Audit final : plus AUCUN
+ *      programme de l'allowlist n'a d'option d'écriture/exécution de code ou d'état système ;
+ *   2. isDangerousOption durci (défense en profondeur, même si un programme ré-entre un jour dans
+ *      l'allowlist) : (a) un CLUSTER court « -xyz » teste CHAQUE lettre x, y, z contre la denylist
+ *      (« -Cb » → « c » → refusé) ; (b) une option LONGUE « --abc » est testée sur son nom complet
+ *      contre la denylist ET contre chaque fragment, ET refusée si sa tête est un PRÉFIXE (≥ 2
+ *      caractères) d'un nom/fragment de la denylist — « --comp » est un préfixe de
+ *      « compress-program »/« compile » → refusé (les abréviations GNU non ambiguës sont
+ *      acceptées par getopt_long) ; (c) nouveaux membres : « f »/« F » (hostname -F), « s »/« set »
+ *      (date -s/--set), « compile », « change » en options exactes, et les fragments « compile »,
+ *      « set », « change » ajoutés à DANGEROUS_OPTION_FRAGMENTS.
  *
  * buildArgv(tpl, values, opts) → { ok:true, cmd, args } | { ok:false, reason } PUR : rejoue
  * TOUS les checks statiques du mode argv (whitelist + premier mot) puis découpe le template sur
@@ -160,15 +179,21 @@ export function isDangerousProgram(word) {
  * à cette ALLOWLIST curatée de programmes read-only/bénins : tout autre programme est refusé. */
 export const SAFE_PROGRAMS = [
   'ls', 'cat', 'echo', 'printf', 'grep', 'egrep', 'fgrep', 'wc', 'head', 'tail', 'tac',
-  'uniq', 'cut', 'tr', 'paste', 'date', 'stat', 'du', 'df', 'file', 'which', 'type',
+  'uniq', 'cut', 'tr', 'paste', 'stat', 'du', 'df', 'which', 'type',
   'readlink', 'basename', 'dirname', 'realpath', 'md5sum', 'sha1sum', 'sha256sum', 'base64',
-  'od', 'diff', 'cmp', 'seq', 'hostname', 'uname', 'whoami', 'id', 'groups', 'tty',
+  'od', 'diff', 'cmp', 'seq', 'uname', 'whoami', 'id', 'groups', 'tty',
 ];
 // S7g — « sort » est RETIRÉ (relecture de 2105274 : « sort --compress-program {{c}} {{f}} » exécutait
-// un programme et « sort -o {{o}} {{i}} » écrivait un fichier arbitraire). Audit des programmes restants :
-// tous read-only — « date -f », « grep -f », « file -m » ne lisent des fichiers qu'en lecture seule ; aucun
-// n'a d'option d'écriture/exécution de fichiers, et la denylist d'options S7g ci-dessous bloque leurs
-// options dangereuses résiduelles (-o/--output, --to-command, --exec, …).
+// un programme et « sort -o {{o}} {{i}} » écrivait un fichier arbitraire).
+// S7h — « file », « date » et « hostname » sont RETIRÉS à leur tour (relecture de 0b8c055, prouvé via
+// le vrai pont MCP) : « file --compile »/« -Cb »/« --comp » (abréviation GNU) écrit <m>.mgc (écriture
+// de fichier), « date --set {{d}} »/« -s » modifie l'horloge système, « hostname -F {{f}} »/
+// « hostname {{h}} » modifie le hostname — AUCUN n'est read-only face à ces options exotiques.
+// Audit final S7h : plus aucun programme de l'allowlist n'a d'option d'écriture/exécution de code
+// ou d'état système (tous read-only : ls cat echo printf grep wc head tail tac uniq cut tr paste
+// stat du df which type readlink basename dirname realpath md5sum sha*sum base64 od diff cmp seq
+// uname whoami id groups tty), et la denylist d'options durcie ci-dessous (S7g+S7h : clusters +
+// abréviations) bloque leurs options dangereuses résiduelles (-o/--output, --to-command, …).
 const SAFE_PROGRAMS_SET = new Set(SAFE_PROGRAMS);
 
 /** Vrai si la BASENAME du mot appartient à l'ALLOWLIST SAFE_PROGRAMS (S7f). « /bin/ls » → « ls » → vrai. */
@@ -189,32 +214,65 @@ export const RE_URL = /^[a-z][a-z0-9+.-]*:\/\//i;
 // soumise au netguard : seul http/https passe à la suite, tout autre schéma est bloqué.
 export const RE_SCHEME = /^[a-z][a-z0-9+.-]*:/i;
 
-/* ================= S7g — denylist d'options dangereuses (mot du template commençant par « - ») =================
+/* ================= S7g + S7h — denylist d'options dangereuses (mot du template commençant par « - ») =================
  * La relecture de 2105274 a prouvé que des options d'écriture/exécution de fichiers passent en
  * argument séparé (« ls -o {{o}} {{i}} », « sort --compress-program {{c}} {{f}} » — forme espace qui
- * contournait RE_KEYVAL_PH). Règle : tout mot du template commençant par « - » est normalisé (tirets
- * retirés, lowercase) sur sa partie LITTÉRALE (avant un éventuel placeholder) et refusé si le résultat
- * est dans DANGEROUS_OPTIONS ou contient un fragment de DANGEROUS_OPTION_FRAGMENTS. Les options bénignes
- * restent OK : « ls -la {{d}} », « grep -i {{q}} f.txt », « head -n 5 {{f}} » passent. */
+ * contournait RE_KEYVAL_PH). La relecture de 0b8c055 a prouvé en plus que la denylist ne découpait NI
+ * les clusters courts (« file -Cb … » : « C » = --compile) NI les abréviations GNU (« file --comp … » :
+ * getopt_long accepte tout préfixe non ambigu, « --comp » = « --compile »). Règle : tout mot du
+ * template commençant par « - » est normalisé (tirets retirés, lowercase) sur sa partie LITTÉRALE
+ * (avant un éventuel placeholder) et refusé si le résultat est dans DANGEROUS_OPTIONS, contient un
+ * fragment de DANGEROUS_OPTION_FRAGMENTS, est un cluster court dont UNE lettre est dans la denylist,
+ * ou est une option longue dont la tête est un préfixe (≥ 2 car.) d'un nom/fragment de la denylist.
+ * Les options bénignes restent OK : « ls -la {{d}} », « grep -i {{q}} f.txt », « head -n 5 {{f}} » passent. */
 export const DANGEROUS_OPTIONS = new Set([
   'o', 'output', 'compress-program', 'files0-from', 'to-command', 'exec', 'sh-exec',
   'e', 'c', 't', 'tempdir', 'eval', 'load', 'plugin', 'init', 'rcfile', 'script',
   'command', 'pager', 'editor', 'sshcommand', 'fsmonitor',
+  // S7h — options d'écriture/état système de « file »/« date »/« hostname » (retirés de l'allowlist,
+  // denylist en défense en profondeur) : « f » = hostname -F (écrit le hostname depuis un fichier),
+  // « s »/« set » = date -s/--set (modifie l'horloge), « compile » = file --compile (écrit <m>.mgc),
+  // « change » (famille --change-* de date/file).
+  'f', 's', 'set', 'compile', 'change',
 ]);
 export const DANGEROUS_OPTION_FRAGMENTS = [
-  'output', 'compress', 'to-command', 'exec', 'eval', 'pager', 'editor', 'ssh',
-  'fsmonitor', 'files0-from', 'temp', 'command',
+  'output', 'compress', 'compile', 'to-command', 'exec', 'eval', 'pager', 'editor', 'ssh',
+  'fsmonitor', 'files0-from', 'temp', 'command', 'set', 'change',
 ];
 
-/** Vrai si l'option (mot en « - », tirets retirés, lowercase) est dangereuse (écriture/exécution).
- *  La tête avant un éventuel « = » est testée aussi (« -o=x » → « o »). */
+/**
+ * Vrai si l'option (mot en « - ») est dangereuse (écriture/exécution/état système).
+ * Normalisation : tirets retirés, lowercase ; la tête avant un éventuel « = » est testée aussi
+ * (« -o=x » → « o », « --output=y » → « output »). Puis (S7h) :
+ * - cluster COURT « -xyz » (un seul tiret) : CHAQUE lettre x, y, z est testée contre DANGEROUS_OPTIONS
+ *   (« -Cb » → « c » → dangereux) ;
+ * - option LONGUE « --abc » : le nom complet est testé contre la denylist ET chaque fragment, et la
+ *   tête est aussi comparée comme PRÉFIXE (≥ 2 caractères) de tout nom/fragment de la denylist —
+ *   « --comp » est un préfixe de « compress-program »/« compile » (abréviation GNU acceptée par
+ *   getopt_long) → dangereux.
+ */
 export function isDangerousOption(opt) {
-  const n = String(opt || '').replace(/^-+/, '').toLowerCase();
+  const raw = String(opt || '');
+  if (!raw.startsWith('-')) return false;
+  const n = raw.replace(/^-+/, '').toLowerCase();
   if (!n) return false;
-  if (DANGEROUS_OPTIONS.has(n)) return true;
   const head = n.split('=', 1)[0]; // « -o=x » → « o » ; « --output=y » → « output »
+  // nom complet (ou tête avant « = ») dans la denylist
+  if (DANGEROUS_OPTIONS.has(n)) return true;
   if (DANGEROUS_OPTIONS.has(head)) return true;
-  return DANGEROUS_OPTION_FRAGMENTS.some((f) => n.includes(f));
+  // fragments contenus (« --output-delimiter » contient « output », « --compile » contient « compile »)
+  if (DANGEROUS_OPTION_FRAGMENTS.some((f) => n.includes(f))) return true;
+  if (raw.startsWith('--')) {
+    // S7h — option LONGUE : abréviation GNU (préfixe non ambigu d'une option dangereuse)
+    if (head.length >= 2) {
+      for (const d of DANGEROUS_OPTIONS) if (d.length > 1 && d.startsWith(head)) return true;
+      for (const f of DANGEROUS_OPTION_FRAGMENTS) if (f.startsWith(head)) return true;
+    }
+  } else {
+    // S7h — cluster COURT « -xyz » : chaque lettre x, y, z est testée individuellement
+    for (const ch of head) if (DANGEROUS_OPTIONS.has(ch)) return true;
+  }
+  return false;
 }
 
 /**
@@ -370,15 +428,17 @@ function reasonKeyValPlaceholder(word) {
   );
 }
 
-// S7g — message explicite du refus d'une option dangereuse (mot littéral en « - »).
+// S7g/S7h — message explicite du refus d'une option dangereuse (mot littéral en « - »).
 function reasonDangerousOption(word) {
   return (
-    `template refusé (audit S7g) — l'option « ${String(word).slice(0, 60)} » (mot du template commençant par « - ») ` +
-    "est dans la DENYLIST d'options dangereuses (écriture/exécution de fichiers ou de commandes : " +
-    '-o/--output, --compress-program, --files0-from, --to-command, --exec/--sh-exec, -e, -c, -t/-T, --tempdir, ' +
-    '--eval, --load, --plugin, --init, --rcfile, --script, --command, --pager, --editor, --sshCommand, ' +
-    '--fsmonitor, ou toute option contenant output/compress/to-command/exec/eval/pager/editor/ssh/fsmonitor/' +
-    'files0-from/temp/command)'
+    `template refusé (audit S7g/S7h) — l'option « ${String(word).slice(0, 60)} » (mot du template commençant par « - ») ` +
+    "est dans la DENYLIST d'options dangereuses (écriture/exécution de fichiers, de commandes ou état " +
+    'système : -o/--output, --compress-program, --files0-from, --to-command, --exec/--sh-exec, -e, -c, -t/-T, ' +
+    '--tempdir, --eval, --load, --plugin, --init, --rcfile, --script, --command, --pager, --editor, ' +
+    '--sshCommand, --fsmonitor, -f/-F (hostname -F), -s/--set (date --set), --compile/--change (file --compile), ' +
+    'ou toute option contenant output/compress/compile/to-command/exec/eval/pager/editor/ssh/fsmonitor/' +
+    'files0-from/temp/command/set/change ; S7h : les clusters courts sont découpés lettre par lettre (-Cb → c) ' +
+    'et les abréviations GNU d’options longues sont refusées (--comp = --compile/--compress-program))'
   );
 }
 
@@ -427,8 +487,10 @@ function checkArgvStatic(s, opts) {
   for (const w of tplWords) {
     if (RE_KEYVAL_PH.test(w)) return { ok: false, reason: reasonKeyValPlaceholder(w) };
   }
-  // S7g — DENYLIST d'options dangereuses sur la partie LITTÉRALE de tout mot commençant par « - »
-  // (pas seulement les mots avec placeholder : « ls -o {{o}} {{i}} », « grep --exec {{q}} f »…)
+  // S7g/S7h — DENYLIST d'options dangereuses sur la partie LITTÉRALE de tout mot commençant par « - »
+  // (pas seulement les mots avec placeholder : « ls -o {{o}} {{i}} », « grep --exec {{q}} f »… ;
+  // S7h : clusters courts découpés lettre par lettre et abréviations GNU de longues bloquées dans
+  // isDangerousOption — « file -Cb … », « file --comp … », « date --set … », « hostname -F … »).
   for (const w of tplWords) {
     if (!w.startsWith('-')) continue;
     const head = w.split('{{', 1)[0]; // partie littérale avant un éventuel placeholder
