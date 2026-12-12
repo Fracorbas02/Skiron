@@ -496,19 +496,23 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
       const allow = options.find((o) => o.optionId === 'allow_once') || options.find((o) => o.kind === 'allow_once') || options[0];
       // §48.5 — policy RÉSOLUE du run (session > platformApprovals[source] > défaut)
       const policy = (run.runOpts && run.runOpts.approvalPolicy) || session.approvalPolicy || config.defaultApproval;
-      if (policy === 'ask' || !allow) {
-        // mode ask : pas d'UI d'approbation ici → refus propre + ligne d'info dans le flux
-        reply(msg.id, { outcome: { outcome: 'cancelled' } });
-        pushEntry(session, {
-          id: 'acp-perm-' + ((p.toolCall && p.toolCall.toolCallId) || runId),
-          type: 'effect',
-          detail: { kind: 'permission_denied', message: (p.toolCall && p.toolCall.title) || 'outil' },
-          state: { status: 'error' },
-          ts: Date.now(),
-        });
+      // F2 (S2, critique) — SÛRETÉ PAR DÉFAUT : seule la policy EXPLICITE « auto-approve »
+      // accepte automatiquement. Sans approbateur humain (ask, smart-approve, accept-edits,
+      // valeur inconnue…), la demande est REFUSÉE (« cancelled ») et une entrée
+      // « permission_denied » est persistée + diffusée (SSE/UI) dans le transcript.
+      if (policy === 'auto-approve' && allow) {
+        reply(msg.id, { outcome: { outcome: 'selected', optionId: allow.optionId } });
         return;
       }
-      reply(msg.id, { outcome: { outcome: 'selected', optionId: allow.optionId } });
+      reply(msg.id, { outcome: { outcome: 'cancelled' } });
+      pushEntry(session, {
+        id: 'acp-perm-' + ((p.toolCall && p.toolCall.toolCallId) || runId),
+        type: 'effect',
+        title: 'Permission refusée',
+        detail: { kind: 'permission_denied', policy, message: (p.toolCall && p.toolCall.title) || 'outil' },
+        state: { status: 'error' },
+        ts: Date.now(),
+      });
     }
 
     // Conversion des notifications session/update → entrées journal (texte cumulé par id)
