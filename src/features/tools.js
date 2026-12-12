@@ -32,7 +32,8 @@
  *   - GET    /api/tools/export     → JSON téléchargeable (Content-Disposition: attachment)
  *   - POST   /api/tools/import     → body { tools:[...] } → merge par name (remplace l'existant)
  *   - POST   /api/tools/install    → `vibe mcp add vibecodeweb-tools --transport stdio
- *                                     --command <node> <abs>/src/mcp-tools-server.js`
+ *                                     --command <node> [--arg --disable-warning=ExperimentalWarning]
+ *                                     --arg <abs>/src/mcp-tools-server.js`
  *                                     (idempotent : test via la config = source de GET /api/mcp)
  *
  * Validations strictes §13.4 : name ^[a-z][a-z0-9_]{1,63}$, type http|command,
@@ -599,9 +600,15 @@ export function register(ctx) {
       'mcp', 'add', INSTALL_NAME,
       '--transport', 'stdio',
       '--command', process.execPath,
-      '--arg', MCP_SERVER_PATH,
-      '--env', `VIBECODEWEB_DATA_DIR=${dataDir(ctx)}`,
     ];
+    // P2.1 — le pont est lancé en invocation node DIRECTE (--command = binaire node) :
+    // on passe --disable-warning=ExperimentalWarning en 1er --arg (avant le chemin du
+    // script, sinon node le prendrait pour un argv du script) pour masquer l'avertissement
+    // « SQLite is experimental » de node:sqlite côté pont MCP (Node >= 22.13).
+    if (/node(\.exe)?$/i.test(path.basename(process.execPath))) {
+      cliArgs.push('--arg', '--disable-warning=ExperimentalWarning');
+    }
+    cliArgs.push('--arg', MCP_SERVER_PATH, '--env', `VIBECODEWEB_DATA_DIR=${dataDir(ctx)}`);
     if (homeDir) cliArgs.push('--env', `VIBECODEWEB_HOME_DIR=${homeDir}`);
     const r = await runVibe(ctx, cliArgs);
     if (r.code !== 0) {

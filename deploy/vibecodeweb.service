@@ -57,8 +57,11 @@
 # exclusivement par le reverse proxy TLS (deploy/Caddyfile.example ou
 # deploy/nginx-site.conf.example).
 #
-# ExecStart=/usr/bin/node : adaptez si `command -v node` renvoie un autre
-# chemin sur votre distribution (Node >= 20 requis).
+# ExecStart=/usr/bin/node --disable-warning=ExperimentalWarning server.js : adaptez le
+# chemin de node si `command -v node` renvoie un autre chemin sur votre distribution
+# (Node >= 22.13 requis — module node:sqlite intégré ; le flag --disable-warning masque
+# l'avertissement « SQLite is experimental » de node:sqlite dans les logs du service).
+# Le script est relatif à WorkingDirectory=/opt/vibecodeweb ci-dessus.
 # ============================================================================
 
 [Unit]
@@ -72,7 +75,7 @@ User=vibecodeweb
 Group=vibecodeweb
 WorkingDirectory=/opt/vibecodeweb
 EnvironmentFile=-/etc/vibecodeweb/env
-ExecStart=/usr/bin/node server.js
+ExecStart=/usr/bin/node --disable-warning=ExperimentalWarning server.js
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=20

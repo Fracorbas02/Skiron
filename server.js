@@ -18,6 +18,21 @@ import { loadFeatures } from './src/core/features.js';
 import { searchSessions, sessionToMarkdown } from './src/core/search.js'; // addendum v8 — recherche/export de sessions
 import { createMistralBridge } from './src/features/mistral.js'; // addendum v3 §12.4
 
+// P2.1 — garde-fou boot : la persistance (phase 2, data/state.db) s'appuie sur le module
+// intégré node:sqlite, disponible SANS flag depuis Node 22.13 (voir engines dans package.json).
+// Import dynamique au tout premier plan du boot : si le module est absent (Node trop ancien
+// ou build sans SQLite), message explicite + exit 1 — on ne démarre pas « à moitié ».
+try {
+  await import('node:sqlite');
+} catch {
+  console.error(
+    '[démarrage] ERREUR : module node:sqlite introuvable — Node >= 22.13 requis ' +
+      '(module node:sqlite intégré, utilisable sans flag). Mettez à jour Node ' +
+      '(voir "engines" dans package.json).'
+  );
+  process.exit(1);
+}
+
 // M5 — umask restrictif posé AU PREMIER OCTET du boot : tout fichier/répertoire créé
 // ensuite par le process (dataDir, runsDir, store, logs, pièces jointes, runs) naît
 // au plus en 0600/0700, même si l'umask système est permissif.
