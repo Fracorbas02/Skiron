@@ -13,7 +13,7 @@ import path from 'node:path';
 import { sanitizedChildEnv } from './config.js';
 import { assertWorkdir, RE_ID } from './paths.js';
 import { parseToml } from '../features/mcp.js'; // parseur TOML du kit (même import que vibeconfig.js, aucun cycle)
-import { resolveSessionRunOptions } from './runopts.js'; // addendum v9 §48.5 (B5) — options de run façon Hermes (module pur)
+import { resolveSessionRunOptions, APPROVAL_POLICIES } from './runopts.js'; // addendum v9 §48.5 (B5) — options de run façon Hermes (module pur) ; APPROVAL_POLICIES = whitelist des policies connues (F2b)
 import { readProfileSoul } from '../features/profiles.js'; // §48.5 — SOUL du profil de l'agent (lecture seule ; aucun cycle : profiles.js n'importe que mcp.js → core/config.js)
 
 const STDERR_MAX = 64 * 1024;
@@ -451,6 +451,7 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
       stopRequested: false, timedOut: false, finished: false, ndjsonOverflow: false,
       ip: opts.ip || '-', acc: new Map(), timer: null, notify: null,
       subTimer: null, subs: [], subLines: {}, runOpts, // §48.5
+      permSeq: 0, // F2b — compteur d'entrées permission_denied par run (ids uniques)
     };
     runs.set(runId, run);
     session.activeRunId = runId;
@@ -489,27 +490,59 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
 
     let replaying = false;
 
+    // F2b — policy de permission résolue SÛREMENT : chaque source n'est acceptée que si
+    // c'est une string de la whitelist APPROVAL_POLICIES (même liste que runopts.js §48.5) ;
+    // sinon on passe à la source suivante, et à défaut on retombe sur 'smart-approve'
+    // (sûr : refus). Une valeur inconnue (store altéré, env non validé…) ne peut ainsi
+    // JAMAIS passer pour « auto-approve » via un fallback.
+    function permissionPolicy() {
+      const sources = [
+        run.runOpts && run.runOpts.approvalPolicy, // §48.5 — policy résolue du run (prioritaire)
+        session.approvalPolicy, // repli brut — whitelisté ci-dessous
+        config.defaultApproval, // repli env — whitelisté ci-dessous
+      ];
+      for (const s of sources) {
+        if (typeof s === 'string' && APPROVAL_POLICIES.includes(s)) return s;
+      }
+      return 'smart-approve'; // valeur par défaut sûre
+    }
+
     // Demande de permission de l'agent : selon la politique de la session
     function handlePermission(msg) {
       const p = msg.params || {};
       const options = Array.isArray(p.options) ? p.options : [];
-      const allow = options.find((o) => o.optionId === 'allow_once') || options.find((o) => o.kind === 'allow_once') || options[0];
-      // §48.5 — policy RÉSOLUE du run (session > platformApprovals[source] > défaut)
-      const policy = (run.runOpts && run.runOpts.approvalPolicy) || session.approvalPolicy || config.defaultApproval;
-      // F2 (S2, critique) — SÛRETÉ PAR DÉFAUT : seule la policy EXPLICITE « auto-approve »
-      // accepte automatiquement. Sans approbateur humain (ask, smart-approve, accept-edits,
-      // valeur inconnue…), la demande est REFUSÉE (« cancelled ») et une entrée
-      // « permission_denied » est persistée + diffusée (SSE/UI) dans le transcript.
-      if (policy === 'auto-approve' && allow) {
-        reply(msg.id, { outcome: { outcome: 'selected', optionId: allow.optionId } });
+      // F2b — option « allow » choisie : UNIQUEMENT un allow_once explicite (optionId ou kind),
+      // jamais un options[0] arbitraire ; son optionId doit être une string non vide.
+      const allow = options.find((o) => o && typeof o === 'object' && o.optionId === 'allow_once')
+        || options.find((o) => o && typeof o === 'object' && o.kind === 'allow_once');
+      const allowId = allow && typeof allow.optionId === 'string' && allow.optionId.length > 0 ? allow.optionId : null;
+      const policy = permissionPolicy();
+      // F2 (S2, critique) + F2b — SÛRETÉ PAR DÉFAUT : seule la policy EXPLICITE « auto-approve »
+      // accepte automatiquement, et UNIQUEMENT si l'option choisie a un optionId valide (string
+      // non vide) — on n'émet JAMAIS « selected » sans optionId. Sans approbateur humain (ask,
+      // smart-approve, accept-edits, valeur inconnue…), la demande est REFUSÉE (« cancelled »)
+      // et une entrée « permission_denied » est persistée + diffusée (SSE/UI) dans le transcript.
+      if (policy === 'auto-approve' && allowId) {
+        reply(msg.id, { outcome: { outcome: 'selected', optionId: allowId } });
         return;
       }
       reply(msg.id, { outcome: { outcome: 'cancelled' } });
+      // F2b — id d'entrée STABLE et UNIQUE par run : « acp-perm-<runId>-<compteur> » (compteur
+      // incrémental par run) → plus de collision/écrasement quand toolCallId manque ou se répète.
+      // Le toolCallId du fils n'est repris que s'il est une string (garde de type), nettoyé et
+      // tronqué — l'id n'est jamais dérivé d'une valeur non-string du fils.
+      run.permSeq = (run.permSeq || 0) + 1;
+      const rawTcId = p.toolCall && typeof p.toolCall.toolCallId === 'string' ? p.toolCall.toolCallId : '';
+      const tcPart = rawTcId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64);
       pushEntry(session, {
-        id: 'acp-perm-' + ((p.toolCall && p.toolCall.toolCallId) || runId),
+        id: 'acp-perm-' + runId + '-' + run.permSeq + (tcPart ? '-' + tcPart : ''),
         type: 'effect',
         title: 'Permission refusée',
-        detail: { kind: 'permission_denied', policy, message: (p.toolCall && p.toolCall.title) || 'outil' },
+        detail: {
+          kind: 'permission_denied',
+          policy,
+          message: (p.toolCall && typeof p.toolCall.title === 'string' && p.toolCall.title) || 'outil',
+        },
         state: { status: 'error' },
         ts: Date.now(),
       });

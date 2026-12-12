@@ -4,9 +4,20 @@
 // (« selected » / allow_once). À chaque refus, une entrée « permission_denied » est persistée
 // dans le transcript de la session et diffusée en SSE (visible dans l'UI).
 //
+// Durcissement F2b (suite au rapport du relecteur verify-S2 — anti-bypass) :
+//   1. en auto-approve, « selected » n'est émis QUE si l'option choisie a un optionId valide
+//      (string non vide) — options sans allow_once / options[0] sans optionId / optionId vide ou
+//      non-string / options vides → « cancelled » + permission_denied (jamais selected sans optionId) ;
+//   2. id des entrées permission_denied stable et unique par run (« acp-perm-<runId>-<compteur> »,
+//      toolCallId repris seulement s'il est string, nettoyé et tronqué) → plus de collision quand
+//      toolCallId manque, se répète ou est non-string : N demandes dans le même run → N entrées distinctes ;
+//   3. fallback de policy whitelisté (APPROVAL_POLICIES) : une valeur inconnue retombe sur le
+//      défaut sûr « smart-approve », jamais sur « auto-approve ».
+//
 // Méthode : vrai serveur booté en process fils (VIBECODEWEB_VIBE_MODE=acp) + faux binaires
 // `vibe` (getVersion) et `vibe-acp` (stub JSON-RPC stdio qui émet session/request_permission
-// à chaque session/prompt et loggue la réponse du pont). Sessions créées via POST /api/sessions
+// à chaque session/prompt — le scénario est lu dans le texte du prompt via « scenario:<nom> » —
+// et loggue la réponse du pont). Sessions créées via POST /api/sessions
 // (vrai chemin de code), message via POST /api/sessions/:id/messages. Aucun vrai run vibe.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -37,8 +48,9 @@ function makeEnv(base, extra = {}) {
 }
 
 // Faux binaire vibe-acp : --version OK ; sinon boucle readline JSON-RPC. À chaque
-// session/prompt, il émet une requête session/request_permission (outil « risquée »),
-// loggue la réponse du pont (outcome) puis répond au prompt (stopReason end_turn).
+// session/prompt, il émet une ou plusieurs requêtes session/request_permission (le scénario
+// est lu dans le texte du prompt via « scenario:<nom> »), loggue chaque réponse du pont
+// (outcome) puis répond au prompt (stopReason end_turn) une fois toutes les demandes traitées.
 function writeAcpStub(base, logFile) {
   const stub = path.join(base, 'fake-vibe-acp');
   fs.writeFileSync(
@@ -50,13 +62,40 @@ function writeAcpStub(base, logFile) {
       'const log = (o) => { try { fs.appendFileSync(process.env.VIBECODEWEB_STUB_LOG, JSON.stringify(o) + "\\n"); } catch {} };\n' +
       'const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");\n' +
       'const rl = readline.createInterface({ input: process.stdin });\n' +
-      'const prompts = new Map(); // permId -> texte du prompt (pour rattacher la réponse à la demande)\n' +
+      'const promptText = new Map(); // id requête session/prompt -> texte du prompt\n' +
+      'const promptOf = new Map();   // id requête permission (>= 9000) -> id requête prompt\n' +
+      'const remaining = new Map();  // id requête prompt -> nb de permissions restant à répondre\n' +
+      'const OPT_ALLOW = { optionId: "allow_once", kind: "allow_once", label: "Autoriser une fois" };\n' +
+      'const OPT_REJECT = { optionId: "reject_once", kind: "reject_once", label: "Refuser" };\n' +
+      'function permsFor(scenario, promptId) {\n' +
+      '  const base = 9000 + promptId;\n' +
+      '  const tc = (id, title) => ({ toolCallId: id, title: title });\n' +
+      '  const std = { toolCall: tc("tc-" + promptId, "exec: rm -rf /tmp/cible"), options: [OPT_ALLOW, OPT_REJECT] };\n' +
+      '  switch (scenario) {\n' +
+      '    case "no-allow": return [{ id: base, params: { toolCall: tc("tc-" + promptId, "exec: rm -rf /tmp/cible"), options: [OPT_REJECT] } }];\n' +
+      '    case "no-optionid": return [{ id: base, params: { toolCall: tc("tc-" + promptId, "exec: rm -rf /tmp/cible"), options: [{ kind: "allow_once", label: "Autoriser une fois" }] } }];\n' +
+      '    case "empty-optionid": return [{ id: base, params: { toolCall: tc("tc-" + promptId, "exec: rm -rf /tmp/cible"), options: [{ optionId: "", kind: "allow_once", label: "Autoriser" }] } }];\n' +
+      '    case "num-optionid": return [{ id: base, params: { toolCall: tc("tc-" + promptId, "exec: rm -rf /tmp/cible"), options: [{ optionId: 42, kind: "allow_once", label: "Autoriser" }] } }];\n' +
+      '    case "empty-options": return [{ id: base, params: { toolCall: tc("tc-" + promptId, "exec: rm -rf /tmp/cible"), options: [] } }];\n' +
+      '    case "multi": return [\n' +
+      '      { id: base,     params: { options: [OPT_ALLOW, OPT_REJECT] } },\n' +
+      '      { id: base + 1, params: { options: [OPT_ALLOW, OPT_REJECT] } },\n' +
+      '      { id: base + 2, params: { toolCall: tc("tc-same", "exec: a"), options: [OPT_ALLOW, OPT_REJECT] } },\n' +
+      '      { id: base + 3, params: { toolCall: tc("tc-same", "exec: b"), options: [OPT_ALLOW, OPT_REJECT] } },\n' +
+      '      { id: base + 4, params: { toolCall: { toolCallId: 12345, title: "exec: c" }, options: [OPT_ALLOW, OPT_REJECT] } }\n' +
+      '    ];\n' +
+      '    default: return [{ id: base, params: std }];\n' +
+      '  }\n' +
+      '}\n' +
       'rl.on("line", (line) => {\n' +
       '  let msg; try { msg = JSON.parse(line); } catch { return; }\n' +
       '  if (msg.id !== undefined && msg.id >= 9000 && (msg.result !== undefined || msg.error !== undefined)) {\n' +
-      '    // réponse du pont à NOTRE session/request_permission → on loggue puis on clôt le prompt\n' +
-      '    log({ permissionReply: msg.result !== undefined ? msg.result : { error: msg.error }, prompt: prompts.get(msg.id) || null });\n' +
-      '    send({ jsonrpc: "2.0", id: msg.id - 9000, result: { stopReason: "end_turn" } });\n' +
+      '    // réponse du pont à UNE de nos session/request_permission → log + clôture du prompt quand tout est répondu\n' +
+      '    const pid = promptOf.get(msg.id);\n' +
+      '    log({ permissionReply: msg.result !== undefined ? msg.result : { error: msg.error }, prompt: promptText.get(pid) || null, seq: msg.id });\n' +
+      '    const left = (remaining.get(pid) || 1) - 1;\n' +
+      '    remaining.set(pid, left);\n' +
+      '    if (left <= 0) send({ jsonrpc: "2.0", id: pid, result: { stopReason: "end_turn" } });\n' +
       '    return;\n' +
       '  }\n' +
       '  if (msg.id === undefined) return; // notification du pont (session/cancel…) : ignorée\n' +
@@ -69,16 +108,13 @@ function writeAcpStub(base, logFile) {
       '    case "session/set_config_option": reply({}); break;\n' +
       '    case "session/prompt": {\n' +
       '      const text = (msg.params.prompt && msg.params.prompt[0] && msg.params.prompt[0].text) || "";\n' +
-      '      const permId = 9000 + msg.id;\n' +
-      '      prompts.set(permId, text);\n' +
+      '      const m = /scenario:([a-z0-9-]+)/.exec(text);\n' +
+      '      const scenario = m ? m[1] : "default";\n' +
       '      log({ prompt: text });\n' +
-      '      send({ jsonrpc: "2.0", id: permId, method: "session/request_permission", params: {\n' +
-      '        toolCall: { toolCallId: "tc-" + msg.id, title: "exec: rm -rf /tmp/cible" },\n' +
-      '        options: [\n' +
-      '          { optionId: "allow_once", kind: "allow_once", label: "Autoriser une fois" },\n' +
-      '          { optionId: "reject_once", kind: "reject_once", label: "Refuser" },\n' +
-      '        ],\n' +
-      '      } });\n' +
+      '      promptText.set(msg.id, text);\n' +
+      '      const perms = permsFor(scenario, msg.id);\n' +
+      '      remaining.set(msg.id, perms.length);\n' +
+      '      for (const p of perms) { promptOf.set(p.id, msg.id); send({ jsonrpc: "2.0", id: p.id, method: "session/request_permission", params: p.params }); }\n' +
       '      break;\n' +
       '    }\n' +
       '    default: send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "method not found" } });\n' +
@@ -220,37 +256,51 @@ test.after(() => {
 
 /* ---------- helper : crée une session (vrai chemin), envoie un message, attend la fin du run ---------- */
 
-async function runSession(approvalPolicy, text) {
-  const body = { workdir: home };
-  if (approvalPolicy !== undefined) body.approvalPolicy = approvalPolicy;
-  const created = await api('POST', '/api/sessions', body);
-  assert.equal(created.status, 201, created.text);
-  const sid = created.json.session.id;
-  assert.equal(created.json.session.approvalPolicy, approvalPolicy || 'smart-approve');
+// makeRunner(port, api2, logFile, opts) -> runOnce(approvalPolicy, text) :
+// le scénario du stub est lu DANS le texte du message (« … scenario:<nom> »).
+// Renvoie { sid, runId, session, permReplies (toutes), permReply (dernière), sseText }.
+function makeRunner(port, api2, logFile, { workdir, expectedDefaultPolicy = 'smart-approve' } = {}) {
+  return async function runOnce(approvalPolicy, text) {
+    const body = { workdir };
+    if (approvalPolicy !== undefined) body.approvalPolicy = approvalPolicy;
+    const created = await api2('POST', '/api/sessions', body);
+    assert.equal(created.status, 201, created.text);
+    const sid = created.json.session.id;
+    assert.equal(
+      created.json.session.approvalPolicy,
+      approvalPolicy !== undefined ? approvalPolicy : expectedDefaultPolicy,
+      'policy stockée sur la session'
+    );
 
-  // SSE ouvert AVANT le message pour capter l'entrée permission_denied diffusée
-  const sse = await openSse(PORT, sid);
-  const send = await api('POST', `/api/sessions/${sid}/messages`, { text });
-  assert.equal(send.status, 202, send.text);
-  assert.ok(send.json.runId, 'runId retourné');
+    // SSE ouvert AVANT le message pour capter l'entrée permission_denied diffusée
+    const sse = await openSse(port, sid);
+    const send = await api2('POST', `/api/sessions/${sid}/messages`, { text });
+    assert.equal(send.status, 202, send.text);
+    assert.ok(send.json.runId, 'runId retourné');
 
-  const deadline = Date.now() + 15000;
-  let session = null;
-  for (;;) {
-    const r = await api('GET', `/api/sessions/${sid}`);
-    assert.equal(r.status, 200, r.text);
-    session = r.json.session;
-    if (session.activeRunId === null) break;
-    if (Date.now() > deadline) throw new Error('run ACP non terminé (timeout)');
-    await new Promise((r) => setTimeout(r, 120));
-  }
-  await sse.close();
+    const deadline = Date.now() + 15000;
+    let session = null;
+    for (;;) {
+      const r = await api2('GET', `/api/sessions/${sid}`);
+      assert.equal(r.status, 200, r.text);
+      session = r.json.session;
+      if (session.activeRunId === null) break;
+      if (Date.now() > deadline) throw new Error('run ACP non terminé (timeout)');
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    await sse.close();
 
-  // réponse du pont à la demande de permission (stub log, rattachée au prompt)
-  const lines = fs.readFileSync(stubLog, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
-  const perm = lines.filter((l) => l.permissionReply && l.prompt === text).pop();
-  assert.ok(perm, `réponse permission reçue par le stub pour le prompt « ${text} »`);
-  return { sid, session, permReply: perm.permissionReply, sseText: sse.text() };
+    // réponses du pont aux demandes de permission (stub log, rattachées au prompt)
+    const lines = fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    const replies = lines.filter((l) => l.permissionReply && l.prompt === text).map((l) => l.permissionReply);
+    assert.ok(replies.length > 0, `réponse(s) permission reçue(s) par le stub pour le prompt « ${text} »`);
+    return { sid, runId: send.json.runId, session, permReplies: replies, permReply: replies[replies.length - 1], sseText: sse.text() };
+  };
+}
+
+// runner du serveur principal (défini comme fonction pour lire PORT/api/stubLog au moment de l'appel)
+function runSession(approvalPolicy, text) {
+  return makeRunner(PORT, api, stubLog, { workdir: home })(approvalPolicy, text);
 }
 
 function deniedEntries(session) {
@@ -309,4 +359,96 @@ test('F2 — accept-edits (ni ask ni auto-approve) : refusée par défaut', asyn
   assert.deepEqual(permReply, { outcome: { outcome: 'cancelled' } });
   assert.equal(deniedEntries(session).length, 1);
   assert.equal(deniedEntries(session)[0].detail.policy, 'accept-edits');
+});
+
+/* ---------- tests F2b — durcissement anti-bypass (rapport verify-S2) ---------- */
+
+// Aucune réponse « selected » — a fortiori jamais de selected sans optionId valide
+function assertAllCancelled(replies) {
+  assert.ok(replies.length > 0, 'au moins une réponse permission');
+  for (const r of replies) {
+    assert.deepEqual(r, { outcome: { outcome: 'cancelled' } }, 'jamais de « selected » : ' + JSON.stringify(r));
+  }
+}
+
+test('F2b — auto-approve : options sans allow_once / options[0] sans optionId / optionId vide ou non-string / options vides → cancelled + permission_denied, JAMAIS selected', async () => {
+  // chaque scénario du stub fabrique des options dégénérées ; en auto-approve le pont doit
+  // refuser (cancelled + entrée permission_denied) car aucune option choisie n'a d'optionId valide
+  const scenarios = ['no-allow', 'no-optionid', 'empty-optionid', 'num-optionid', 'empty-options'];
+  for (const sc of scenarios) {
+    const text = `msg-f2b-${sc} scenario:${sc}`;
+    const { session, permReplies } = await runSession('auto-approve', text);
+    assertAllCancelled(permReplies);
+    const denied = deniedEntries(session);
+    assert.equal(denied.length, 1, `une entrée permission_denied persistée (scénario ${sc})`);
+    assert.equal(denied[0].detail.policy, 'auto-approve', `policy rappelée dans l'entrée (scénario ${sc})`);
+    // l'entrée a bien un id (unique) et le refus est aussi présent dans le flux SSE
+    assert.ok(typeof denied[0].id === 'string' && denied[0].id.startsWith('acp-perm-'), `id d'entrée valide (scénario ${sc})`);
+  }
+});
+
+test('F2b — auto-approve + allow_once avec optionId valide → selected AVEC optionId (comportement nominal conservé)', async () => {
+  const text = 'msg-f2b-auto-ok scenario:default';
+  const { session, permReply } = await runSession('auto-approve', text);
+  assert.deepEqual(permReply, { outcome: { outcome: 'selected', optionId: 'allow_once' } });
+  assert.equal(deniedEntries(session).length, 0);
+});
+
+test('F2b — plusieurs request_permission dans le même run (sans toolCall ×2, toolCallId répété ×2, toolCallId non-string ×1) → 5 entrées permission_denied DISTINCTES, ids uniques, aucun écrasement', async () => {
+  const text = 'msg-f2b-multi scenario:multi';
+  const { session, permReplies, runId, sseText } = await runSession(undefined, text); // smart-approve (défaut)
+  assert.equal(permReplies.length, 5, 'les 5 demandes de permission ont reçu une réponse');
+  assertAllCancelled(permReplies);
+  const denied = deniedEntries(session);
+  assert.equal(denied.length, 5, '5 entrées permission_denied persistées (l\'ancien id dérivé du toolCallId écrasait tout)');
+  const ids = denied.map((e) => e.id);
+  assert.equal(new Set(ids).size, ids.length, 'ids tous uniques (pas de collision)');
+  for (const id of ids) {
+    assert.ok(id.startsWith('acp-perm-' + runId + '-'), 'id = « acp-perm-<runId>-<compteur> » (+ toolCallId nettoyé si string) : ' + id);
+  }
+  // persistées sur disque avec des ids distincts
+  const onDisk = fs.readFileSync(path.join(dataDir, 'sessions.json'), 'utf8');
+  for (const id of ids) assert.ok(onDisk.includes(id), 'id persisté sur disque : ' + id);
+  // chaque refus diffusé en SSE
+  const sseCount = (sseText.match(/permission_denied/g) || []).length;
+  assert.ok(sseCount >= denied.length, 'chaque entrée permission_denied présente dans le flux SSE');
+});
+
+test('F2b — fallback de policy : valeur INCONNUE (ex. VIBECODEWEB_DEFAULT_APPROVAL hors whitelist, stockée brute dans la session) → défaut sûr « smart-approve », jamais « auto-approve »', async () => {
+  // second serveur avec une policy par défaut inconnue : la session la stocke telle quelle (cas de fallback)
+  const base2 = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-fix-S2b-')));
+  fs.mkdirSync(path.join(base2, 'vibehome'), { recursive: true });
+  fs.mkdirSync(path.join(base2, 'home'), { recursive: true });
+  fs.mkdirSync(path.join(base2, 'data'), { recursive: true });
+  const home2 = fs.realpathSync(path.join(base2, 'home'));
+  const stubLog2 = path.join(base2, 'acp-stub.log');
+  const acpStub2 = writeAcpStub(base2, stubLog2);
+  const vibeStub2 = writeVibeStub(base2);
+  const booted = await bootServerRetry(base2, {
+    VIBECODEWEB_VIBE_BIN: vibeStub2,
+    VIBECODEWEB_VIBE_MODE: 'acp',
+    VIBECODEWEB_VIBE_ACP_BIN: acpStub2,
+    VIBECODEWEB_STUB_LOG: stubLog2,
+    VIBECODEWEB_DEFAULT_APPROVAL: 'auto-approve-pirate', // INCONNUE (hors APPROVAL_POLICIES)
+  });
+  try {
+    const api2 = apiFn(booted.port);
+    const run2 = (approvalPolicy, text) =>
+      makeRunner(booted.port, api2, stubLog2, { workdir: home2, expectedDefaultPolicy: 'auto-approve-pirate' })(approvalPolicy, text);
+    const text = 'msg-f2b-fallback-inconnu';
+    const { session, permReplies } = await run2(undefined, text);
+    // la session contient bien la valeur inconnue (c'est le cas de fallback)…(assert dans makeRunner)
+    assert.equal(session.approvalPolicy, 'auto-approve-pirate');
+    // …mais le pont retombe sur le défaut sûr : refus + policy « smart-approve » rappelée dans l'entrée
+    assertAllCancelled(permReplies);
+    const denied = deniedEntries(session);
+    assert.equal(denied.length, 1);
+    assert.equal(denied[0].detail.policy, 'smart-approve', 'policy inconnue → défaut sûr « smart-approve », jamais « auto-approve »');
+  } finally {
+    try { booted.srv.kill('SIGTERM'); } catch { /* ignore */ }
+    try { booted.srv.kill('SIGKILL'); } catch { /* ignore */ }
+    if (!process.env.VCW_KEEP_TMP) {
+      try { fs.rmSync(base2, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  }
 });
