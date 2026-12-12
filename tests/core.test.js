@@ -10,6 +10,7 @@ import path from 'node:path';
 import { loadConfig, sanitizedChildEnv } from '../src/core/config.js';
 import { createAuth } from '../src/core/auth.js';
 import { createStore } from '../src/core/store.js';
+import { openStateDb, STATE_DB_FILE } from '../src/core/db.js'; // P2.5 — store adossé à state.db
 
 const TOKEN = 'T'.repeat(32);
 const TOKEN_KEY = 'VIBECODEWEB_' + 'TOKEN'; // concaténé : ce fichier ne contient aucun secret
@@ -143,6 +144,94 @@ test('store : CRUD sessions/teams/settings, persistance au rechargement, fichier
   assert.equal(s.deleteSession('s1'), false); // déjà supprimé
   assert.equal(s.deleteTeam('t1'), true);
   assert.equal(s.getTeam('t1'), null);
+});
+
+// P2.5 — même API en mode SQLite (state.db) : CRUD + API par entrées, listSessions sans transcripts,
+// persistance au rechargement, aucun sessions.json écrit (la base est la source unique).
+test('store (mode SQLite state.db) : même API + appendEntry/upsertEntry/getEntries/lastEntries, listSessions sans transcripts, persistance, pas de sessions.json', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-store-db-'));
+  let db = openStateDb(dir);
+  try {
+    const s = createStore(dir, { db });
+
+    const sess = {
+      id: 's1',
+      title: 't',
+      kind: 'vibe',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      entries: [{ id: 'e1', type: 'message', role: 'user', text: 'salut', ts: 1 }],
+    };
+    s.insertSession(sess);
+    // listSessions = métadonnées SANS transcripts ; getSession = avec entries
+    assert.equal(s.listSessions().length, 1);
+    assert.equal('entries' in s.listSessions()[0], false, 'listSessions ne renvoie plus les transcripts');
+    assert.deepEqual(s.getSession('s1').entries, sess.entries);
+    assert.equal(s.getSession('inconnu'), null);
+
+    // API par entrées
+    assert.equal(s.appendEntry('s1', { id: 'e2', role: 'assistant', text: 'pong', ts: 2 }, { runId: 'r1' }), 2);
+    assert.equal(s.appendEntry('s1', { text: 'sans id', ts: 3 }), 3); // entry_id NULL autorisé (plusieurs)
+    assert.deepEqual(s.getEntries('s1').map((e) => e.id || e.text), ['e1', 'e2', 'sans id']);
+    assert.deepEqual(s.getEntries('s1', { limit: 2 }).map((e) => e.id || e.text), ['e2', 'sans id']);
+    assert.deepEqual(s.getEntries('s1', { beforeSeq: 2 }).map((e) => e.id), ['e1']);
+    assert.equal(s.lastEntries('s1', 1)[0].text, 'sans id');
+    // upsert par entry.id : update in place (même seq, pas d'ajout)
+    assert.equal(s.upsertEntry('s1', { id: 'e2', role: 'assistant', text: 'pong2', ts: 4 }, { runId: 'r1' }), 2);
+    assert.equal(s.getEntries('s1').length, 3);
+    assert.equal(s.getEntries('s1')[1].text, 'pong2');
+    // colonne run_id renseignée
+    assert.equal(db.prepare("SELECT run_id FROM entries WHERE session_id='s1' AND entry_id='e2'").get().run_id, 'r1');
+    // UNIQUE(session_id, entry_id) : appendEntry avec un id déjà pris → erreur
+    assert.throws(() => s.appendEntry('s1', { id: 'e2', text: 'doublon' }));
+    // FK : session inconnue → erreur
+    assert.throws(() => s.appendEntry('inconnu', { text: 'x' }));
+
+    // saveSession compat : resync COMPLET des entries quand entries est un tableau
+    const full = s.getSession('s1');
+    full.entries.push({ id: 'e3', text: 'ajout', ts: 5 });
+    s.saveSession(full);
+    assert.equal(s.getEntries('s1').length, 4);
+    // saveSession avec un objet meta-only (venu de listSessions) : les entries sont conservées
+    const meta = s.listSessions()[0];
+    meta.title = 't2';
+    s.saveSession(meta);
+    assert.equal(s.getSession('s1').title, 't2');
+    assert.equal(s.getEntries('s1').length, 4);
+    // resync complet à zéro
+    const full2 = s.getSession('s1');
+    full2.entries = [];
+    s.saveSession(full2);
+    assert.equal(s.getEntries('s1').length, 0);
+
+    // teams/settings restent en JSON
+    s.saveTeam({ id: 't1', name: 'équipe' });
+    s.saveSettings({ defaultModel: 'm' });
+    assert.equal(s.getTeam('t1').name, 'équipe');
+    assert.equal(s.getSettings().defaultModel, 'm');
+
+    // persistance au rechargement (réouverture de state.db) + AUCUN sessions.json en mode db
+    db.close();
+    db = openStateDb(dir);
+    const s2 = createStore(dir, { db });
+    assert.equal(s2.listSessions().length, 1);
+    assert.equal(s2.getSession('s1').title, 't2');
+    assert.equal(s2.getSession('s1').entries.length, 0);
+    assert.equal(fs.existsSync(path.join(dir, 'sessions.json')), false, 'pas de double écriture : aucun sessions.json en mode db');
+    assert.equal(fs.statSync(path.join(dir, STATE_DB_FILE)).mode & 0o777, 0o600, 'state.db en 0600');
+    assert.equal(fs.statSync(path.join(dir, 'teams.json')).mode & 0o777, 0o600);
+
+    // suppression + cascade des entries
+    s2.appendEntry('s1', { id: 'x1', text: 'x', ts: 9 });
+    assert.equal(s2.deleteSession('s1'), true);
+    assert.equal(s2.getSession('s1'), null);
+    assert.equal(s2.deleteSession('s1'), false);
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM entries WHERE session_id='s1'").get().c, 0, 'cascade delete des entries');
+    assert.equal(s2.deleteTeam('t1'), true);
+  } finally {
+    try { db.close(); } catch { /* déjà fermée */ }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 /* ---------- v8 §43 : rate-limit Bearer global (H3) ---------- */

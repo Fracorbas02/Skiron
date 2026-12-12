@@ -9,7 +9,9 @@ import { loadConfig } from './src/core/config.js';
 import { createLogger } from './src/core/logger.js';
 import { createAuth } from './src/core/auth.js';
 import { createApp, sendJson, httpError } from './src/core/httpd.js';
-import { createStore } from './src/core/store.js';
+import { createStore, migrateSessionsJson } from './src/core/store.js'; // P2.5/P2.7 — store hybride + migration douce
+// P2.5 — db.js importe STATISTIQUEMENT node:sqlite : import dynamique APRÈS le garde-fou ci-dessous,
+// sinon un Node sans sqlite mourrait sur l'import statique avant le message clair du garde-fou.
 import { sanitizeV9 } from './src/core/runopts.js'; // addendum v9 §48.5 — normalisation de settings.v9 (GET/PUT /api/settings)
 import { createSseHub } from './src/core/sse.js';
 import { createVibeBridge } from './src/core/vibe.js';
@@ -32,6 +34,8 @@ try {
   );
   process.exit(1);
 }
+// P2.5 — import dynamique de db.js (qui importe node:sqlite en statique) une fois le garde-fou passé
+const { openStateDb } = await import('./src/core/db.js');
 
 // M5 — umask restrictif posé AU PREMIER OCTET du boot : tout fichier/répertoire créé
 // ensuite par le process (dataDir, runsDir, store, logs, pièces jointes, runs) naît
@@ -68,7 +72,20 @@ process.on('uncaughtException', (err) => {
   logger.error('uncaughtException', err && err.stack ? err.stack : String(err));
 });
 
-const store = createStore(config.dataDir, logger);
+// P2.5/P2.7 — persistance phase 2 : sessions + entries dans data/state.db (SQLite WAL via openStateDb,
+// migrations appliquées), source UNIQUE (plus aucun sessions.json écrit). teams/projects/settings
+// restent en JSON dans le store. Garde-fou P2.1 ci-dessus : node:sqlite est forcément présent ici.
+const stateDb = openStateDb(config.dataDir);
+const store = createStore(config.dataDir, { db: stateDb, logger });
+// P2.7 — migration douce au boot : si la table sessions est vide ET data/sessions.json existe →
+// import en UNE transaction puis renommage en sessions.json.migrated-<ts> (jamais supprimé) ;
+// JSON corrompu → préservé en .corrupt-<ts> + log. 2e boot = aucune réimportation.
+const legacyMigration = migrateSessionsJson(config.dataDir, stateDb, logger);
+if (legacyMigration.migrated > 0) {
+  logger.info(`P2.7 : ${legacyMigration.migrated} session(s), ${legacyMigration.entries || 0} entrée(s) importée(s) de sessions.json vers state.db (${legacyMigration.backup ? path.basename(legacyMigration.backup) : 'renommé'})`);
+} else if (legacyMigration.corrupt) {
+  logger.error('P2.7 : sessions.json illisible/corrompu — préservé (.corrupt-<ts>), aucune importation');
+}
 
 // addendum v7 §16.1.1 — runs fantômes au boot : les process fils meurent avec le serveur,
 // les activeRunId persistés deviennent fantômes (UI bloquée « run en cours » impossible à stopper)
@@ -293,7 +310,9 @@ api('GET', '/api/sessions/search', ({ res, query, ip }) => {
   if (q.trim().length < 2) {
     return httpError(res, 400, 'bad_request', 'paramètre q requis (>= 2 caractères)');
   }
-  const result = searchSessions(store.listSessions(), q);
+  // P2.5 — listSessions() ne renvoie plus les transcripts : on recharge chaque session (avec entries)
+  // via getSession avant la recherche plein texte (la recherche FTS5 en base arrive en P2.8).
+  const result = searchSessions(store.listSessions().map((m) => store.getSession(m.id)), q);
   audit(ip, 'sessions.search', `len:${q.trim().length}`, `hits:${result.hits.length}`); // jamais la requête elle-même
   sendJson(res, 200, result);
 });
