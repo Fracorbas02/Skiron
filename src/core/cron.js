@@ -85,18 +85,24 @@ export function parseSchedule(s) {
   throw new Error("schedule.kind invalide (attendu 'interval' | 'cron')");
 }
 
-function dayMatches(parsed, d) {
-  const domOk = parsed.dom.has(d.getDate());
-  const dowOk = parsed.dow.has(d.getDay());
+function dayMatchesWall(parsed, dom, dow) {
+  const domOk = parsed.dom.has(dom);
+  const dowOk = parsed.dow.has(dow);
   if (parsed.domRestricted && parsed.dowRestricted) return domOk || dowOk; // sémantique vixie : OU si les deux sont restreints
   if (parsed.domRestricted) return domOk;
   if (parsed.dowRestricted) return dowOk;
   return true;
 }
 
+function dayMatches(parsed, d) {
+  return dayMatchesWall(parsed, d.getDate(), d.getDay());
+}
+
 // Prochain déclenchement strictement après fromMs (ms epoch) pour une expression parsée.
-// Retourne un ms epoch, ou null si aucun match dans les 5 ans (ex. 31 février).
-export function nextRunAfter(parsed, fromMs) {
+// tz = null → heure locale du serveur (comportement historique) ; tz = IANA → évaluation dans ce
+// fuseau (F16/B13). Retourne un ms epoch, ou null si aucun match dans les 5 ans (ex. 31 février).
+export function nextRunAfter(parsed, fromMs, tz = null) {
+  if (tz) return nextRunAfterInTz(parsed, fromMs, tz);
   // On part de la minute suivante (les secondes sont ignorées : granularité minute).
   let t = new Date(fromMs);
   t.setSeconds(0, 0);
@@ -125,9 +131,137 @@ export function nextRunAfter(parsed, fromMs) {
 }
 
 // Prochain run pour un schedule normalisé, strictement après fromMs (défaut now).
-export function nextRunFor(schedule, fromMs = Date.now()) {
+// tz optionnel (IANA) : le parseur évalue l'expression dans ce fuseau (F16/B13).
+export function nextRunFor(schedule, fromMs = Date.now(), tz = null) {
   if (schedule.kind === 'interval') return fromMs + schedule.everySec * 1000;
-  return nextRunAfter(schedule.parsed, fromMs);
+  return nextRunAfter(schedule.parsed, fromMs, tz || null);
+}
+
+/* ================= F16/B13 — fuseau horaire par job (IANA, via Intl.DateTimeFormat) =================
+ * Le parseur cron évalue l'expression dans l'« horloge murale » du fuseau du job : on itère sur
+ * les composantes murales (année, mois, jour, heure, minute) du fuseau, puis on convertit en epoch
+ * via l'offset du fuseau (point fixe). Les heures murales inexistantes (trou DST, ex. 02:30 le
+ * jour du passage à l'heure d'été à New York) sont sautées (vérification par aller-retour) ;
+ * les heures ambiguës (retour à l'heure d'hiver) sont résolues à la première occurrence.
+ * Zéro dépendance, fonctions pures (testables) — aucune I/O ici.
+ */
+
+// Valide un fuseau IANA via Intl.DateTimeFormat (lève Error si inconnu d'ICU).
+// null/undefined/'' → null (défaut = heure locale du serveur, comportement historique).
+export function validateTimezone(tz) {
+  if (tz === null || tz === undefined || tz === '') return null;
+  if (typeof tz !== 'string') throw new Error('timezone doit être une chaîne IANA ou null');
+  const t = tz.trim();
+  if (!t) return null;
+  if (t.length > 64) throw new Error('timezone trop long (> 64 car.)');
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: t }).format(0);
+  } catch {
+    throw new Error(`timezone invalide (IANA inconnu de Intl.DateTimeFormat): "${t}"`);
+  }
+  return t;
+}
+
+const DTF_CACHE = new Map(); // tz → Intl.DateTimeFormat (formatToParts, h23)
+function dtfFor(tz) {
+  let f = DTF_CACHE.get(tz);
+  if (!f) {
+    f = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      hourCycle: 'h23',
+      year: 'numeric', month: 'numeric', day: 'numeric',
+      hour: 'numeric', minute: 'numeric', second: 'numeric',
+    });
+    DTF_CACHE.set(tz, f);
+  }
+  return f;
+}
+
+// Composantes murales (wall clock) de ms epoch dans le fuseau tz : { year, month, day, hour,
+// minute, second, dow }. dow = jour de la semaine de la date calendaire (indépendant du fuseau).
+export function wallClockIn(tz, ms) {
+  const parts = dtfFor(tz).formatToParts(new Date(ms));
+  const o = {};
+  for (const p of parts) if (p.type !== 'literal') o[p.type] = p.value;
+  const year = Number(o.year);
+  const month = Number(o.month);
+  const day = Number(o.day);
+  const hour = Number(o.hour) % 24; // h23 → 0..23 (sécurité)
+  const minute = Number(o.minute);
+  const second = Number(o.second || 0);
+  const dow = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+  return { year, month, day, hour, minute, second, dow };
+}
+
+// Offset du fuseau (ms) à l'instant epochMs : UTC(murale) - epoch (tronqué à la seconde,
+// granularité minute du parseur — l'offset varie au plus d'une heure, jamais d'une seconde).
+function tzOffsetMs(tz, epochMs) {
+  const w = wallClockIn(tz, epochMs);
+  const asUtc = Date.UTC(w.year, w.month - 1, w.day, w.hour, w.minute, w.second);
+  return asUtc - Math.floor(epochMs / 1000) * 1000;
+}
+
+// Epoch ms de l'horloge murale (y, mo, d, h, mi) dans le fuseau tz (point fixe sur l'offset,
+// 3 itérations suffisent ; l'oscillation du trou DST est tranchée par l'appelant via aller-retour).
+export function epochFromWall(tz, y, mo, d, h, mi) {
+  const asUtc = Date.UTC(y, mo - 1, d, h, mi, 0);
+  let epoch = asUtc - tzOffsetMs(tz, asUtc);
+  for (let i = 0; i < 3; i++) {
+    const next = asUtc - tzOffsetMs(tz, epoch);
+    if (next === epoch) break;
+    epoch = next;
+  }
+  return epoch;
+}
+
+function daysInMonth(y, mo) {
+  return new Date(Date.UTC(y, mo, 0)).getUTCDate(); // jour 0 du mois suivant = dernier jour de mo
+}
+
+// Prochain déclenchement strictement après fromMs, évalué dans l'horloge murale du fuseau tz.
+function nextRunAfterInTz(parsed, fromMs, tz) {
+  const start = wallClockIn(tz, fromMs);
+  let y = start.year, mo = start.month, d = start.day, h = start.hour, mi = start.minute + 1;
+  const carry = () => { // normalise les retenues (minute → heure → jour → mois → année)
+    if (mi > 59) { mi = 0; h++; }
+    if (h > 23) { h = 0; d++; }
+    if (d > daysInMonth(y, mo)) { d = 1; mo++; if (mo > 12) { mo = 1; y++; } }
+  };
+  carry();
+  const maxIter = 5 * 366 * 24 * 60 + 10; // même plafond ~5 ans que la version heure locale
+  for (let iter = 0; iter < maxIter; iter++) {
+    if (!parsed.mon.has(mo)) { // mois suivant, 1er jour 00:00
+      mo++; d = 1; h = 0; mi = 0;
+      if (mo > 12) { mo = 1; y++; }
+      continue;
+    }
+    const dow = new Date(Date.UTC(y, mo - 1, d)).getUTCDay();
+    if (!dayMatchesWall(parsed, d, dow)) { // jour suivant 00:00
+      d++; h = 0; mi = 0;
+      carry();
+      continue;
+    }
+    if (!parsed.hour.has(h)) { // heure suivante 00 min
+      h++; mi = 0;
+      carry();
+      continue;
+    }
+    if (!parsed.min.has(mi)) { // minute suivante
+      mi++;
+      carry();
+      continue;
+    }
+    // Correspondance murale trouvée → conversion en epoch, vérifiée par aller-retour :
+    // une heure murale inexistante (trou DST) ne revient pas identique → on saute la minute.
+    const epoch = epochFromWall(tz, y, mo, d, h, mi);
+    const back = wallClockIn(tz, epoch);
+    if (back.year === y && back.month === mo && back.day === d && back.hour === h && back.minute === mi) {
+      return epoch;
+    }
+    mi++;
+    carry();
+  }
+  return null;
 }
 
 /* ================= Addendum v9 §48.3 (bloc B3) — livraison + historique d'exécutions =================

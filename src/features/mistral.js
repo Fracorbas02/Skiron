@@ -24,6 +24,9 @@
  * store.upsertEntry (state.db = source unique, dédup par id) et broadcastées sur le hub SSE de la
  * session (§4.1), puis status done.
  * Un seul run actif par session (409), stop = destroy de la requête → status stopped.
+ * F16/B13 — la fin d'un run émet aussi `onRunFinished(fn(session, state))` (même contrat que le
+ * pont vibe, core/vibe.js), exposé sur l'objet pont : les consommateurs (ex. cron) finalisent
+ * ainsi aussi les runs des sessions kind=mistral (avant : lastStatus restait bloqué à 'running').
  *
  * Réutilise le kit de mcp.js (wrap, auditCall, sendJson, HttpError, RE_ID).
  * Zéro dépendance externe — Node >= 20, stdlib uniquement. Voir CONTRACT.md §12.4.
@@ -198,6 +201,17 @@ export function buildTranscript(session) {
 
 export function createMistralBridge({ config, store, logger, sse, audit }) {
   const runs = new Map(); // runId -> { runId, sessionId, stopRequested, req, ip }
+  // F16/B13 — hooks de fin de run, même contrat que le pont vibe (core/vibe.js) :
+  // onRunFinished(fn(session, state)) ; émis dans finish() (state = done|error|stopped), pour que
+  // les consommateurs (ex. cron) finalisent aussi les runs des sessions kind=mistral.
+  const hooks = [];
+  const emit = (session, state) => {
+    for (const h of hooks) {
+      try { h(session, state); } catch (e) {
+        if (logger) logger.warn('hook runFinished (mistral):', String((e && e.message) || e).slice(0, 150));
+      }
+    }
+  };
 
   const isConfigured = () => Boolean(config.mistral && config.mistral.apiKey);
   const hasActiveRun = (session) => Boolean(session && session.activeRunId && runs.has(session.activeRunId));
@@ -297,6 +311,9 @@ export function createMistralBridge({ config, store, logger, sse, audit }) {
       if (state === 'error') logger.warn('run mistral terminé en erreur', run.runId, String(errMsg || '').slice(0, 200));
       else logger.info('run mistral terminé', run.runId, 'state=', state);
     }
+    // F16/B13 — hook de fin de run (même contrat que le pont vibe) : émis APRÈS la persistance
+    // de meta, avec la session canonique (null si supprimée entre-temps → les hooks gardent)
+    emit(session || null, state);
   }
 
   /** Parse le flux SSE chat-completions → entrées normalisées poussées + broadcastées. */
@@ -548,7 +565,17 @@ export function createMistralBridge({ config, store, logger, sse, audit }) {
     return { text: out, raw: parsed };
   }
 
-  return { configured: isConfigured, hasActiveRun, startRun, stopSession, complete };
+  return {
+    configured: isConfigured,
+    hasActiveRun,
+    startRun,
+    stopSession,
+    complete,
+    // F16/B13 — même interface que le pont vibe : onRunFinished(fn(session, state))
+    onRunFinished(fn) {
+      if (typeof fn === 'function') hooks.push(fn);
+    },
+  };
 }
 
 /* ================= Validation POST /api/mistral/agents ================= */

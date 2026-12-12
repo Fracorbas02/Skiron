@@ -12,6 +12,11 @@
  *                                                        // approvalPolicy:null (sauf surcharge job)
  *     deliver: { platform, roomId } | null,     // addendum v8 §24 — livraison gateway historique
  *     delivery: { type:'session', sessionId? } | { type:'gateway', platform, chatId, label? },  // v9 §48.3 (défaut session)
+ *     freshSession: bool (défaut true),   // F16/B13 — true : chaque exécution dans une NOUVELLE session
+ *                                          // dédiée (cronJobId), l'ancienne archivée (flag archived) ;
+ *                                          // false : session dédiée réutilisée (--resume, historique)
+ *     timezone: string|null (IANA),        // F16/B13 — fuseau du job, évalué via Intl.DateTimeFormat ;
+ *                                          // null = heure locale du serveur (défaut, rétrocompatible)
  *     enabled: bool,
  *     createdAt, updatedAt, nextRunAt: ms|null,
  *     lastRunAt: iso|null, lastRunId, lastStatus: 'running'|'error'|null, lastError, runCount,
@@ -48,6 +53,16 @@
  * les entrées du run portent le run_id en base) — jamais la réponse d'un run précédent ; aucun
  * texte dans le run → message neutre « run terminé sans réponse ».
  *
+ * Correctif F16 (audit B13) :
+ *  - freshSession (défaut true) : chaque exécution tourne dans une NOUVELLE session liée au job
+ *    (cronJobId), l'ancienne session dédiée est archivée (flag archived + archivedAt, entrées
+ *    conservées) — plus de --resume réutilisé à l'infini sur la même session dédiée ;
+ *  - le hook de fin de run est aussi enregistré sur le pont Mistral (ctx.mistral.onRunFinished) :
+ *    un job sur session kind=mistral est finalisé (lastStatus done, exécution done) au lieu de
+ *    rester bloqué à 'running' ;
+ *  - timezone par job (IANA, validé via Intl.DateTimeFormat) : le parseur cron (core/cron.js)
+ *    évalue l'expression dans ce fuseau (gestion DST incluse).
+ *
  * Sécurité : prompt jamais loggué (audit = id + nom du job uniquement) ; ids validés RE_ID ;
  * workdir validé contre allowedDirs (realpath + préfixe) ; tailles plafonnées. Zéro dépendance.
  */
@@ -60,6 +75,7 @@ import {
   parseSchedule,
   nextRunFor,
   validateDelivery,
+  validateTimezone, // F16/B13 — fuseau IANA par job
   createExecution,
   finalizeExecution,
   pushExecution,
@@ -68,6 +84,7 @@ import {
   EXECUTION_STATUSES,
   EXECUTIONS_MAX,
 } from '../core/cron.js';
+import { saveSessionMeta } from '../core/store.js'; // F16/B13 — archivage meta-only des anciennes sessions dédiées
 // §48.2 (bloc B2) — gateway.js fournit `export async function sendToPlatform(ctx, platform, chatId, text, opts = {})`
 // et, pour F9 (B6), `export function lastRunAssistantText(ctx, store, sessionId, runId, afterSeq)`.
 // Import en namespace (et non nommé) pour tolérer l'absence provisoire de l'export : un import nommé
@@ -114,6 +131,13 @@ function createCronStore(ctx) {
       // v9 §48.3 — rétrocompatibilité : les jobs persistés avant B3 n'ont pas de champ delivery
       for (const j of jobs) {
         if (!j.delivery || typeof j.delivery !== 'object') j.delivery = { type: 'session', sessionId: null };
+        // F16/B13 — defaults rétrocompatibles : freshSession=true (session neuve par run),
+        // timezone=null (heure locale du serveur, comme avant)
+        if (j.freshSession === undefined) j.freshSession = true;
+        if (j.timezone === undefined || j.timezone === '') j.timezone = null;
+        else {
+          try { j.timezone = validateTimezone(j.timezone); } catch { j.timezone = null; } // fichier édité à la main
+        }
         // H8 — schedule illisible (fichier édité à la main) : le job est désactivé + flagué en
         // mémoire (le tick l'ignore alors) au lieu de bloquer tous les jobs suivants dans la boucle
         try { parseSchedule(j.schedule); } catch { j.enabled = false; j.__invalidSchedule = true; }
@@ -262,24 +286,33 @@ function resolveJobWorkdir(ctx, job) {
   return homeDir;
 }
 
-// Session de livraison du job : session liée si elle existe, sinon session dédiée « cron: <name> »
-// (recherchée par cronJobId, créée au besoin avec le même shape que POST /api/sessions).
-// v9 §48.3 : delivery {type:'session', sessionId?} prioritaire sur job.sessionId (rétrocompatible).
-// F3 (audit §1 S3 / §5 F3) : la session dédiée est créée avec source:'cron' et approvalPolicy:null
-// (sauf surcharge explicite du job) → platformApprovals.cron / platformToolsets.cron s'appliquent au
-// run via resolveRunOptions (ils ne s'appliquaient jamais quand la source était 'web').
-function ensureSession(ctx, job) {
-  const linkedId =
-    job.delivery && job.delivery.type === 'session' && job.delivery.sessionId
-      ? job.delivery.sessionId
-      : job.sessionId;
-  if (linkedId) {
-    const s = ctx.store.getSession(linkedId);
-    if (s) return s;
-    // session liée supprimée entre-temps → on retombe sur la session dédiée
+// Session liée explicite du job (delivery prioritaire sur le champ historique sessionId).
+function linkedSessionId(job) {
+  return job.delivery && job.delivery.type === 'session' && job.delivery.sessionId
+    ? job.delivery.sessionId
+    : job.sessionId;
+}
+
+// F16/B13 — archive les sessions dédiées existantes du job (flag archived + archivedAt, meta-only
+// via saveSessionMeta : les entrées/transcript sont conservés en base) ; retourne le nb archivées.
+function archiveDedicatedSessions(ctx, job) {
+  let n = 0;
+  for (const s of ctx.store.listSessions()) {
+    if (!s || s.cronJobId !== job.id || s.archived) continue;
+    const full = ctx.store.getSession(s.id);
+    if (!full) continue;
+    full.archived = true;
+    full.archivedAt = new Date().toISOString();
+    full.updatedAt = full.archivedAt;
+    try { saveSessionMeta(ctx.store, full); n++; } catch { /* ignore */ }
   }
-  const dedicated = ctx.store.listSessions().find((s) => s && s.cronJobId === job.id);
-  if (dedicated) return dedicated;
+  return n;
+}
+
+// Crée la session dédiée « cron: <name> » du job (même shape que POST /api/sessions).
+// F3 (audit §1 S3 / §5 F3) : créée avec source:'cron' et approvalPolicy:null (sauf surcharge explicite
+// du job) → platformApprovals.cron / platformToolsets.cron s'appliquent au run via resolveRunOptions.
+function createDedicatedSession(ctx, job) {
   const eff = effectiveDefaults(ctx);
   const now = new Date().toISOString();
   const profile = job.profile || '';
@@ -310,9 +343,33 @@ function ensureSession(ctx, job) {
     // platformToolsets.cron ne s'appliquaient jamais aux sessions de jobs cron.
     source: 'cron',
     cronJobId: job.id, // lien retour vers le job (session dédiée)
+    archived: false, // F16/B13 — archivage de l'ancienne session dédiée au run suivant (freshSession)
+    archivedAt: null,
   };
   ctx.store.insertSession(session);
   return session;
+}
+
+// Session d'exécution du job :
+//  - session liée (delivery.sessionId / job.sessionId) existante → toujours réutilisée telle
+//    quelle (freshSession ne s'applique PAS au lien explicite posé par l'utilisateur) ;
+//  - freshSession (défaut true, F16/B13) → les anciennes sessions dédiées du job sont archivées et
+//    une NOUVELLE session dédiée est créée : plus de --resume réutilisé à l'infini ;
+//  - freshSession:false → comportement historique : la session dédiée est réutilisée.
+function ensureSession(ctx, job) {
+  const linkedId = linkedSessionId(job);
+  if (linkedId) {
+    const s = ctx.store.getSession(linkedId);
+    if (s) return s;
+    // session liée supprimée entre-temps → on retombe sur la session dédiée
+  }
+  const fresh = job.freshSession !== false; // défaut true (F16/B13)
+  if (fresh) archiveDedicatedSessions(ctx, job); // l'ancienne session dédiée part à l'archive
+  else {
+    const dedicated = ctx.store.listSessions().find((s) => s && s.cronJobId === job.id && !s.archived);
+    if (dedicated) return dedicated;
+  }
+  return createDedicatedSession(ctx, job);
 }
 
 // Validation des champs d'un job (création ou patch). Lève HttpError(400).
@@ -390,6 +447,23 @@ function validateJobFields(ctx, body, { partial = false } = {}) {
   if (body.enabled !== undefined) {
     out.enabled = Boolean(body.enabled);
   }
+  // F16/B13 — freshSession (défaut true à la création) : booléen strict
+  if (body.freshSession !== undefined) {
+    if (typeof body.freshSession !== 'boolean') {
+      throw new HttpError(400, 'bad_request', 'freshSession doit être un booléen');
+    }
+    out.freshSession = body.freshSession;
+  }
+  // F16/B13 — timezone IANA par job (null/'' → null = heure locale du serveur)
+  if (body.timezone !== undefined) {
+    let tz;
+    try {
+      tz = validateTimezone(body.timezone);
+    } catch (e) {
+      throw new HttpError(400, 'bad_request', `timezone invalide: ${e.message}`);
+    }
+    out.timezone = tz;
+  }
   // addendum v8 §24 — livraison du résultat vers une room gateway (telegram/discord/slack/whatsapp)
   if (body.deliver !== undefined) {
     if (body.deliver === null || body.deliver === '') {
@@ -441,6 +515,23 @@ function publicJob(job) {
 // rt = { execStore, pendingExecutions: Map<runId, execution>, runSeqBefore: Map<runId, number> }
 // — v9 §48.3 : historique des exécutions ; F9 : périmètre du run (nb d'entrées avant le run)
 async function runJob(ctx, store, rt, job, { manual = false, ip = 'cron' } = {}) {
+  // F16/B13 — freshSession : la session cible va être NEUVE, donc le test « session occupée »
+  // ci-dessous ne verra rien ; on vérifie AVANT archivage qu'aucune ANCIENNE session dédiée du
+  // job n'a encore un run actif (run cron ou run lancé hors cron) → 409 manuel / report +60 s auto
+  const fresh = job.freshSession !== false && !ctx.store.getSession(linkedSessionId(job) || '');
+  if (fresh) {
+    for (const s of ctx.store.listSessions()) {
+      if (!s || s.cronJobId !== job.id || s.archived) continue;
+      const full = ctx.store.getSession(s.id);
+      if (full && (ctx.vibe.hasActiveRun(full) || (ctx.mistral && ctx.mistral.hasActiveRun(full)))) {
+        if (manual) throw new HttpError(409, 'conflict', 'un run est déjà actif sur la session cible de ce job');
+        job.nextRunAt = Date.now() + 60_000;
+        job.updatedAt = new Date().toISOString();
+        store.save(job);
+        return { skipped: true, reason: 'session occupée' };
+      }
+    }
+  }
   const session = ensureSession(ctx, job);
   // session kind=mistral → pont Mistral (comme POST /api/sessions/:id/messages)
   const isMistral = session.kind === 'mistral';
@@ -484,8 +575,9 @@ async function runJob(ctx, store, rt, job, { manual = false, ip = 'cron' } = {})
   job.lastError = null;
   job.runCount = (job.runCount || 0) + 1;
   // H8 — le recalcul de nextRunAt ne doit JAMAIS faire échouer le job APRÈS le lancement du run
+  // F16/B13 — évaluation dans le fuseau du job (timezone IANA, null = heure locale du serveur)
   try {
-    job.nextRunAt = job.enabled ? nextRunFor(job.schedule, Date.now()) : null;
+    job.nextRunAt = job.enabled ? nextRunFor(job.schedule, Date.now(), job.timezone || null) : null;
   } catch { job.nextRunAt = null; } // schedule illisible : plus d'exécution auto
   job.updatedAt = nowIso;
   store.save(job);
@@ -524,7 +616,8 @@ export function register(ctx) {
     }
     if (job.enabled && (!Number.isFinite(job.nextRunAt) || job.nextRunAt <= 0)) {
       try {
-        job.nextRunAt = nextRunFor(parseSchedule(job.schedule), Date.now());
+        // F16/B13 — nextRunAt évalué dans le fuseau du job (timezone IANA)
+        job.nextRunAt = nextRunFor(parseSchedule(job.schedule), Date.now(), job.timezone || null);
         bootFixed++;
       } catch { job.nextRunAt = null; }
     }
@@ -552,7 +645,7 @@ export function register(ctx) {
           // suivants seraient sautés à chaque tick) : fallback +60 s, et job désactivé si le
           // schedule est illisible
           try {
-            job.nextRunAt = nextRunFor(parseSchedule(job.schedule), now);
+            job.nextRunAt = nextRunFor(parseSchedule(job.schedule), now, job.timezone || null);
           } catch {
             job.nextRunAt = now + 60_000;
             job.enabled = false;
@@ -579,8 +672,10 @@ export function register(ctx) {
   //      ./gateway.js — contrat §48.2) prioritaire, sinon deliver historique (§24, via ctx.gatewaySend).
   // gateway.js expose ctx.gatewaySend au boot ; les features sont chargées avant elle (ordre
   // alphabétique) mais le hook ne s'exécute qu'à runtime, quand tout est renseigné.
-  if (typeof ctx.vibe.onRunFinished === 'function') {
-    ctx.vibe.onRunFinished((session, state) => {
+  // F16/B13 — le même hook est enregistré sur le pont Mistral (ctx.mistral.onRunFinished) :
+  // avant, un job sur session kind=mistral n'émettait jamais onRunFinished → lastStatus restait
+  // bloqué à 'running', l'exécution n'était jamais finalisée et rien n'était livré.
+  const onRunFinished = (session, state) => {
       try {
         if (!session) return;
         // v9 §48.3 — retrouve l'exécution pendante de CETTE session (un seul run actif par session) :
@@ -635,7 +730,14 @@ export function register(ctx) {
           auditCall(ctx, 'cron', 'cron.deliver', `${job.id}:${job.deliver.platform}:${job.deliver.roomId}`, ok ? 'sent' : 'failed');
         }).catch(() => {});
       } catch { /* ignore */ }
-    });
+  };
+  if (typeof ctx.vibe.onRunFinished === 'function') {
+    ctx.vibe.onRunFinished(onRunFinished);
+  }
+  // F16/B13 — pont Mistral : même hook de fin de run (les sessions kind=mistral sont finalisées
+  // comme les sessions vibe : lastStatus, exécution, livraison)
+  if (ctx.mistral && typeof ctx.mistral.onRunFinished === 'function') {
+    ctx.mistral.onRunFinished(onRunFinished);
   }
 
   /* ---------- Routes ---------- */
@@ -662,10 +764,13 @@ export function register(ctx) {
       deliver: fields.deliver !== undefined ? fields.deliver : null, // §24 — livraison gateway
       // v9 §48.3 — livraison : défaut {type:'session'} (rétrocompatible avec ensureSession)
       delivery: fields.delivery !== undefined ? fields.delivery : { type: 'session', sessionId: null },
+      // F16/B13 — freshSession défaut true ; timezone défaut null (heure locale du serveur)
+      freshSession: fields.freshSession !== undefined ? fields.freshSession : true,
+      timezone: fields.timezone !== undefined ? fields.timezone : null,
       enabled,
       createdAt: nowIso,
       updatedAt: nowIso,
-      nextRunAt: enabled ? nextRunFor(fields.schedule, now) : null,
+      nextRunAt: enabled ? nextRunFor(fields.schedule, now, fields.timezone !== undefined ? fields.timezone : null) : null,
       lastRunAt: null,
       lastRunId: null,
       lastStatus: null,
@@ -702,8 +807,9 @@ export function register(ctx) {
     if (fields.enabled !== undefined) job.enabled = fields.enabled;
     job.updatedAt = new Date().toISOString();
     // recalcule nextRunAt si le schedule a changé ou si l'état enabled a changé
-    if (fields.schedule !== undefined || fields.enabled !== undefined || wasEnabled !== job.enabled || !Number.isFinite(job.nextRunAt)) {
-      job.nextRunAt = job.enabled ? nextRunFor(job.schedule, Date.now()) : null;
+    // (F16/B13 : évalué dans le fuseau du job — timezone — mis à jour par le même PUT)
+    if (fields.schedule !== undefined || fields.enabled !== undefined || fields.timezone !== undefined || wasEnabled !== job.enabled || !Number.isFinite(job.nextRunAt)) {
+      job.nextRunAt = job.enabled ? nextRunFor(job.schedule, Date.now(), job.timezone || null) : null;
     }
     store.save(job);
     auditCall(ctx, c.ip, 'cron.update', `${job.id}:${job.name}`, 'updated');
@@ -721,7 +827,7 @@ export function register(ctx) {
     const job = getJob(c);
     job.enabled = !job.enabled;
     job.updatedAt = new Date().toISOString();
-    job.nextRunAt = job.enabled ? nextRunFor(job.schedule, Date.now()) : null;
+    job.nextRunAt = job.enabled ? nextRunFor(job.schedule, Date.now(), job.timezone || null) : null;
     store.save(job);
     auditCall(ctx, c.ip, 'cron.toggle', `${job.id}:${job.name}`, job.enabled ? 'enabled' : 'disabled');
     sendJson(c.res, 200, { job: publicJob(job) });
