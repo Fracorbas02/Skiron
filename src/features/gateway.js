@@ -176,6 +176,7 @@ import {
   revokeApproved,
   migrateFromGateway,
   defaultIsPrivateChat,
+  normalizePairingState,
   applyConfigPatch,
   resolveAllowedUsers,
   isUserAllowed,
@@ -283,31 +284,53 @@ function createGatewayStore(ctx) {
   const file = path.join(dataDir(ctx), 'gateway.json');
   let data = Object.fromEntries(PLATFORM_KEYS.map((k) => [k, defaultState()]));
 
-  function load() {
-    try {
-      const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-      if (raw && typeof raw === 'object') {
-        for (const key of PLATFORM_KEYS) {
-          const p = raw[key];
-          if (p && typeof p === 'object') {
-            data[key] = {
-              enabled: Boolean(p.enabled),
-              initialized: Boolean(p.initialized),
-              lastUpdateId: Number.isInteger(p.lastUpdateId) ? p.lastUpdateId : null,
-              lastMessageId: typeof p.lastMessageId === 'string' && /^\d+$/.test(p.lastMessageId) ? p.lastMessageId : null,
-              lastTs: typeof p.lastTs === 'string' && /^[\d.]+$/.test(p.lastTs) ? p.lastTs : null,
-              // chats = { "<roomId>": { sessionId?, title?, createdAt?, profile?, isPrivate?, cursor? } }
-              // F11(a) — chats[roomId].cursor = curseur PAR SALON (Discord lastMessageId / Slack lastTs) ;
-              // une room pas encore mappée n'a qu'une entrée « tombstone » { cursor }
-              chats: p.chats && typeof p.chats === 'object' && !Array.isArray(p.chats) ? p.chats : {},
-            };
-          }
-        }
+  // Parse le fichier disque → objet d'état normalisé, ou null si absent/illisible
+  function parseFile() {
+    let raw;
+    try { raw = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+    if (!raw || typeof raw !== 'object') return null;
+    const out = Object.fromEntries(PLATFORM_KEYS.map((k) => [k, defaultState()]));
+    for (const key of PLATFORM_KEYS) {
+      const p = raw[key];
+      if (p && typeof p === 'object') {
+        out[key] = {
+          enabled: Boolean(p.enabled),
+          initialized: Boolean(p.initialized),
+          lastUpdateId: Number.isInteger(p.lastUpdateId) ? p.lastUpdateId : null,
+          lastMessageId: typeof p.lastMessageId === 'string' && /^\d+$/.test(p.lastMessageId) ? p.lastMessageId : null,
+          lastTs: typeof p.lastTs === 'string' && /^[\d.]+$/.test(p.lastTs) ? p.lastTs : null,
+          // chats = { "<roomId>": { sessionId?, title?, createdAt?, profile?, isPrivate?, cursor? } }
+          // F11(a) — chats[roomId].cursor = curseur PAR SALON (Discord lastMessageId / Slack lastTs) ;
+          // une room pas encore mappée n'a qu'une entrée « tombstone » { cursor }
+          chats: p.chats && typeof p.chats === 'object' && !Array.isArray(p.chats) ? p.chats : {},
+        };
       }
+    }
+    return out;
+  }
+
+  function load() {
+    const fresh = parseFile();
+    if (fresh) {
+      for (const key of PLATFORM_KEYS) data[key] = fresh[key];
       try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
-    } catch {
+    } else {
       data = Object.fromEntries(PLATFORM_KEYS.map((k) => [k, defaultState()]));
     }
+  }
+
+  // p3c (contrat inter-agents, restore backup) — recharge data/gateway.json depuis le disque
+  // EN MÉMOIRE, SANS persist() : mutation IN PLACE de `data` pour que les références externes
+  // (gatewayRuntime.store.data, closures du register) voient immédiatement le nouvel état.
+  // Retourne true si un état a été rechargé, false si le fichier est absent/illisible (l'état
+  // courant est alors conservé).
+  function reload() {
+    const fresh = parseFile();
+    if (!fresh) return false;
+    for (const k of Object.keys(data)) delete data[k];
+    Object.assign(data, fresh);
+    try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
+    return true;
   }
 
   function persist() {
@@ -325,7 +348,7 @@ function createGatewayStore(ctx) {
   }
 
   load();
-  return { file, data, persist };
+  return { file, data, persist, reload };
 }
 
 /* ================= F11(d) — data/gateway-seen.json : id de messages déjà traités (dédup webhook
@@ -370,6 +393,20 @@ function createSeenStore(ctx) {
     persist,
     size: () => Object.keys(seen).length,
   };
+}
+
+/* p3c — dédup WhatsApp fail-closed quand message.id est absent : clé stable dérivée du payload
+ * BRUT du message, sérialisé de façon canonique (clés triées récursivement — un JSON re-sérialisé
+ * naïf dépendrait de l'ordre des clés) puis haché en sha256 → « whatsapp:sha256:<hex> ». Un webhook
+ * rejoué par Meta sans id ne re-déclenche ainsi AUCUN run. */
+function canonicalJson(v) {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v);
+  if (Array.isArray(v)) return `[${v.map(canonicalJson).join(',')}]`;
+  const keys = Object.keys(v).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(v[k])}`).join(',')}}`;
+}
+function fallbackSeenHash(rawMessage) {
+  return crypto.createHash('sha256').update(canonicalJson(rawMessage), 'utf8').digest('hex');
 }
 
 /* ================= Client HTTP générique (node:http/https, AUCUN fetch, secrets jamais loggués) ================= */
@@ -611,6 +648,39 @@ async function sendText(pf, roomId, text) {
 // de getSession et porte le transcript en mémoire ; un resync écraserait les ajouts concurrents
 // faits via appendEntry/upsertEntry.
 
+/* p3c — pré-validation LEXICALE d'un chemin de workdir contre allowedDirs, AVANT toute création
+ * de répertoire (validateWorkdir exige un répertoire EXISTANT : un mkdirSync préalable pouvait
+ * créer un dossier hors zone — ex. via un composant symlinké — avant que validateWorkdir ne le
+ * rejette). Même logique que validateWorkdir (mcp.js) : le realpath du parent le plus proche
+ * existant est comparé aux racines autorisées (elles-mêmes résolues). */
+function realpathNearestExisting(p) {
+  let cur = path.resolve(String(p));
+  const tail = [];
+  while (!fs.existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    tail.unshift(path.basename(cur));
+    cur = parent;
+  }
+  let real = cur;
+  try { real = fs.realpathSync(cur); } catch { /* parent illisible : on garde le chemin résolu */ }
+  return tail.length ? path.join(real, ...tail) : real;
+}
+function lexicalWorkdirAllowed(ctx, candidate) {
+  const c = ctx.config || {};
+  let roots = Array.isArray(c.allowedDirs) && c.allowedDirs.length ? c.allowedDirs.map(String) : null;
+  if (!roots) {
+    // même repli que defaultAllowedRoots (mcp.js) : VIBECODEWEB_ALLOWED_DIRS (':' séparé) ou $HOME
+    const env = process.env.VIBECODEWEB_ALLOWED_DIRS;
+    roots = env ? env.split(':').filter(Boolean) : [process.env.HOME || '/'];
+  }
+  const realCandidate = realpathNearestExisting(candidate);
+  return roots.some((r) => {
+    const rootReal = realpathNearestExisting(r);
+    return realCandidate === rootReal || realCandidate.startsWith(rootReal + path.sep);
+  });
+}
+
 /* ================= register ================= */
 
 export function register(ctx) {
@@ -703,10 +773,13 @@ export function register(ctx) {
       if (!filePath) throw new Error('getFile sans file_path');
       return httpBuffer(`${base}/file/bot${token}/${filePath}`);
     }
-    // F11(c) — snapshot à la première activation : lastUpdateId = max des update_id EN ATTENTE à ce
-    // moment (l'historique n'est PAS traité comme nouveau), initialized = true. Fail-open : en cas
-    // d'erreur réseau on marque quand même initialized (comportement historique au poll suivant).
+    // F11(c) + p3c fail-closed — snapshot à la première activation : lastUpdateId = max des
+    // update_id EN ATTENTE à ce moment (l'historique n'est PAS traité comme nouveau).
+    // initialized = true UNIQUEMENT si le snapshot a RÉUSSI : en cas d'échec (réseau/HTTP),
+    // initialized reste false → le tick suivant RETENTE le snapshot (pollOnce) et aucun
+    // historique n'est jamais traité comme nouveau.
     async function snapshotTelegram() {
+      let ok = false;
       try {
         const r = await call('getUpdates', { query: { timeout: '0', allowed_updates: 'message' } });
         if (r.json && r.json.ok === true) {
@@ -717,12 +790,20 @@ export function register(ctx) {
             if (Number.isInteger(id) && (max === null || id > max)) max = id;
           }
           state().lastUpdateId = max;
+          ok = true;
+        } else {
+          logger.warn('gateway telegram: snapshot initial du curseur a échoué (status HTTP', r.status + ')');
         }
       } catch (e) {
         logger.warn('gateway telegram: snapshot initial du curseur impossible:', String((e && e.message) || e).slice(0, 120));
       }
-      state().initialized = true;
-      store.persist();
+      if (ok) {
+        state().initialized = true;
+        store.persist();
+      } else {
+        // fail-closed (p3c/B11) : initialized reste false, nouvel essai au prochain tick
+        logger.warn('gateway telegram: snapshot initial ÉCHOUÉ — initialized reste false (fail-closed), nouvel essai au prochain tick ; aucun historique traité comme nouveau');
+      }
     }
     return {
       key,
@@ -730,7 +811,7 @@ export function register(ctx) {
       textMax: TG_TEXT_MAX,
       validateRoomId: (id) => RE_TG_CHAT_ID.test(id),
       cursor: () => state().lastUpdateId,
-      status: () => ({ configured, enabled: state().enabled, polling: configured && state().enabled, chats: mappedChats(key).length, lastUpdateId: state().lastUpdateId }),
+      status: () => ({ configured, enabled: state().enabled, initialized: state().initialized, polling: configured && state().enabled, chats: mappedChats(key).length, lastUpdateId: state().lastUpdateId }),
       snapshot: () => snapshotTelegram(),
       async pollOnce(onIncoming) {
         // F11(c) — plateforme jamais initialisée (boot avec enabled déjà true) : ce poll fait le
@@ -820,7 +901,9 @@ export function register(ctx) {
     // un id d'env commençant par « D » est aussi un DM (convention), même si /users/@me/channels échoue
     const isDmId = (ids, id) => ids.has(String(id)) || /^D/i.test(String(id));
 
-    async function discoverChannels() {
+    // strict:true (snapshot initial) → une erreur réseau de la découverte PROPAGE (le snapshot
+    // doit échouer fail-closed) ; sinon (pollOnce) best-effort comme avant (warn + liste vide)
+    async function discoverChannels({ strict = false } = {}) {
       const envList = String(process.env.VIBECODEWEB_DISCORD_CHANNELS || '').split(',').map((s) => s.trim()).filter(Boolean);
       const dmIds = await fetchDmChannelIds();
       if (envList.length) {
@@ -839,6 +922,7 @@ export function register(ctx) {
           for (const c of arr) if (c && c.type === 0 && c.id) out.push({ id: String(c.id), name: c.name || c.id, type: 0 });
         }
       } catch (e) {
+        if (strict) throw e;
         logger.warn('gateway discord: découverte des salons impossible:', String((e && e.message) || e).slice(0, 120));
       }
       // S1b — les DM du bot (type 1) sont aussi des rooms adressables (isPrivate=true au poll)
@@ -847,33 +931,57 @@ export function register(ctx) {
       return out;
     }
 
-    return {
-      key,
-      configured,
-      textMax: DC_TEXT_MAX,
-      validateRoomId: (id) => RE_DC_ROOM_ID.test(id),
-      cursor: () => state().lastMessageId,
-      status: () => ({ configured, enabled: state().enabled, polling: configured && state().enabled, chats: mappedChats(key).length, lastMessageId: state().lastMessageId }),
-      // F11(c) — snapshot à la première activation : curseur de CHAQUE salon = dernier message
-      // présent à ce moment ; l'historique des 100 derniers messages n'est PAS traité comme nouveau
-      async snapshot() {
-        const channels = await discoverChannels();
+    // F11(c) + p3c fail-closed — snapshot à la première activation : curseur de CHAQUE salon =
+    // dernier message présent à ce moment (l'historique des 100 derniers messages n'est PAS
+    // traité comme nouveau). initialized = true UNIQUEMENT si la découverte des salons ET la
+    // lecture de chaque salon ont RÉUSSI ; sinon initialized reste false et le prochain
+    // pollOnce retente le snapshot (guard ci-dessous) sans traiter d'historique comme nouveau.
+    async function snapshotDiscord() {
+      let ok = false;
+      try {
+        const channels = await discoverChannels({ strict: true });
+        ok = true;
         for (const ch of channels) {
           try {
             const r = await get(`/channels/${ch.id}/messages?limit=100`);
-            const msgs = Array.isArray(r.json) ? r.json : [];
+            if (r.status >= 400 || !Array.isArray(r.json)) throw new Error(`HTTP ${r.status}`);
+            const msgs = r.json;
             let max = null;
             for (const m of msgs) {
               const id = m && m.id ? String(m.id) : null;
               if (id && /^\d+$/.test(id) && (max === null || BigInt(id) > BigInt(max))) max = id;
             }
             if (max) setRoomCursor(key, ch.id, max);
-          } catch { /* best-effort */ }
+          } catch (e) {
+            ok = false; // salon illisible : « maintenant » inconnu pour ce salon → snapshot échoué
+            logger.warn('gateway discord: snapshot du salon', ch.id, 'impossible:', String((e && e.message) || e).slice(0, 100));
+          }
         }
+      } catch (e) {
+        logger.warn('gateway discord: snapshot initial impossible (découverte des salons):', String((e && e.message) || e).slice(0, 120));
+      }
+      if (ok) {
         state().initialized = true;
         store.persist();
-      },
+      } else {
+        // fail-closed (p3c/B11) : initialized reste false, nouvel essai au prochain tick
+        logger.warn('gateway discord: snapshot initial ÉCHOUÉ — initialized reste false (fail-closed), nouvel essai au prochain tick ; aucun historique traité comme nouveau');
+      }
+    }
+
+    return {
+      key,
+      configured,
+      textMax: DC_TEXT_MAX,
+      validateRoomId: (id) => RE_DC_ROOM_ID.test(id),
+      cursor: () => state().lastMessageId,
+      status: () => ({ configured, enabled: state().enabled, initialized: state().initialized, polling: configured && state().enabled, chats: mappedChats(key).length, lastMessageId: state().lastMessageId }),
+      snapshot: () => snapshotDiscord(),
       async pollOnce(onIncoming) {
+        // F11(c) + p3c — plateforme jamais initialisée (boot avec enabled, ou snapshot initial
+        // échoué) : ce poll tente le snapshot à « maintenant » et ne traite AUCUN historique
+        // comme nouveau ; si le snapshot échoue, initialized reste false et le tick suivant retente
+        if (!state().initialized) { await snapshotDiscord(); return; }
         try {
           if (!botId) {
             const me = await get('/users/@me');
@@ -949,7 +1057,9 @@ export function register(ctx) {
     const get = (p) => httpJson(`${base}${p}`, { headers: auth });
     const post = (p, payload) => httpJson(`${base}${p}`, { method: 'POST', headers: auth, body: payload });
 
-    async function discoverChannels() {
+    // strict:true (snapshot initial) → une erreur réseau de la découverte PROPAGE (snapshot
+    // fail-closed) ; sinon (pollOnce) best-effort comme avant
+    async function discoverChannels({ strict = false } = {}) {
       const envList = String(process.env.VIBECODEWEB_SLACK_CHANNELS || '').split(',').map((s) => s.trim()).filter(Boolean);
       if (envList.length) return envList.map((id) => ({ id, name: id }));
       const now = Date.now();
@@ -962,10 +1072,48 @@ export function register(ctx) {
           if (c && c.id && c.is_member !== false) out.push({ id: String(c.id), name: c.name || c.id });
         }
       } catch (e) {
+        if (strict) throw e;
         logger.warn('gateway slack: découverte des salons impossible:', String((e && e.message) || e).slice(0, 120));
       }
       channelCache = { at: now, channels: out };
       return out;
+    }
+
+    // F11(c) + p3c fail-closed — snapshot à la première activation : curseur de CHAQUE salon =
+    // dernier ts présent à ce moment (l'historique des 200 derniers messages n'est PAS traité
+    // comme nouveau). initialized = true UNIQUEMENT si la découverte ET la lecture de chaque
+    // salon ont RÉUSSI ; sinon initialized reste false et le prochain pollOnce retente.
+    async function snapshotSlack() {
+      let ok = false;
+      try {
+        const channels = await discoverChannels({ strict: true });
+        ok = true;
+        for (const ch of channels) {
+          try {
+            const r = await get(`/conversations.history?channel=${encodeURIComponent(ch.id)}&limit=200`);
+            if (r.status >= 400 || !r.json || r.json.ok !== true || !Array.isArray(r.json.messages)) throw new Error(`HTTP ${r.status}`);
+            const msgs = r.json.messages;
+            let max = null;
+            for (const m of msgs) {
+              const ts = m && m.ts ? String(m.ts) : null;
+              if (ts && (max === null || ts > max)) max = ts;
+            }
+            if (max) setRoomCursor(key, ch.id, max);
+          } catch (e) {
+            ok = false; // salon illisible : « maintenant » inconnu pour ce salon → snapshot échoué
+            logger.warn('gateway slack: snapshot du salon', ch.id, 'impossible:', String((e && e.message) || e).slice(0, 100));
+          }
+        }
+      } catch (e) {
+        logger.warn('gateway slack: snapshot initial impossible (découverte des salons):', String((e && e.message) || e).slice(0, 120));
+      }
+      if (ok) {
+        state().initialized = true;
+        store.persist();
+      } else {
+        // fail-closed (p3c/B11) : initialized reste false, nouvel essai au prochain tick
+        logger.warn('gateway slack: snapshot initial ÉCHOUÉ — initialized reste false (fail-closed), nouvel essai au prochain tick ; aucun historique traité comme nouveau');
+      }
     }
 
     return {
@@ -974,27 +1122,13 @@ export function register(ctx) {
       textMax: 4000,
       validateRoomId: (id) => /^[A-Za-z0-9]{1,24}$/.test(id), // ids Slack C…/G…/D…
       cursor: () => state().lastTs,
-      status: () => ({ configured, enabled: state().enabled, polling: configured && state().enabled, chats: mappedChats(key).length, lastTs: state().lastTs }),
-      // F11(c) — snapshot à la première activation : curseur de CHAQUE salon = dernier ts présent
-      // à ce moment ; l'historique des 200 derniers messages n'est PAS traité comme nouveau
-      async snapshot() {
-        const channels = await discoverChannels();
-        for (const ch of channels) {
-          try {
-            const r = await get(`/conversations.history?channel=${encodeURIComponent(ch.id)}&limit=200`);
-            const msgs = r.json && Array.isArray(r.json.messages) ? r.json.messages : [];
-            let max = null;
-            for (const m of msgs) {
-              const ts = m && m.ts ? String(m.ts) : null;
-              if (ts && (max === null || ts > max)) max = ts;
-            }
-            if (max) setRoomCursor(key, ch.id, max);
-          } catch { /* best-effort */ }
-        }
-        state().initialized = true;
-        store.persist();
-      },
+      status: () => ({ configured, enabled: state().enabled, initialized: state().initialized, polling: configured && state().enabled, chats: mappedChats(key).length, lastTs: state().lastTs }),
+      snapshot: () => snapshotSlack(),
       async pollOnce(onIncoming) {
+        // F11(c) + p3c — plateforme jamais initialisée (boot avec enabled, ou snapshot initial
+        // échoué) : ce poll tente le snapshot à « maintenant » et ne traite AUCUN historique
+        // comme nouveau ; si le snapshot échoue, initialized reste false et le tick suivant retente
+        if (!state().initialized) { await snapshotSlack(); return; }
         try {
           if (!botUserId) {
             const t = await post('/auth.test', {});
@@ -1017,6 +1151,11 @@ export function register(ctx) {
           for (const m of msgs.slice().reverse()) { // du plus ancien au plus récent
             const ts = m && m.ts ? String(m.ts) : null;
             if (!ts) continue;
+            // p3c — l'API Slack conversations.history?oldest= est INCLUSIVE : le message avec
+            // ts === oldest a DÉJÀ été traité → on le saute (avant setRoomCursor ET avant
+            // onIncoming). Sans ce guard, ce message est re-traité à CHAQUE poll → boucle
+            // infinie de runs (le guard d'avance du curseur ci-dessous ne protège que le curseur).
+            if (oldest !== null && !(ts > oldest)) continue;
             // ts Slack "1234567890.123456" : comparaison lexicographique sûre (partie entière de même longueur)
             if (oldest === null || ts > oldest) {
               setRoomCursor(key, ch.id, ts); // curseur du salon
@@ -1076,7 +1215,7 @@ export function register(ctx) {
       textMax: 4096,
       validateRoomId: (id) => RE_WA_ROOM.test(id), // wa_id, ou JID de groupe « …@g.us » (N5)
       cursor: () => null,
-      status: () => ({ configured, enabled: state().enabled, polling: false, webhook: configured, chats: mappedChats(key).length }),
+      status: () => ({ configured, enabled: state().enabled, initialized: state().initialized, polling: false, webhook: configured, chats: mappedChats(key).length }),
       async pollOnce() { /* WhatsApp ne se poll pas : messages entrants = webhook */ },
       // F11(c) — pas de polling webhook : rien à snapshoter, on marque juste la plateforme initialisée
       async snapshot() {
@@ -1143,6 +1282,8 @@ export function register(ctx) {
               const isPrivate = !String(roomId).includes('@g.us');
               out.push({
                 msgId: m.id != null ? String(m.id) : null, // F11(d) — id du message (dédup)
+                // p3c — sans id, hash canonique du payload brut du message (dédup fail-closed)
+                fallbackHash: m.id != null ? null : fallbackSeenHash(m),
                 inc: { roomId, text: text.slice(0, MAX_IN_TEXT), label: nameOf(roomId), attachments, isPrivate, userId: roomId },
               });
             }
@@ -1346,6 +1487,12 @@ export function register(ctx) {
     if (profile) {
       const ctxDir = path.join(ctx.config.homeDir, 'profiles', profile, 'context');
       try {
+        // p3c — pré-check LEXICAL contre allowedDirs (realpath du parent existant) AVANT le
+        // mkdirSync : hors zone → on ne crée RIEN (pas de dossier hors allowedDirs, même via un
+        // composant symlinké) → warn + repli sur homeDir
+        if (!lexicalWorkdirAllowed(ctx, ctxDir)) {
+          throw new HttpError(400, 'bad_request', 'workdir hors des racines autorisées (pré-check lexical avant création)');
+        }
         fs.mkdirSync(ctxDir, { recursive: true });
         workdir = validateWorkdir(ctx, ctxDir); // realpath + allowedDirs
       } catch (e) {
@@ -1853,8 +2000,9 @@ export function register(ctx) {
         await pf.snapshot();
       } catch (e) {
         logger.warn(`gateway ${pf.key}: snapshot initial des curseurs impossible:`, String((e && e.message) || e).slice(0, 120));
-        store.data[pf.key].initialized = true; // fail-open : le poll suivant traitera normalement
-        store.persist();
+        // p3c fail-closed (B11) : on ne marque PAS initialized=true en cas d'échec — il reste
+        // false, le prochain pollOnce retente le snapshot (guard) et AUCUN historique n'est
+        // traité comme nouveau entre-temps
       }
     }
     store.persist();
@@ -1954,7 +2102,11 @@ export function register(ctx) {
     if (!pf.validateRoomId(chatId)) throw new HttpError(400, 'bad_request', 'chatId invalide');
     const text = typeof body.text === 'string' ? body.text : '';
     if (!text.trim() || text.length > pf.textMax) throw new HttpError(400, 'bad_request', `text requis (1..${pf.textMax} car.)`);
-    await pf.sendReply(chatId, text);
+    // p3c — S1d : plus d'appel direct à pf.sendReply (qui bypassait le gate de livraison
+    // pairing/ACL) : on passe par deliverySend (isRoomAllowed H2 + isApproved si pairing actif +
+    // userGateDenies) — si le gate refuse → 403 delivery_gate et AUCUN envoi côté plateforme
+    const ok = await deliverySend(pf, chatId, text, undefined);
+    if (!ok) throw new HttpError(403, 'delivery_gate', 'livraison refusée par le gate (pairing/ACL)');
     auditCall(ctx, c.ip, 'gateway.send', `${pf.key}:${chatId}`, `len:${text.length}`); // jamais le contenu
     sendJson(c.res, 200, { ok: true });
   }));
@@ -2214,11 +2366,14 @@ export function register(ctx) {
     const accepted = [];
     let dup = 0;
     for (const item of extracted) {
-      if (item.msgId) {
-        const k = `whatsapp:${item.msgId}`;
-        if (waSeen.has(k)) { dup++; continue; } // déjà traité → ignoré (200 quand même)
-        waSeen.mark(k);
-      }
+      // p3c — fail-closed : la clé de dédup est TOUJOURS dérivée — message.id si présent,
+      // sinon sha256 du payload brut canonique de l'item (« whatsapp:sha256:<hex> ») ; sans
+      // aucune des deux → le message est ignoré (compté dup), jamais traité deux fois ni
+      // jamais traité sans clé stable.
+      const k = item.msgId ? `whatsapp:${item.msgId}` : (item.fallbackHash ? `whatsapp:sha256:${item.fallbackHash}` : null);
+      if (!k) { dup++; continue; } // fail-closed : aucune clé stable → ignoré
+      if (waSeen.has(k)) { dup++; continue; } // déjà traité → ignoré (200 quand même)
+      waSeen.mark(k);
       accepted.push(item.inc);
     }
     if (dup > 0) auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:post', `duplicates:${dup}`); // jamais d'id ni contenu
@@ -2275,4 +2430,26 @@ export function register(ctx) {
   // B2 §48.2 — runtime exposé à l'export de module sendToPlatform (B3 l'importe en lecture seule)
   // S1d — deliverySend/deliveryGateDenies exposés pour le re-check du gate de livraison
   gatewayRuntime = { ctx, platforms, store, pairing, deliverySend, deliveryGateDenies };
+
+  // p3c — contrat inter-agents (restore de backup, agent p3c-backup) : recharge EN MÉMOIRE
+  // store.data depuis data/gateway.json et pairing.data depuis data/pairing.json, SANS persist()
+  // (le disque reste maître : aucune réécriture). Mutations IN PLACE pour que toutes les
+  // closures (gate, pollers, gatewayRuntime) voient immédiatement le nouvel état.
+  // Note : pairing.reload() (createPairingStore) réassigne sa variable closure sans mettre à jour
+  // la propriété `data` — on recharge donc ici via normalizePairingState + mutation in place.
+  ctx.gatewayReloadFromDisk = () => {
+    const gwOk = store.reload();
+    let pairingOk = false;
+    try {
+      const raw = JSON.parse(fs.readFileSync(pairing.file, 'utf8'));
+      const fresh = normalizePairingState(raw);
+      for (const k of Object.keys(pairing.data)) delete pairing.data[k];
+      Object.assign(pairing.data, fresh);
+      pairingOk = true;
+    } catch {
+      // pairing.json absent/illisible : l'état courant est conservé (fail-closed doux)
+    }
+    logger.info(`gateway: reload depuis le disque (sans persist) — gateway.json ${gwOk ? 'rechargé' : 'inchangé (illisible/absent)'}, pairing.json ${pairingOk ? 'rechargé' : 'inchangé (illisible/absent)'}`);
+    return { gateway: gwOk, pairing: pairingOk };
+  };
 }
