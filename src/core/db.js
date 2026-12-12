@@ -8,8 +8,11 @@
 //   migrations, et retourne { db, path, prepare, tx, close, userVersion }.
 // - Migrations versionnées : MIGRATIONS[i] amène la base de la version i à i+1, dans UNE
 //   transaction, via PRAGMA user_version (transactionnel : un ROLLBACK restaure la version).
+//   P2.2c : user_version est RELU DANS la transaction BEGIN IMMEDIATE (pas avant) → deux
+//   ouvertures concurrentes ne peuvent pas appliquer la même migration (la 2e skippe).
 //   Idempotent : une base à jour ne rejoue rien. Une base « du futur » (user_version >
-//   MIGRATIONS.length) → throw explicite (jamais de migration descendante silencieuse).
+//   MIGRATIONS.length, re-vérifié dans la tx) → throw explicite (jamais de migration
+//   descendante silencieuse).
 // - tx(fn) : BEGIN IMMEDIATE / COMMIT / ROLLBACK avec retry sur SQLITE_BUSY ; une tx imbriquée
 //   est aplatie dans la transaction courante (pas de BEGIN dans un BEGIN) ; fn doit être
 //   SYNCHRONE (une promesse retournée → ROLLBACK + throw) ; _inTx n'est remis à false que
@@ -211,27 +214,37 @@ export const MIGRATIONS = [
 
 // Applique les migrations manquantes sur une DatabaseSync nue (exporté pour les tests).
 // Retourne la version atteinte. Idempotent.
+// P2.2c — la version est relue DANS la transaction BEGIN IMMEDIATE (jamais avant) : deux
+// connexions concurrentes sur la même base ne peuvent pas appliquer la même migration —
+// la seconde, une fois son BEGIN IMMEDIATE acquis (elle attend le COMMIT de la première grâce
+// au busy_timeout posé avant migrate()), relit un user_version déjà monté et ne fait rien
+// (skip sans erreur). Le contrôle « base du futur » est lui aussi fait DANS la transaction :
+// user_version > MIGRATIONS.length → throw explicite (jamais de migration descendante
+// silencieuse), avec ROLLBACK de la tx de relecture.
 export function migrate(db) {
-  let version = Number(db.prepare('PRAGMA user_version').get().user_version) || 0;
-  // P2.2b — base « du futur » : user_version > MIGRATIONS.length = base écrite par une version
-  // PLUS RÉCENTE du code → throw explicite (jamais de migration descendante silencieuse).
-  if (version > MIGRATIONS.length) {
-    throw new Error(`db: user_version=${version} > ${MIGRATIONS.length} — base écrite par une version FUTURE du code, migration descendante impossible (mettez à jour Skiron avant d'ouvrir cette base)`);
-  }
-  while (version < MIGRATIONS.length) {
-    const next = version + 1;
+  for (;;) {
     db.exec('BEGIN IMMEDIATE');
     try {
+      // relecture DANS la tx (BEGIN IMMEDIATE = verrou d'écriture acquis → lecture de
+      // l'état commité le plus récent, à l'abri d'une migration concurrente)
+      const version = Number(db.prepare('PRAGMA user_version').get().user_version) || 0;
+      // base « du futur » : user_version > MIGRATIONS.length = base écrite par une version
+      // PLUS RÉCENTE du code → throw explicite (vérifié DANS la tx, pas avant)
+      if (version > MIGRATIONS.length) {
+        throw new Error(`db: user_version=${version} > ${MIGRATIONS.length} — base écrite par une version FUTURE du code, migration descendante impossible (mettez à jour Skiron avant d'ouvrir cette base)`);
+      }
+      if (version >= MIGRATIONS.length) {
+        db.exec('COMMIT'); // rien à migrer : la tx n'a servi qu'à relire la version en exclusion d'écriture
+        return version;
+      }
       MIGRATIONS[version](db);
-      db.prepare(`PRAGMA user_version = ${next}`).run(); // transactionnel
+      db.prepare(`PRAGMA user_version = ${version + 1}`).run(); // transactionnel
       db.exec('COMMIT');
     } catch (err) {
       try { db.exec('ROLLBACK'); } catch { /* base déjà cohérente, on propage */ }
       throw err;
     }
-    version = next;
   }
-  return version;
 }
 
 /* ==================== openStateDb ==================== */

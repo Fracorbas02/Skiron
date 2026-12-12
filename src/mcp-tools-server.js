@@ -230,10 +230,17 @@ function runSource() {
  * Compat vieux déploiement : si state.db est ABSENT au boot → fallback LECTURE SEULE sur
  * data/sessions.json (warning sur stderr) ; le pont ne CRÉE PAS state.db dans ce cas (une base
  * vide écraserait la vue sur le JSON) et n'écrit JAMAIS de JSON (un fork en fallback → isError
- * explicite). */
+ * explicite).
+ * P2.2c — fail-closed : si state.db EXISTE mais que openStateDb échoue (base corrompue,
+ * user_version futur, verrou…) → mode « db-error » : AUCUN fallback sur sessions.json (qui
+ * serait une vue parallèle/périmée de la base) — lectures ET écritures renvoient isError avec
+ * le message d'erreur. Tant que le mode n'est pas 'db' et que le fichier existe, on RÉESSAIE
+ * d'ouvrir state.db à chaque appel (existsSync pas cher) : ex. pont booté avant la création de
+ * la base, puis la base apparaît (démarrage du serveur) → l'appel suivant passe en mode 'db'. */
 const STATE_DB_PATH = path.join(DATA_DIR, 'state.db'); // = STATE_DB_FILE de core/db.js
 let STATE_DB = null;    // handle openStateDb (mode 'db') ou null
-let SESSIONS_MODE = ''; // '' = non initialisé | 'db' | 'json-fallback'
+let SESSIONS_MODE = ''; // '' = non initialisé | 'db' | 'json-fallback' | 'db-error' (P2.2c, fail-closed)
+let DB_ERROR_MSG = '';  // P2.2c — message d'erreur de openStateDb en mode 'db-error'
 let _initP = null;      // promesse d'init en vol (initSessionsStore idempotente)
 let _dbModuleP = null;  // cache du import dynamique de core/db.js
 
@@ -254,30 +261,56 @@ async function doInitSessionsStore() {
       const { openStateDb } = await dbModule();
       STATE_DB = openStateDb(DATA_DIR);
       SESSIONS_MODE = 'db';
+      DB_ERROR_MSG = '';
       log(`state.db présent → ouvert (${STATE_DB_PATH}) : sessions lues/écrites en base, WAL multi-process (P2.9)`);
       return;
     } catch (e) {
-      log(`openStateDb a échoué (${String((e && e.message) || e).slice(0, 160)}) → fallback lecture seule sur sessions.json (P2.9)`);
+      // P2.2c — fail-closed : state.db EXISTE mais openStateDb a échoué (corrompu, user_version
+      // futur…) → PAS de fallback sur sessions.json (vue parallèle/périmée interdite) → mode
+      // 'db-error' : lectures/écritures → isError explicite (voir dbErrorResult). Le prochain
+      // appel réessaiera d'ouvrir la base (tant que mode !== 'db' et que le fichier existe).
       STATE_DB = null;
+      SESSIONS_MODE = 'db-error';
+      DB_ERROR_MSG = String((e && e.message) || e);
+      log(`state.db PRÉSENT mais openStateDb a échoué (${DB_ERROR_MSG.slice(0, 160)}) → mode db-error FAIL-CLOSED, aucun fallback sur sessions.json (P2.2c)`);
+      return;
     }
-  } else {
-    log('state.db ABSENT (vieux déploiement) → fallback LECTURE SEULE sur sessions.json, aucune écriture JSON (P2.9)');
   }
+  // state.db ABSENT (vieux déploiement) → fallback LECTURE SEULE sur sessions.json
+  STATE_DB = null;
   SESSIONS_MODE = 'json-fallback';
+  log('state.db ABSENT (vieux déploiement) → fallback LECTURE SEULE sur sessions.json, aucune écriture JSON (P2.9)');
 }
 
-// Init idempotente (promesse partagée si une init est déjà en vol). Résolue quand
-// SESSIONS_MODE est posé ('db' ou 'json-fallback').
+// Init idempotente (promesse partagée si une init est déjà en vol).
+// - mode 'db' → résolu immédiatement (terminal).
+// - mode 'json-fallback' tant que state.db reste ABSENT → résolu (terminal, existsSync pas cher).
+// - sinon ('' non initialisé, 'db-error', ou 'json-fallback' avec state.db apparu entre-temps)
+//   → (ré)init : on réessaie d'ouvrir state.db à CHAQUE appel tant que mode !== 'db' et que le
+//   fichier existe (P2.2c) — ex. base créée/réparée après le boot du pont.
 function initSessionsStore() {
-  if (SESSIONS_MODE) return Promise.resolve();
+  if (SESSIONS_MODE === 'db') return Promise.resolve();
+  if (SESSIONS_MODE === 'json-fallback' && !fs.existsSync(STATE_DB_PATH)) return Promise.resolve();
   if (!_initP) {
-    _initP = doInitSessionsStore().catch((e) => {
-      log(`initSessionsStore a échoué (${String((e && e.message) || e).slice(0, 160)}) → fallback lecture seule sur sessions.json (P2.9)`);
-      STATE_DB = null;
-      SESSIONS_MODE = 'json-fallback';
-    });
+    _initP = doInitSessionsStore()
+      .catch((e) => {
+        STATE_DB = null;
+        SESSIONS_MODE = 'db-error';
+        DB_ERROR_MSG = String((e && e.message) || e);
+        log(`initSessionsStore a échoué (${DB_ERROR_MSG.slice(0, 160)}) → mode db-error FAIL-CLOSED, aucun fallback sur sessions.json (P2.2c)`);
+      })
+      .finally(() => { _initP = null; }); // init en vol partagée ; l'appel suivant retente si le mode n'est toujours pas 'db'
   }
   return _initP;
+}
+
+// P2.2c — résultat fail-closed des outils sessions quand state.db existe mais n'a pas pu être
+// ouvert : isError avec le message d'erreur, JAMAIS de lecture de secours sur sessions.json.
+function dbErrorResult(tool) {
+  return {
+    isError: true,
+    text: `${tool} indisponible : data/state.db existe mais n'a pas pu être ouvert (${String(DB_ERROR_MSG).slice(0, 200)}) — lecture de secours sur sessions.json INTERDITE (fail-closed, P2.2c) ; réparez la base ou laissez le serveur la recréer, puis re-essayez`,
+  };
 }
 
 function closeSessionsStore() {
@@ -298,6 +331,10 @@ async function listSessionMetas() {
   if (SESSIONS_MODE === 'db') {
     return STATE_DB.prepare('SELECT id, gateway, source, cron_job_id AS cronJobId FROM sessions').all();
   }
+  // P2.2c — mode 'db-error' (state.db existe mais illisible) → ensemble VIDE (fail-closed :
+  // aucune session scoping depuis une vue JSON périmée) ; les outils sessions rendront de
+  // toute façon isError via dbErrorResult.
+  if (SESSIONS_MODE === 'db-error') return [];
   try { return loadSessionsJson(); } catch { return []; }
 }
 
@@ -483,6 +520,9 @@ async function nativeSessionsSearch(args) {
   const q = String((args && args.q) || '').trim().toLowerCase();
   if (!q || q.length < 2) return { isError: true, text: 'paramètre q requis (>= 2 caractères)' };
   await initSessionsStore();
+  // P2.2c — fail-closed : state.db existe mais n'a pas pu être ouvert → isError, JAMAIS de
+  // lecture de secours sur sessions.json
+  if (SESSIONS_MODE === 'db-error') return dbErrorResult('vcw_sessions_search');
   // F6 (S6) — en contexte de run non-web, la recherche est restreinte aux sessions autorisées
   // (même room gateway, même job cron, ou même source) ; null = accès complet (web / hors run)
   const allowed = await allowedSessionIds();
@@ -1119,6 +1159,9 @@ async function nativeSessionRead(args) {
   if (!Number.isInteger(maxEntries) || maxEntries < 1) maxEntries = 50;
   if (maxEntries > 500) maxEntries = 500;
   await initSessionsStore();
+  // P2.2c — fail-closed : state.db existe mais n'a pas pu être ouvert → isError, JAMAIS de
+  // lecture de secours sur sessions.json
+  if (SESSIONS_MODE === 'db-error') return dbErrorResult('vcw_sessions_read');
   // F6 (S6) — en contexte de run non-web, une session hors du périmètre (autre room / autre job /
   // autre source) est refusée explicitement
   const allowed = await allowedSessionIds();
@@ -1187,6 +1230,9 @@ async function nativeSessionFork(args) {
   if (!Number.isInteger(maxEntries) || maxEntries < 0) maxEntries = 5000;
   if (maxEntries > 5000) maxEntries = 5000;
   await initSessionsStore();
+  // P2.2c — fail-closed : state.db existe mais n'a pas pu être ouvert → isError (écriture comme
+  // lecture), JAMAIS de repli sur sessions.json
+  if (SESSIONS_MODE === 'db-error') return dbErrorResult('vcw_sessions_fork');
   // F6 (S6b) — même garde que vcw_sessions_read (allowedSessionIds) : en contexte de run non-web,
   // forker une session hors du périmètre (autre room / autre job / autre source) est refusé
   // explicitement avant toute écriture

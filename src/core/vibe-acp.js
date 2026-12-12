@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { sanitizedChildEnv } from './config.js';
 import { assertWorkdir, RE_ID } from './paths.js';
+import { saveSessionMeta } from './store.js'; // P2.2c — saves meta-only (aucun resync d'entries ; store.js n'importe pas vibe-acp, aucun cycle)
 import { parseToml } from '../features/mcp.js'; // parseur TOML du kit (même import que vibeconfig.js, aucun cycle)
 import { resolveSessionRunOptions, APPROVAL_POLICIES } from './runopts.js'; // addendum v9 §48.5 (B5) — options de run façon Hermes (module pur) ; APPROVAL_POLICIES = whitelist des policies connues (F2b)
 import { readProfileSoul } from '../features/profiles.js'; // §48.5 — SOUL du profil de l'agent (lecture seule ; aucun cycle : profiles.js n'importe que mcp.js → core/config.js)
@@ -623,7 +624,11 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
     runs.set(runId, run);
     session.activeRunId = runId;
     session.updatedAt = new Date().toISOString();
-    store.saveSession(session);
+    // P2.2c — save META-ONLY (activeRunId/updatedAt, sans la clé entries) : l'objet canonique
+    // porte le transcript en mémoire, un saveSession(session) ferait un resync complet O(n)
+    // (DELETE FROM entries + réinsert) au démarrage de chaque run. Les entries passent par
+    // upsertEntry (pushEntry/flush), jamais par un resync.
+    saveSessionMeta(store, session);
 
     // entrée user persistée + diffusée (le prompt ACP n'émet pas de user_message_chunk)
     // v9 vision — images jointes annotées (métadonnées seulement, jamais le base64)

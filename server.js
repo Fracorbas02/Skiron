@@ -9,7 +9,7 @@ import { loadConfig } from './src/core/config.js';
 import { createLogger } from './src/core/logger.js';
 import { createAuth } from './src/core/auth.js';
 import { createApp, sendJson, httpError } from './src/core/httpd.js';
-import { createStore, migrateSessionsJson } from './src/core/store.js'; // P2.5/P2.7 — store hybride + migration douce
+import { createStore, migrateSessionsJson, saveSessionMeta } from './src/core/store.js'; // P2.5/P2.7 — store hybride + migration douce ; P2.2c — saveSessionMeta (saves meta-only, aucun resync d'entries)
 // P2.5 — db.js importe STATISTIQUEMENT node:sqlite : import dynamique APRÈS le garde-fou ci-dessous,
 // sinon un Node sans sqlite mourrait sur l'import statique avant le message clair du garde-fou.
 import { sanitizeV9 } from './src/core/runopts.js'; // addendum v9 §48.5 — normalisation de settings.v9 (GET/PUT /api/settings)
@@ -109,7 +109,7 @@ for (const s of store.listSessions()) {
   if (s && s.activeRunId) {
     s.activeRunId = null;
     s.updatedAt = new Date().toISOString();
-    store.saveSession(s);
+    saveSessionMeta(store, s); // P2.2c — meta-only (listSessions ne renvoie pas les entries, saveSessionMeta rend l'invariant explicite)
     ghostRuns++;
   }
 }
@@ -694,7 +694,7 @@ api('PATCH', '/api/sessions/:id', ({ res, params, body, ip }) => {
   }
   if (changed) {
     s.updatedAt = new Date().toISOString();
-    store.saveSession(s);
+    saveSessionMeta(store, s); // P2.2c — meta-only (title/pinned/updatedAt) : pas de resync complet des entries
     audit(ip, 'session.update', s.id, 'updated');
   }
   sendJson(res, 200, { session: s });
@@ -761,7 +761,7 @@ api('POST', '/api/sessions/:id/messages', async ({ res, params, body, ip }) => {
     s.title = text.trim().slice(0, 60);
     s.titleAuto = true;
     s.updatedAt = new Date().toISOString();
-    store.saveSession(s);
+    saveSessionMeta(store, s); // P2.2c — meta-only (titre auto) : pas de resync complet des entries
   }
   // addendum v3 §12.4 — dispatch selon le kind de la session
   const isMistral = s.kind === 'mistral';
@@ -806,7 +806,10 @@ api('POST', '/api/sessions/:id/messages', async ({ res, params, body, ip }) => {
     const lastUser = [...(s.entries || [])].reverse().find((e) => e && (e.role === 'user' || e.type === 'user' || e.type === 'user_message'));
     if (lastUser && !Array.isArray(lastUser.images)) {
       lastUser.images = meta;
-      store.saveSession(s);
+      // P2.2c — l'annotation (métadonnées d'images) de l'entrée user est persistée par
+      // upsertEntry (update in place, seq conservé), PAS par saveSession(s) qui resync
+      // tout le transcript (DELETE FROM entries + réinsert O(n))
+      store.upsertEntry(s.id, lastUser, { runId });
     }
   }
   audit(ip, 'message.send', s.id, `accepted:${runId}` + (images.length ? `+${images.length}img` : ''));

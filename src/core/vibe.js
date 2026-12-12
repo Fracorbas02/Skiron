@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { sanitizedChildEnv } from './config.js';
 import { assertWorkdir, RE_ID } from './paths.js';
+import { saveSessionMeta } from './store.js'; // P2.2c — saves meta-only (aucun resync d'entries ; store.js n'importe pas vibe, aucun cycle)
 import { createAcpBridge, applySkillsPrefix, runContextEnv } from './vibe-acp.js'; // §16.1.3 — skills préchargées + F6 : contexte du run (env VCW_RUN_*) posé au spawn (helper partagé, aucun cycle : vibe-acp n'importe pas vibe)
 import { resolveSessionRunOptions } from './runopts.js'; // addendum v9 §48.5 (B5) — options de run façon Hermes (module pur)
 import { readProfileSoul } from '../features/profiles.js'; // §48.5 — SOUL du profil de l'agent (lecture seule ; aucun cycle : profiles.js n'importe que mcp.js → core/config.js)
@@ -196,7 +197,9 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
     runs.set(runId, run);
     session.activeRunId = runId;
     session.updatedAt = new Date().toISOString();
-    store.saveSession(session);
+    // P2.2c — save META-ONLY (activeRunId/updatedAt, sans la clé entries) : pas de resync
+    // complet O(n) des entries au démarrage du run (les lignes NDJSON passent par upsertEntry)
+    saveSessionMeta(store, session);
 
     // §48.5 — toolsets par source : appliqués seulement si `vibe --help` expose --enabled-tools
     const toolsFlag = runOpts.toolGlobs.length > 0 ? await enabledToolsFlagSupported() : false;

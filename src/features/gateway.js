@@ -136,6 +136,7 @@ import crypto, { randomUUID } from 'node:crypto';
 import { isBlockedIp, safeLookup } from '../core/netguard.js'; // CWE-918 — même denylist que le pont MCP
 import { HttpError, RE_ID, wrap, auditCall, sendJson, dataDir } from './mcp.js';
 import { entryText, entryRole } from '../core/search.js';
+import { saveSessionMeta } from '../core/store.js'; // P2.2c — helper meta-only partagé (store.js n'importe pas gateway, aucun cycle)
 import {
   PAIRING_PLATFORMS,
   RE_PAIRING_CODE,
@@ -460,14 +461,11 @@ function lastAssistantText(store, sessionId, maxLen) {
   return scan(typeof store.getEntries === 'function' ? store.getEntries(sessionId) : []);
 }
 
-// P2.10 — persiste les métadonnées d'une session SANS resynchroniser les entries : saveSession
-// ne resync les entries que si `entries` est un tableau — on le retire donc explicitement (l'objet
-// vient de getSession et porte le transcript en mémoire ; un resync écraserait les ajouts
-// concurrents faits via appendEntry/upsertEntry).
-function saveSessionMeta(store, session) {
-  const { entries, ...meta } = session && typeof session === 'object' && !Array.isArray(session) ? session : {};
-  store.saveSession(meta);
-}
+// P2.10/P2.2c — persiste les métadonnées d'une session SANS resynchroniser les entries :
+// saveSessionMeta (exporté par core/store.js, P2.2c) appelle saveSession avec un objet sans la
+// clé entries — saveSession ne resync les entries que si `entries` est un tableau. L'objet vient
+// de getSession et porte le transcript en mémoire ; un resync écraserait les ajouts concurrents
+// faits via appendEntry/upsertEntry.
 
 /* ================= register ================= */
 
@@ -1287,10 +1285,13 @@ export function register(ctx) {
           break;
         }
         const active = ctx.vibe.hasActiveRun(session);
-        // P2.10 — compte des entrées lu via le store (getEntries), pas via session.entries
-        const nEntries = typeof ctx.store.getEntries === 'function'
-          ? ctx.store.getEntries(session.id).length
-          : (session.entries || []).length;
+        // P2.2c — compte des entrées via COUNT(*) en base (store.countEntries), JAMAIS
+        // getEntries(session.id).length qui chargerait tout le transcript en mémoire (O(n))
+        const nEntries = typeof ctx.store.countEntries === 'function'
+          ? ctx.store.countEntries(session.id)
+          : typeof ctx.store.getEntries === 'function'
+            ? ctx.store.getEntries(session.id).length
+            : (session.entries || []).length;
         await reply(`Session « ${session.title || roomId} » — ${nEntries} entrée(s), run ${active ? 'EN COURS' : 'inactif'}.`);
         break;
       }

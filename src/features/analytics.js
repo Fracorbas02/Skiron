@@ -25,6 +25,9 @@ import { summarizeSessions, sessionStats, tailJsonLines, parseAuditLine, MAX_DAY
 
 // Whitelist stricte du paramètre `file` : seul audit.log est lisible via l'API (anti path traversal)
 const LOG_FILES = ['audit.log'];
+// P2.2c — plafond de lecture du transcript par session pour les agrégats (runs/tokens) :
+// getEntries avec limit (les 5 000 dernières entrées), JAMAIS le transcript complet en mémoire.
+const ANALYTICS_ENTRIES_CAP = 5000;
 const DEFAULT_LOG_LIMIT = 200;
 const MAX_LOG_LIMIT = 500;
 const DEFAULT_DAYS = 7;
@@ -57,12 +60,14 @@ export function register(ctx) {
     // P2.10b — listSessions() ne renvoie PAS les transcripts (mode db : state.db = source unique,
     // la clé `entries` est absente des métadonnées) → on recharge les entrées de chaque session
     // via store.getEntries(id) pour agréger runs/tokens depuis le transcript réel.
+    // P2.2c — lecture PLAFONNÉE : getEntries(id, { limit: 5000 }) (les 5 000 dernières entrées),
+    // jamais le transcript complet d'une grosse session en mémoire.
     const sessions = metas.map((m) => {
       if (!m || typeof m !== 'object') return m;
-      if (Array.isArray(m.entries)) return m; // déjà un transcript (mode JSON legacy)
       if (m.id != null && typeof store.getEntries === 'function') {
-        return { ...m, entries: store.getEntries(m.id) };
+        return { ...m, entries: store.getEntries(m.id, { limit: ANALYTICS_ENTRIES_CAP }) };
       }
+      if (Array.isArray(m.entries)) return { ...m, entries: m.entries.slice(-ANALYTICS_ENTRIES_CAP) }; // transcript déjà en mémoire (mode JSON legacy)
       return m;
     });
     sendJson(res, 200, summarizeSessions(sessions, { days }));
@@ -77,7 +82,12 @@ export function register(ctx) {
     }
     const s = typeof store.getSession === 'function' ? store.getSession(id) : null;
     if (!s) throw new HttpError(404, 'not_found', 'session inconnue');
-    const st = sessionStats(s);
+    // P2.2c — lecture PLAFONNÉE du transcript (getEntries + limit 5000), pas getSession qui
+    // chargerait toutes les entries en mémoire ; les stats portent sur les 5 000 dernières.
+    const entries = typeof store.getEntries === 'function'
+      ? store.getEntries(id, { limit: ANALYTICS_ENTRIES_CAP })
+      : (Array.isArray(s.entries) ? s.entries.slice(-ANALYTICS_ENTRIES_CAP) : []);
+    const st = sessionStats({ ...s, entries });
     // contrat §48.6 : uniquement les champs sûrs (jamais les entries ni le workdir)
     sendJson(res, 200, {
       session: {

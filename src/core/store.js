@@ -15,6 +15,12 @@
 // - saveSession(s)        → upsert des métadonnées + resync COMPLET des entries si (et seulement si)
 //                           `s.entries` est un tableau (compat : un objet meta-only venant de listSessions()
 //                           ne vide PAS les entrées). En mode db, une transaction unique.
+// - saveSessionMeta(store, s) (exporté, P2.2c) → saveSession d'un objet SANS la clé entries :
+//                           AUCUNE écriture sur la table entries (pas de DELETE FROM entries, pas de
+//                           resync O(n)). C'est le helper de TOUS les saves meta-only (démarrage des
+//                           runs vibe.js/vibe-acp.js, PATCH session, titre auto, images, gateway…).
+// - countEntries(id)      → COUNT(*) des entries d'une session (mode db : SELECT COUNT(*), jamais
+//                           getEntries().length qui chargerait tout le transcript — P2.2c).
 // - deleteSession(id)     → suppression + cascade des entries (ON DELETE CASCADE, FK ON)
 // - appendEntry(sessionId, entry, { runId })   → append (seq auto-incrémenté par session), retourne seq.
 //                                               UNIQUE(session_id, entry_id) : un entry.id déjà présent → erreur.
@@ -154,6 +160,19 @@ function entryRowArgs(sessionId, seq, entry, runId) {
 
 function parseEntryData(data) {
   try { return JSON.parse(data); } catch { return null; }
+}
+
+/* ==================== P2.2c — helpers partagés ==================== */
+
+// P2.2c — persiste les métadonnées d'une session SANS resynchroniser les entries :
+// saveSession ne resync les entries que si `entries` est un tableau — on retire donc la clé
+// (l'objet canonique de getSession porte le transcript en mémoire ; un resync complet ici
+// serait un DELETE FROM entries + réinsert O(n) à chaque save meta, et écraserait les ajouts
+// concurrents faits via appendEntry/upsertEntry). AUCUN resync complet d'entries hors
+// migration/import/restore (backup.js garde son resync volontaire).
+export function saveSessionMeta(store, session) {
+  const { entries, ...meta } = session && typeof session === 'object' && !Array.isArray(session) ? session : {};
+  store.saveSession(meta);
 }
 
 /* ==================== P2.7 — migration douce depuis data/sessions.json ==================== */
@@ -341,8 +360,11 @@ export function createStore(dataDir, loggerOrOpts = null, maybeOpts = null) {
   if (stateDb) {
     // Cache d'identité par process : getSession(id) renvoie TOUJOURS le même objet (avec son tableau
     // entries vivant), comme le mode JSON — les ponts (vibe.js/vibe-acp.js) mutent l'objet reçu puis
-    // resauvegardent via saveSession (resync complet) ; sans ce cache, les mutations en mémoire entre
-    // deux getSession seraient perdues. La base reste la source persistée (rechargée à la réouverture).
+    // resauvegardent via saveSession ; sans ce cache, les mutations en mémoire entre deux getSession
+    // seraient perdues. P2.2c : un saveSession META-ONLY (sans clé entries, voir saveSessionMeta)
+    // met à jour la meta de l'objet canonique EN PLACE (identité préservée, aucun resync d'entries) ;
+    // seul un saveSession AVEC entries (tableau) resync les entrées et remplace le canonique.
+    // La base reste la source persistée (rechargée à la réouverture).
     const sessionCache = new Map(); // id → objet session canonique (avec entries)
 
     function dbGetEntries(sessionId, { limit, beforeSeq } = {}) {
@@ -374,8 +396,25 @@ export function createStore(dataDir, loggerOrOpts = null, maybeOpts = null) {
           s.entries.forEach((e, i) => ins.run(...entryRowArgs(id, i + 1, e, null)));
         }
       });
-      if (Array.isArray(s.entries)) sessionCache.set(id, s); // l'objet sauvé devient le canonique
-      else sessionCache.delete(id); // meta-only : le prochain getSession recharge meta+entries depuis la base
+      if (Array.isArray(s.entries)) {
+        sessionCache.set(id, s); // l'objet sauvé (avec resync complet) devient le canonique
+      } else {
+        // P2.2c — meta-only : AUCUN resync d'entries (pas de DELETE FROM entries) ET identité du
+        // cache PRÉSERVÉE : getSession(id) doit continuer de renvoyer le MÊME objet (contrat du
+        // cache d'identité ci-dessus) — la meta de l'objet canonique est mise à jour en place, ses
+        // entries en mémoire sont conservées. Sans cela, les mutations faites par les ponts entre
+        // deux saves (ex. session.vibeSessionId reçu pendant le run) seraient perdues au prochain
+        // getSession (rechargé depuis la base sans ces mutations).
+        const c = sessionCache.get(id);
+        if (c && c !== s) {
+          const keepEntries = c.entries;
+          for (const k of Object.keys(c)) delete c[k];
+          Object.assign(c, s);
+          if (!Array.isArray(c.entries)) c.entries = keepEntries;
+        }
+        // c === s (l'objet sauvé EST le canonique, ex. PATCH) ou pas en cache : rien à faire,
+        // la base est à jour et le prochain getSession chargera meta+entries depuis la base
+      }
     }
 
     function dbGetSession(id) {
@@ -454,6 +493,10 @@ export function createStore(dataDir, loggerOrOpts = null, maybeOpts = null) {
       },
       getEntries: (sessionId, opts2) => dbGetEntries(sessionId, opts2),
       lastEntries(sessionId, n) { return dbGetEntries(sessionId, { limit: n }); },
+      // P2.2c — COUNT(*) en base, jamais getEntries().length (qui chargerait tout le transcript)
+      countEntries(sessionId) {
+        return Number(stateDb.prepare('SELECT COUNT(*) AS c FROM entries WHERE session_id = ?').get(String(sessionId)).c) || 0;
+      },
     };
   }
 
@@ -520,6 +563,11 @@ export function createStore(dataDir, loggerOrOpts = null, maybeOpts = null) {
       return arr;
     },
     lastEntries(sessionId, n) { return jsonApi.getEntries(sessionId, { limit: n }); },
+    // P2.2c — même API que le mode db (compte en mémoire ici, le JSON est déjà chargé)
+    countEntries(sessionId) {
+      const s = sessions.find((x) => x && x.id === sessionId);
+      return s && Array.isArray(s.entries) ? s.entries.length : 0;
+    },
   };
   return jsonApi;
 }
