@@ -3,14 +3,26 @@
 // Modèle de données (data/pairing.json, 0600, écriture atomique tmp+rename) :
 //   { migrated: bool,
 //     config: { allowAllUsers: bool, pairingRequired: bool, dmOnly: bool },
-//     pending:  { "<platform>:<chatId>": { id, platform, chatId, label, userId, firstSeenAt, code } },
+//     pending:  { "<platform>:<chatId>": { id, platform, chatId, label, userId, firstSeenAt,
+//                 expiresAt, attempts, locked, code } },
 //     approved: { "<platform>:<chatId>": { platform, chatId, label, approvedAt, by } } }
 //
 // - code = 6 caractères alphanumériques, affiché dans l'UI admin (GET /api/pairing), JAMAIS loggué/audité.
 // - Migration : au boot, si !migrated, tous les chats déjà connus de data/gateway.json
 //   (<platform>.chats) passent en approved (by: "migration") puis migrated:true — les rooms
 //   déjà mappées continuent de fonctionner sans ré-approbation.
-// - Barrière (gateApplies) : pairingRequired && !allowAllUsers && (dmOnly ? chat privé : tout chat).
+// - Barrière (gateApplies) — F1/S1 : pairingRequired && !allowAllUsers → **TOUS les chats**
+//   (DM, groupes Telegram, salons Discord, salons Slack). `dmOnly` ne change plus le périmètre
+//   du gate : dmOnly:true signifie « les groupes non approuvés sont REFUSÉS SILENCIEUSEMENT »
+//   (pas de réponse envoyée au groupe ; la décision de réponse vit dans gateway.js).
+// - Allowlist par utilisateur (F1/S1) : VIBECODEWEB_GATEWAY_ALLOWED_USERS (CSV, toutes plateformes)
+//   + VIBECODEWEB_<PLATFORM>_ALLOWED_USERS (TELEGRAM|DISCORD|SLACK|WHATSAPP) — résolue par
+//   resolveAllowedUsers() ; null = aucune allowlist définie → comportement pairing seul
+//   (chat approuvé = ok pour tout utilisateur du chat).
+// - Codes de pairing (F1/S1) : péremption 1 h (expiresAt), max 3 demandes en attente par
+//   plateforme (MAX_PENDING_PER_PLATFORM), verrouillage après 5 mauvais codes
+//   (MAX_CODE_ATTEMPTS, verifyPendingCode — comparaison en temps constant), le tout persisté
+//   dans pairing.json (0600).
 //
 // Zéro dépendance externe — Node >= 20, stdlib uniquement. Voir CONTRACT.md §5/§48.2.
 
@@ -26,6 +38,11 @@ export const RE_PAIRING_CODE = /^[A-Za-z0-9]{6}$/;
 // alphabet alphanumérique sans caractères ambigus (0/O, 1/l/I) — reste dans RE_PAIRING_CODE
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
 export const PAIRING_CONFIG_KEYS = ['allowAllUsers', 'pairingRequired', 'dmOnly'];
+// F1/S1 — codes de pairing : péremption 1 h, 3 demandes en attente max par plateforme,
+// verrouillage (lockout) après 5 échecs de code — persisté dans pairing.json (0600)
+export const CODE_TTL_MS = 60 * 60 * 1000; // 1 h
+export const MAX_PENDING_PER_PLATFORM = 3;
+export const MAX_CODE_ATTEMPTS = 5;
 
 /** Code de pairing : 6 caractères alphanum (crypto.randomInt, pas de biais de modulo). */
 export function generateCode() {
@@ -34,12 +51,64 @@ export function generateCode() {
   return out;
 }
 
+/** ISO d'une date + ms (fallback now+ms si l'entrée n'est pas parsable). */
+export function isoPlusMs(iso, ms) {
+  const t = Date.parse(String(iso || ''));
+  return new Date((Number.isFinite(t) ? t : Date.now()) + ms).toISOString();
+}
+
+/** Comparaison de codes en temps constant (hash SHA-256 des deux côtés, longueur fixe). */
+export function codeEquals(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length || !a.length) return false;
+  const ha = crypto.createHash('sha256').update(a).digest();
+  const hb = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
 export function pairingKey(platform, chatId) {
   return `${platform}:${String(chatId)}`;
 }
 
 export function isPairingPlatform(p) {
   return PAIRING_PLATFORMS.includes(String(p || ''));
+}
+
+/* ================= F1/S1 — allowlist par utilisateur ================= */
+
+/** Parse une CSV d'ids utilisateur → Set (ids nettoyés, 64 car. max). */
+export function parseAllowedUsersCsv(raw) {
+  const set = new Set();
+  for (const part of String(raw || '').split(',')) {
+    const id = part.trim();
+    if (id) set.add(id.slice(0, 64));
+  }
+  return set;
+}
+
+/**
+ * Allowlist par utilisateur pour une plateforme : union de VIBECODEWEB_GATEWAY_ALLOWED_USERS
+ * (CSV, toutes plateformes) et de VIBECODEWEB_<PLATFORM>_ALLOWED_USERS (ex. TELEGRAM).
+ * Retourne **null** si AUCUNE allowlist n'est définie (vide/absente) → comportement pairing
+ * seul (chat approuvé = ok). Sinon Set d'ids autorisés (union globale + plateforme).
+ */
+export function resolveAllowedUsers(env, platform) {
+  const p = String(platform || '').toLowerCase();
+  if (!PAIRING_PLATFORMS.includes(p)) return null;
+  const g = parseAllowedUsersCsv(env && env.VIBECODEWEB_GATEWAY_ALLOWED_USERS);
+  const s = parseAllowedUsersCsv(env && env[`VIBECODEWEB_${p.toUpperCase()}_ALLOWED_USERS`]);
+  if (!g.size && !s.size) return null;
+  return new Set([...g, ...s]);
+}
+
+/**
+ * F1/S1 — vérifie inc.userId contre l'allowlist. allowlist null/undefined → true (pas
+ * d'allowlist définie → le pairing seul décide). Allowlist définie + userId absent → false
+ * (fail-closed). Vérifiée pour CHAQUE message, y compris dans un chat approuvé.
+ */
+export function isUserAllowed(allowedSet, userId) {
+  if (allowedSet === null || allowedSet === undefined) return true;
+  if (userId === undefined || userId === null || userId === '') return false;
+  return allowedSet.has(String(userId));
 }
 
 /* ================= État ================= */
@@ -70,13 +139,18 @@ export function normalizePairingState(raw) {
         typeof p.code === 'string' && RE_PAIRING_CODE.test(p.code) &&
         key === pairingKey(p.platform, p.chatId)
       ) {
+        const firstSeenAt = typeof p.firstSeenAt === 'string' ? p.firstSeenAt : new Date().toISOString();
         out.pending[key] = {
           id: key,
           platform: p.platform,
           chatId: String(p.chatId),
           label: String(p.label || p.chatId).slice(0, 180),
           userId: p.userId != null ? String(p.userId).slice(0, 64) : null,
-          firstSeenAt: typeof p.firstSeenAt === 'string' ? p.firstSeenAt : new Date().toISOString(),
+          firstSeenAt,
+          // F1/S1 — péremption du code (1 h) ; entrée legacy : expiresAt recalé depuis firstSeenAt
+          expiresAt: typeof p.expiresAt === 'string' && p.expiresAt ? p.expiresAt : isoPlusMs(firstSeenAt, CODE_TTL_MS),
+          attempts: Number.isInteger(p.attempts) && p.attempts >= 0 ? Math.min(p.attempts, 1000) : 0,
+          locked: p.locked === true,
           code: p.code,
         };
       }
@@ -109,28 +183,56 @@ export function isApproved(state, platform, chatId) {
 }
 
 /**
- * La barrière de pairing s'applique à un chat NON approuvé quand :
- * pairingRequired && !allowAllUsers && (dmOnly ? le chat est privé : tout chat).
- * `isPrivate` vient du payload entrant (Telegram chat.type, Discord/Slack DM, WhatsApp = toujours privé).
+ * F1/S1 — la barrière de pairing s'applique à **TOUS les chats** (DM, groupes, salons) dès que
+ * pairingRequired && !allowAllUsers. `dmOnly` ne change plus le périmètre du gate : il signifie
+ * désormais « les groupes non approuvés sont refusés SILENCIEUSEMENT » (la décision de
+ * répondre ou non vit dans gateway.js). `isPrivate` est conservé pour compatibilité d'appel.
  */
 export function gateApplies(state, isPrivate) {
   const c = (state && state.config) || defaultPairingConfig();
   if (!c.pairingRequired || c.allowAllUsers) return false;
-  return c.dmOnly ? Boolean(isPrivate) : true;
+  return true;
+}
+
+/** Une demande en attente est expirée si now >= expiresAt (fallback firstSeenAt + TTL). */
+export function isPendingExpired(entry, nowMs = Date.now()) {
+  if (!entry || typeof entry !== 'object') return false;
+  const exp = Date.parse(String(entry.expiresAt || ''));
+  const ref = Number.isFinite(exp) ? exp : Date.parse(String(entry.firstSeenAt || '')) + CODE_TTL_MS;
+  if (!Number.isFinite(ref)) return false;
+  return nowMs >= ref;
+}
+
+/** Purge les demandes en attente expirées (> 1 h). Retourne le nombre de purges. */
+export function pruneExpiredPending(state, now = new Date().toISOString()) {
+  const nowMs = Date.parse(String(now)) || Date.now();
+  let n = 0;
+  for (const [k, p] of Object.entries((state && state.pending) || {})) {
+    if (p && isPendingExpired(p, nowMs)) { delete state.pending[k]; n++; }
+  }
+  return n;
 }
 
 /**
  * Enregistre/met à jour une demande en attente. Le code est généré UNE fois (création) puis
- * conservé ; label/userId sont rafraîchis, firstSeenAt inchangé.
- * Retourne { entry, created }.
+ * conservé ; label/userId sont rafraîchis, firstSeenAt inchangé ; expiresAt = création + 1 h,
+ * attempts = 0, locked = false. Les demandes expirées sont purgées avant comptage.
+ * F1/S1 — max MAX_PENDING_PER_PLATFORM demandes en attente par plateforme (anti-spam) :
+ * au-delà, aucune entrée n'est créée.
+ * Retourne { entry, created, reason } avec reason = 'ok' | 'max_pending' (entry null alors).
  */
 export function registerPending(state, { platform, chatId, label, userId }, now = new Date().toISOString()) {
   const key = pairingKey(platform, chatId);
+  pruneExpiredPending(state, now);
   const existing = state.pending[key];
   if (existing) {
     if (label) existing.label = String(label).slice(0, 180);
     if (userId !== undefined && userId !== null && userId !== '') existing.userId = String(userId).slice(0, 64);
-    return { entry: existing, created: false };
+    return { entry: existing, created: false, reason: 'ok' };
+  }
+  const n = Object.values(state.pending).filter((p) => p && p.platform === String(platform)).length;
+  if (n >= MAX_PENDING_PER_PLATFORM) {
+    return { entry: null, created: false, reason: 'max_pending' };
   }
   const entry = {
     id: key,
@@ -139,10 +241,48 @@ export function registerPending(state, { platform, chatId, label, userId }, now 
     label: String(label || chatId).slice(0, 180),
     userId: userId !== undefined && userId !== null && userId !== '' ? String(userId).slice(0, 64) : null,
     firstSeenAt: now,
+    expiresAt: isoPlusMs(now, CODE_TTL_MS), // F1/S1 — le code expire après 1 h
+    attempts: 0,
+    locked: false,
     code: generateCode(),
   };
   state.pending[key] = entry;
-  return { entry, created: true };
+  return { entry, created: true, reason: 'ok' };
+}
+
+/**
+ * F1/S1 — vérifie un code de pairing soumis par l'utilisateur (message = exactement un code
+ * de 6 caractères dans un chat en attente). Le code expire après 1 h ; après MAX_CODE_ATTEMPTS
+ * (5) mauvais codes la demande est verrouillée (même le bon code est alors refusé — purge
+ * admin via rejectPending). Comparaison en temps constant ; le code n'est jamais loggué.
+ * En cas de succès, le chat est approuvé (by: "code") et le pending consommé.
+ * Retourne { ok:true, approved } ou { ok:false, reason:'no_pending'|'expired'|'locked'|'bad_code', … }.
+ */
+export function verifyPendingCode(state, platform, chatId, code, now = new Date().toISOString()) {
+  const key = pairingKey(platform, chatId);
+  const nowMs = Date.parse(String(now)) || Date.now();
+  const entry = state && state.pending ? state.pending[key] : null;
+  if (!entry) {
+    pruneExpiredPending(state, now);
+    return { ok: false, reason: 'no_pending' };
+  }
+  if (isPendingExpired(entry, nowMs)) {
+    delete state.pending[key]; // demande expirée (> 1 h) → purgée, code refusé
+    return { ok: false, reason: 'expired' };
+  }
+  if (entry.locked === true || (Number.isInteger(entry.attempts) && entry.attempts >= MAX_CODE_ATTEMPTS)) {
+    return { ok: false, reason: 'locked', attempts: entry.attempts };
+  }
+  if (!codeEquals(String(code || ''), entry.code)) {
+    entry.attempts = (Number.isInteger(entry.attempts) ? entry.attempts : 0) + 1;
+    if (entry.attempts >= MAX_CODE_ATTEMPTS) {
+      entry.locked = true; // anti bruteforce : verrouillage après 5 échecs
+      return { ok: false, reason: 'locked', attempts: entry.attempts };
+    }
+    return { ok: false, reason: 'bad_code', attempts: entry.attempts, attemptsLeft: MAX_CODE_ATTEMPTS - entry.attempts };
+  }
+  const approved = approveChat(state, platform, chatId, { by: 'code', label: entry.label, now });
+  return { ok: true, approved };
 }
 
 /** Approuve un chat : pending → approved (by défaut 'admin'), supprime le pending. */
@@ -232,7 +372,8 @@ export function applyConfigPatch(config, patch) {
 
 /* ================= Projections publiques (API) ================= */
 
-/** pending en tableau trié par firstSeenAt croissant — inclut le code (UI admin uniquement). */
+/** pending en tableau trié par firstSeenAt croissant — inclut le code (UI admin uniquement),
+ *  plus expiresAt / attempts / locked (F1/S1 : péremption 1 h + anti bruteforce). */
 export function listPending(state) {
   return Object.values((state && state.pending) || {})
     .filter((p) => p && typeof p === 'object')
@@ -243,6 +384,9 @@ export function listPending(state) {
       label: p.label,
       userId: p.userId,
       firstSeenAt: p.firstSeenAt,
+      expiresAt: p.expiresAt,
+      attempts: p.attempts,
+      locked: p.locked === true,
       code: p.code,
     }))
     .sort((a, b) => String(a.firstSeenAt).localeCompare(String(b.firstSeenAt)));

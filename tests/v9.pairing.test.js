@@ -3,8 +3,9 @@
 // - test de l'export sendToPlatform (importé en lecture seule par B3) dans le process de test
 // - intégration : boot du vrai serveur (process fils) + mock de l'API Telegram + faux binaire vibe :
 //   message d'un chat inconnu → pending + acquittement UNE fois + AUCUN run ; approve → bienvenue + run ;
-//   reject ; revoke ; allowAllUsers:true → run direct ; dmOnly (privé vs groupe) ; migration au boot
-//   (pairing.json absent + chats déjà dans gateway.json → approved by "migration") ;
+//   reject ; revoke ; allowAllUsers:true → run direct ; dmOnly (F1/S1 : le gate couvre TOUS les chats,
+//   dmOnly:true = groupe non approuvé refusé SILENCIEUSEMENT — pending enregistré, aucun ack, aucun run) ;
+//   migration au boot (pairing.json absent + chats déjà dans gateway.json → approved by "migration") ;
 //   validations 400/401/403/404 ; pairing.json en 0600 ; code jamais loggué (audit + logs serveur).
 // Lancer : env -u LD_LIBRARY_PATH /usr/bin/node --test tests/v9.pairing.test.js
 import test from 'node:test';
@@ -196,13 +197,13 @@ test.after(async () => {
 
 /* ================= Tests unitaires purs — src/core/pairing.js ================= */
 
-test('core/pairing (unit) : gateApplies — matrice pairingRequired × allowAllUsers × dmOnly × privé/groupe', () => {
+test('core/pairing (unit) : gateApplies — matrice pairingRequired × allowAllUsers (F1/S1 : le gate couvre TOUS les chats, dmOnly ne change plus le périmètre)', () => {
   const st = (config) => ({ ...pairingCore.defaultPairingState(), config });
-  // défaut : pairingRequired=true, allowAllUsers=false, dmOnly=true → seul le privé est verrouillé
+  // défaut : pairingRequired=true, allowAllUsers=false, dmOnly=true → privé ET groupe verrouillés (F1/S1)
   let s = st({ allowAllUsers: false, pairingRequired: true, dmOnly: true });
   assert.equal(pairingCore.gateApplies(s, true), true);
-  assert.equal(pairingCore.gateApplies(s, false), false);
-  // dmOnly=false → tout chat est verrouillé
+  assert.equal(pairingCore.gateApplies(s, false), true, 'F1/S1 : un groupe est aussi verrouillé quand dmOnly:true');
+  // dmOnly=false → idem (le périmètre du gate ne dépend plus de dmOnly)
   s = st({ allowAllUsers: false, pairingRequired: true, dmOnly: false });
   assert.equal(pairingCore.gateApplies(s, true), true);
   assert.equal(pairingCore.gateApplies(s, false), true);
@@ -213,26 +214,39 @@ test('core/pairing (unit) : gateApplies — matrice pairingRequired × allowAllU
   // pairingRequired=false → plus de barrière
   s = st({ allowAllUsers: false, pairingRequired: false, dmOnly: true });
   assert.equal(pairingCore.gateApplies(s, true), false);
+  assert.equal(pairingCore.gateApplies(s, false), false);
 });
 
-test('core/pairing (unit) : registerPending (code stable, created), approveChat, rejectPending, revokeApproved', () => {
+test('core/pairing (unit) : registerPending (code stable, created, TTL 1 h + attempts/locked — F1/S1), approveChat, rejectPending, revokeApproved', () => {
   const s = pairingCore.defaultPairingState();
   const r1 = pairingCore.registerPending(s, { platform: 'telegram', chatId: '424242', label: 'T', userId: '42' }, '2026-01-01T00:00:00.000Z');
   assert.equal(r1.created, true);
+  assert.equal(r1.reason, 'ok');
   assert.match(r1.entry.code, pairingCore.RE_PAIRING_CODE);
   assert.equal(r1.entry.id, 'telegram:424242');
   assert.equal(r1.entry.firstSeenAt, '2026-01-01T00:00:00.000Z');
-  // 2ᵉ message : même code, firstSeenAt conservé, label rafraîchi
-  const r2 = pairingCore.registerPending(s, { platform: 'telegram', chatId: '424242', label: 'T2', userId: '42' }, '2026-01-02T00:00:00.000Z');
+  // F1/S1 — péremption 1 h + champs anti-bruteforce persistés
+  assert.equal(r1.entry.expiresAt, '2026-01-01T01:00:00.000Z');
+  assert.equal(r1.entry.attempts, 0);
+  assert.equal(r1.entry.locked, false);
+  // 2ᵉ message dans la fenêtre de 1 h : même code, firstSeenAt conservé, label rafraîchi
+  const r2 = pairingCore.registerPending(s, { platform: 'telegram', chatId: '424242', label: 'T2', userId: '42' }, '2026-01-01T00:30:00.000Z');
   assert.equal(r2.created, false);
+  assert.equal(r2.reason, 'ok');
   assert.equal(r2.entry.code, r1.entry.code);
   assert.equal(r2.entry.firstSeenAt, '2026-01-01T00:00:00.000Z');
   assert.equal(r2.entry.label, 'T2');
+  // F1/S1 — après l'expiration (1 h), la demande est purgée et recréée avec un NOUVEAU code
+  const r3 = pairingCore.registerPending(s, { platform: 'telegram', chatId: '424242', label: 'T3', userId: '42' }, '2026-01-01T02:00:00.000Z');
+  assert.equal(r3.created, true);
+  assert.notEqual(r3.entry.code, r1.entry.code);
+  assert.equal(r3.entry.firstSeenAt, '2026-01-01T02:00:00.000Z');
+  assert.equal(r3.entry.expiresAt, '2026-01-01T03:00:00.000Z');
   assert.equal(pairingCore.isApproved(s, 'telegram', '424242'), false);
   // approve : pending → approved (by admin), label repris du pending
   const ap = pairingCore.approveChat(s, 'telegram', '424242', { by: 'admin', now: '2026-01-03T00:00:00.000Z' });
   assert.equal(ap.by, 'admin');
-  assert.equal(ap.label, 'T2');
+  assert.equal(ap.label, 'T3');
   assert.equal(ap.approvedAt, '2026-01-03T00:00:00.000Z');
   assert.equal(pairingCore.isApproved(s, 'telegram', '424242'), true);
   assert.equal(Object.keys(s.pending).length, 0);
@@ -435,7 +449,7 @@ test('gate pairing : chat inconnu (polling Telegram réel) → pending + acquitt
   assert.ok(!slog.includes(p.code), 'le code ne doit jamais apparaître dans les logs serveur');
 });
 
-test('pairing config : validations 400 + dmOnly (groupe libre si dmOnly:true, verrouillé si false)', async () => {
+test('pairing config : validations 400 + dmOnly (F1/S1 : gate sur tous les chats ; groupe non approuvé refusé, silencieux si dmOnly:true)', async () => {
   assert.equal((await api('PATCH', '/api/pairing/config', { allowAllUsers: 'oui' })).status, 400);
   assert.equal((await api('PATCH', '/api/pairing/config', { inconnu: true })).status, 400);
   assert.equal((await api('PATCH', '/api/pairing/config', 'x')).status, 400);
@@ -446,21 +460,31 @@ test('pairing config : validations 400 + dmOnly (groupe libre si dmOnly:true, ve
   const audit = fs.readFileSync(path.join(base, 'data', 'audit.log'), 'utf8');
   assert.ok(audit.includes('pairing.config'));
 
-  // dmOnly:false → un chat de GROUPE est aussi verrouillé
+  // dmOnly:false → un chat de GROUPE est verrouillé comme un DM, AVEC acquittement (pas silencieux)
   await api('POST', '/api/gateway/telegram/test', { chatId: '-100888', text: 'groupe verrouillé', isPrivate: false, label: 'G' });
   let g = await api('GET', '/api/pairing');
   assert.ok(g.json.pending.some((p) => p.chatId === '-100888'), 'groupe en pending quand dmOnly:false');
+  assert.ok(acks().some((m) => String(m.chat_id) === '-100888'), 'dmOnly:false → acquittement aussi envoyé dans le groupe');
 
-  // retour dmOnly:true → le groupe contourne la barrière, le privé reste verrouillé
+  // retour dmOnly:true → F1/S1 : le groupe non approuvé est REFUSÉ (pending enregistré pour l'admin)
+  // mais SILENCIEUSEMENT (aucun acquittement) et AUCUN run
   const back = await api('PATCH', '/api/pairing/config', { dmOnly: true });
   assert.equal(back.status, 200);
   assert.equal(back.json.config.dmOnly, true);
   await api('POST', '/api/pairing/reject', { platform: 'telegram', chatId: '-100888' });
   pushTg(-100999, 'salut le groupe', { type: 'group', label: 'Groupe' });
-  const ran = await waitFor(() => pongs().some((m) => String(m.chat_id) === '-100999'));
-  assert.ok(ran, 'dmOnly:true → chat de groupe non verrouillé, run direct');
-  g = await api('GET', '/api/pairing');
-  assert.ok(!g.json.pending.some((p) => p.chatId === '-100999'));
+  const gotPending = await waitFor(async () => {
+    const r = await api('GET', '/api/pairing');
+    return r.json.pending.some((p) => p.chatId === '-100999');
+  });
+  assert.ok(gotPending, 'F1/S1 : groupe non approuvé → demande enregistrée (visible de l\'admin) même avec dmOnly:true');
+  await new Promise((r) => setTimeout(r, 2500)); // laisser passer 2 polls
+  assert.ok(!acks().some((m) => String(m.chat_id) === '-100999'), 'dmOnly:true → AUCUN acquittement dans le groupe (refus silencieux)');
+  assert.ok(!pongs().some((m) => String(m.chat_id) === '-100999'), 'F1/S1 : dmOnly:true → AUCUN run pour un groupe non approuvé');
+  const chats = await api('GET', '/api/gateway/telegram/chats');
+  assert.ok(!chats.json.chats.some((c) => c.chatId === '-100999'), 'pas de mapping de room pour un groupe non approuvé');
+  const sessions = await api('GET', '/api/sessions');
+  assert.ok(!sessions.json.sessions.some((s) => s.gateway === 'telegram'), 'aucune session créée pour un groupe non approuvé');
 });
 
 test('approve : 200 + approved + bienvenue envoyée au chat + run ensuite ; validations 400', async () => {
@@ -518,7 +542,8 @@ test('reject : pending supprimé, pas de run ; nouvelle demande → nouveau code
   assert.equal(g.json.pending.find((p) => p.chatId === '888'), undefined);
   assert.equal(pongs().filter((m) => String(m.chat_id) === '888').length, 0);
   // nouvelle demande → pending recréé avec un NOUVEAU code + nouvel acquittement
-  await api('POST', '/api/gateway/telegram/test', { chatId: '888', text: 'encore' });
+  // (texte ≠ code de 6 car. : un message « encore » seul serait traité comme une tentative de code F1/S1)
+  await api('POST', '/api/gateway/telegram/test', { chatId: '888', text: 'encore un message' });
   g = await api('GET', '/api/pairing');
   const p888b = g.json.pending.find((p) => p.chatId === '888');
   assert.ok(p888b);
@@ -571,8 +596,9 @@ test('migration au boot : pairing.json absent + chats connus de gateway.json →
 
   const g = await api('GET', '/api/pairing');
   assert.equal(g.status, 200);
-  // chats connus (424242, -100999, 999, 555000) pré-approuvés par la migration
-  for (const id of ['424242', '-100999', '999', '555000']) {
+  // chats connus (424242, 999, 555000) pré-approuvés par la migration
+  // (-100999 n'a jamais de mapping : F1/S1, un groupe non approuvé ne lance aucun run)
+  for (const id of ['424242', '999', '555000']) {
     const a = g.json.approved.find((x) => x.chatId === id && x.platform === 'telegram');
     assert.ok(a, `chat ${id} pré-approuvé par migration`);
     assert.equal(a.by, 'migration');

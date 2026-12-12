@@ -65,6 +65,22 @@
  *     (+ message de bienvenue au chat) ; POST /api/pairing/reject ; DELETE /api/pairing/approved/:platform/:chatId.
  *   - export sendToPlatform(ctx, platform, chatId, text, opts) — réexport de la logique d'envoi interne,
  *     importé en lecture seule par le bloc B3 (cron delivery).
+ *
+ * Correctif F1 (audit §1 S1, critique) — le pairing protège désormais TOUS les chats :
+ *   - Le gate s'applique à tous les chats (DM, groupes Telegram, salons Discord/Slack) quand
+ *     pairingRequired && !allowAllUsers. dmOnly:true signifie « les groupes non approuvés sont REFUSÉS
+ *     SILENCIEUSEMENT » (pending enregistré pour l'admin, AUCUNE réponse envoyée au groupe, aucun run) ;
+ *     dmOnly:false → acquittement aussi envoyé dans les groupes. Un groupe ne sert que s'il a été approuvé
+ *     explicitement (pairing) — VIBECODEWEB_GATEWAY_ALLOWED_CHATS (H2) reste supporté et s'ajoute au gate.
+ *   - Allowlist par utilisateur : VIBECODEWEB_GATEWAY_ALLOWED_USERS (CSV, toutes plateformes) +
+ *     VIBECODEWEB_<PLATFORM>_ALLOWED_USERS (TELEGRAM|DISCORD|SLACK|WHATSAPP), vérifiée sur inc.userId pour
+ *     CHAQUE message, y compris dans un chat approuvé. Allowlist définie non vide + userId hors liste →
+ *     aucun run, message de refus (ou silence selon dmOnly pour les groupes). Aucune allowlist définie →
+ *     comportement pairing seul (chat approuvé = ok).
+ *   - Codes de pairing : expiration 1 h, max 3 demandes en attente par plateforme, verrouillage après
+ *     5 mauvais codes (anti bruteforce, comparaison en temps constant) — persisté dans pairing.json (0600).
+ *     Un message qui EST un code de 6 caractères dans un chat en attente est traité comme tentative de
+ *     vérification (POST /api/pairing/verify implicite) : succès → chat approuvé (by "code") + bienvenue.
  */
 
 import fs from 'node:fs';
@@ -78,17 +94,25 @@ import { HttpError, RE_ID, wrap, auditCall, sendJson, dataDir } from './mcp.js';
 import { entryText, entryRole } from '../core/search.js';
 import {
   PAIRING_PLATFORMS,
+  RE_PAIRING_CODE,
+  CODE_TTL_MS,
+  MAX_PENDING_PER_PLATFORM,
+  MAX_CODE_ATTEMPTS,
   createPairingStore,
   pairingKey,
   isPairingPlatform,
   isApproved,
   gateApplies,
   registerPending,
+  verifyPendingCode,
+  pruneExpiredPending,
   approveChat,
   rejectPending,
   revokeApproved,
   migrateFromGateway,
   applyConfigPatch,
+  resolveAllowedUsers,
+  isUserAllowed,
   listPending,
   listApproved,
 } from '../core/pairing.js';
@@ -376,13 +400,24 @@ export function register(ctx) {
   const pairingDisabled = String(process.env.VIBECODEWEB_PAIRING || '') === '0';
   if (pairingDisabled) logger.warn('gateway pairing: DÉSACTIVÉ (VIBECODEWEB_PAIRING=0) — tout chat peut déclencher un run');
   else if (pairing.data.config.pairingRequired && !pairing.data.config.allowAllUsers) {
-    logger.info(`gateway pairing: actif (pairingRequired=${pairing.data.config.pairingRequired}, allowAllUsers=${pairing.data.config.allowAllUsers}, dmOnly=${pairing.data.config.dmOnly}) — chats non approuvés en attente d'approbation admin`);
+    logger.info(`gateway pairing: actif (pairingRequired=${pairing.data.config.pairingRequired}, allowAllUsers=${pairing.data.config.allowAllUsers}, dmOnly=${pairing.data.config.dmOnly}) — F1/S1 : gate sur TOUS les chats (DM, groupes, salons) ; chats non approuvés en attente d'approbation admin${pairing.data.config.dmOnly ? ' (groupes refusés silencieusement)' : ''}`);
   }
   // rooms ayant déjà reçu l'acquittement « en attente d'approbation » (réponse UNE fois par demande)
   const ackedPairing = new Set();
+  // (platform:chatId:userId) ayant déjà reçu le message de refus « utilisateur non autorisé » (UNE fois)
+  const userDeniedAcked = new Set();
   const PAIRING_ACK = 'Message bien reçu — en attente d\'approbation par l\'administrateur VibeCodeWeb.';
   const PAIRING_WELCOME = 'Chat approuvé par l\'administrateur VibeCodeWeb — vous pouvez maintenant dialoguer avec l’agent.';
-  // Barrière : chat non approuvé + config active (+ dmOnly ? chat privé : tout chat) → pending + ack, aucun run
+  const PAIRING_USER_DENIED = 'Utilisateur non autorisé — ce compte n\'est pas dans l\'allowlist VibeCodeWeb (VIBECODEWEB_*ALLOWED_USERS).';
+  const PAIRING_LOCKED = 'Trop de tentatives de code — demande verrouillée. Contactez l\'administrateur VibeCodeWeb.';
+  // F1/S1 — un chat de groupe non approuvé est REFUSÉ SILENCIEUSEMENT quand dmOnly:true
+  // (aucune réponse envoyée au groupe ; le pending reste visible de l'admin dans l'UI)
+  function isSilentRefusal(inc) {
+    const isPrivate = inc.isPrivate !== undefined ? Boolean(inc.isPrivate) : true;
+    return !isPrivate && pairing.data.config.dmOnly;
+  }
+  // Barrière F1/S1 : chat non approuvé + config active → le gate s'applique à TOUS les chats
+  // (DM, groupes, salons) ; dmOnly ne joue plus ici, seulement sur le silence (isSilentRefusal)
   function pairingGate(pf, inc) {
     if (pairingDisabled) return false;
     if (isApproved(pairing.data, pf.key, inc.roomId)) return false;
@@ -795,6 +830,19 @@ export function register(ctx) {
     return !allowlistOn || allowedChats.has(`${pf.key}:${String(roomId)}`);
   }
 
+  /* ---------- F1/S1 — allowlist par UTILISATEUR : VIBECODEWEB_GATEWAY_ALLOWED_USERS +
+   * VIBECODEWEB_<PLATFORM>_ALLOWED_USERS (CSV d'ids, ex. "42,1001"). ---------- */
+  // Par plateforme : Set d'ids autorisés, ou null si AUCUNE allowlist n'est définie pour la
+  // plateforme (ni globale ni spécifique) → comportement pairing seul (chat approuvé = ok).
+  // Si une allowlist est définie (non vide), inc.userId doit en faire partie pour CHAQUE message,
+  // y compris dans un chat approuvé — sinon aucun run (refus, ou silence selon dmOnly).
+  const allowedUsers = {};
+  for (const k of PLATFORM_KEYS) allowedUsers[k] = resolveAllowedUsers(process.env, k);
+  const anyUserAllowlist = Object.values(allowedUsers).some((s) => s !== null);
+  function userGateDenies(pf, inc) {
+    return !isUserAllowed(allowedUsers[pf.key], inc.userId);
+  }
+
   function roomForSession(sessionId) {
     for (const pf of Object.values(platforms)) {
       for (const [roomId, m] of Object.entries(store.data[pf.key].chats)) {
@@ -1040,23 +1088,66 @@ export function register(ctx) {
       auditCall(ctx, pf.key, 'gateway.message.denied', `${pf.key}:${inc.roomId}`, 'not-allowed'); // jamais de contenu
       return;
     }
-    // B2 §48.2 — pairing/ACL : chat non approuvé + barrière active → pending + acquittement UNE fois,
-    // AUCUN run (pas de ensureRoom, pas de commande bot, pas de pièce jointe)
+    // F1/S1 — allowlist par UTILISATEUR : si une allowlist est définie (non vide) pour la plateforme,
+    // CHAQUE message (même dans un chat approuvé) doit venir d'un userId de la liste → sinon AUCUN run,
+    // message de refus (ou silence pour un groupe si dmOnly:true, même règle que le gate pairing)
+    if (userGateDenies(pf, inc)) {
+      auditCall(ctx, pf.key, 'gateway.message.denied', `${pf.key}:${inc.roomId}`, 'user-not-allowed'); // jamais de contenu
+      logger.warn(`gateway ${pf.key}: message entrant ignoré — utilisateur hors allowlist (VIBECODEWEB_GATEWAY_ALLOWED_USERS / VIBECODEWEB_${pf.key.toUpperCase()}_ALLOWED_USERS), room ${inc.roomId}`);
+      if (!isSilentRefusal(inc)) {
+        const dk = `${pf.key}:${inc.roomId}:u:${inc.userId != null ? String(inc.userId) : '-'}`;
+        if (!userDeniedAcked.has(dk)) {
+          userDeniedAcked.add(dk);
+          await pf.sendReply(inc.roomId, PAIRING_USER_DENIED).catch(() => {});
+        }
+      }
+      return;
+    }
+    // B2 §48.2 + F1/S1 — pairing/ACL : chat non approuvé + barrière active → le gate s'applique à
+    // TOUS les chats (DM, groupes, salons) → pending + acquittement UNE fois (SILENCE pour un groupe
+    // si dmOnly:true), AUCUN run (pas de ensureRoom, pas de commande bot, pas de pièce jointe)
     if (pairingGate(pf, inc)) {
       const key = pairingKey(pf.key, inc.roomId);
-      const { entry, created } = registerPending(pairing.data, {
+      // F1/S1 — un message qui EST un code de 6 car. dans un chat en attente = tentative de
+      // vérification du code de pairing (jamais loggué/audité tel quel)
+      const codeCandidate = String(inc.text || '').trim();
+      if (pairing.data.pending[key] && RE_PAIRING_CODE.test(codeCandidate)) {
+        const v = verifyPendingCode(pairing.data, pf.key, inc.roomId, codeCandidate, new Date().toISOString());
+        pairing.persist();
+        // audit : le résultat uniquement, JAMAIS le code soumis ni le code attendu
+        auditCall(ctx, pf.key, 'gateway.pairing.verify', key, v.ok ? 'ok' : v.reason);
+        if (v.ok) {
+          ackedPairing.delete(key);
+          logger.info(`gateway ${pf.key}: chat ${inc.roomId} approuvé par code de pairing (by code)`);
+          if (pf.configured) await pf.sendReply(inc.roomId, PAIRING_WELCOME).catch(() => {});
+        } else if (v.reason === 'locked') {
+          logger.warn(`gateway ${pf.key}: chat ${inc.roomId} verrouillé après ${MAX_CODE_ATTEMPTS} échecs de code (anti bruteforce)`);
+          if (!isSilentRefusal(inc)) await pf.sendReply(inc.roomId, PAIRING_LOCKED).catch(() => {});
+        } else if (v.reason === 'expired') {
+          logger.info(`gateway ${pf.key}: demande de pairing de ${inc.roomId} expirée (> ${Math.round(CODE_TTL_MS / 60000)} min) — purgée, code refusé`);
+        }
+        return; // AUCUN run dans tous les cas (code accepté ou refusé)
+      }
+      const { entry, created, reason } = registerPending(pairing.data, {
         platform: pf.key,
         chatId: inc.roomId,
         label: inc.label,
         userId: inc.userId,
       });
-      pairing.persist();
-      // audit : jamais le code, jamais le contenu du message
-      auditCall(ctx, pf.key, 'gateway.pairing.pending', key, created ? 'new' : 'seen');
-      logger.info(`gateway ${pf.key}: chat ${inc.roomId} en attente d'approbation admin (demande ${created ? 'créée' : 'mise à jour'})`);
-      if (created || !ackedPairing.has(key)) {
-        ackedPairing.add(key);
-        await pf.sendReply(inc.roomId, PAIRING_ACK).catch(() => {});
+      if (entry) {
+        pairing.persist();
+        // audit : jamais le code, jamais le contenu du message
+        auditCall(ctx, pf.key, 'gateway.pairing.pending', key, created ? 'new' : 'seen');
+        logger.info(`gateway ${pf.key}: chat ${inc.roomId} en attente d'approbation admin (demande ${created ? 'créée' : 'mise à jour'}, expire dans ${Math.round(CODE_TTL_MS / 60000)} min)`);
+        // F1/S1 — dmOnly:true = groupe non approuvé refusé SILENCIEUSEMENT (pas de réponse au groupe)
+        if ((created || !ackedPairing.has(key)) && !isSilentRefusal(inc)) {
+          ackedPairing.add(key);
+          await pf.sendReply(inc.roomId, PAIRING_ACK).catch(() => {});
+        }
+      } else {
+        // max_pending atteint (3 demandes en attente par plateforme) → rien d'enregistré, aucune réponse
+        auditCall(ctx, pf.key, 'gateway.pairing.pending', key, reason || 'refused');
+        logger.warn(`gateway ${pf.key}: demande de pairing pour ${inc.roomId} non enregistrée (max ${MAX_PENDING_PER_PLATFORM} demandes en attente par plateforme)`);
       }
       return;
     }
@@ -1137,7 +1228,14 @@ export function register(ctx) {
     }
     // H2 — état de l'allowlist des expéditeurs au démarrage
     if (allowlistOn) logger.info(`gateway: allowlist expéditeurs active — ${allowedChats.size} room(s) autorisée(s) (VIBECODEWEB_GATEWAY_ALLOWED_CHATS)`);
-    else logger.warn('gateway: VIBECODEWEB_GATEWAY_ALLOWED_CHATS vide — gateway ouverte à toutes les rooms (tout chat peut déclencher un run)');
+    else logger.warn('gateway: VIBECODEWEB_GATEWAY_ALLOWED_CHATS vide — gateway ouverte à toutes les rooms (le pairing/ACL s\'applique néanmoins)');
+    // F1/S1 — état des allowlists par utilisateur au démarrage
+    if (anyUserAllowlist) {
+      for (const k of PLATFORM_KEYS) {
+        const s = allowedUsers[k];
+        if (s) logger.info(`gateway: allowlist utilisateurs active pour ${k} — ${s.size} userId autorisé(s) (VIBECODEWEB_GATEWAY_ALLOWED_USERS / VIBECODEWEB_${k.toUpperCase()}_ALLOWED_USERS)`);
+      }
+    }
   }
 
   /* ---------- Routes ---------- */
@@ -1261,7 +1359,10 @@ export function register(ctx) {
   }
 
   // GET /api/pairing → { config, pending:[…] (avec code, UI admin), approved:[…] }
+  // F1/S1 — les demandes expirées (> 1 h) sont purgées avant lecture (et persistées)
   ctx.app.get('/api/pairing', wrap(ctx, 'GET', '/api/pairing', async (c) => {
+    const pruned = pruneExpiredPending(pairing.data);
+    if (pruned > 0) pairing.persist();
     sendJson(c.res, 200, {
       config: pairing.data.config,
       pending: listPending(pairing.data),
