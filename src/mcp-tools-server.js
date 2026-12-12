@@ -21,17 +21,21 @@
  *     - type command → substitution shell-safe (valeur entre single quotes, '
  *                      échappé en '\'' ) puis spawn('sh', ['-c', cmd]), cwd = homeDir
  *                      (VIBECODEWEB_HOME_DIR ou ~/.vibecodeweb), timeout 30 s.
- *                      Durcissement audit S7b : substShell REFUSE (isError), via la fonction
- *                      pure checkTemplateSafe, tout template qui contient un placeholder
- *                      {{param}} ET l'un des caractères/séquences « " », « ' », backtick,
- *                      « $( » ou heredoc « << » — MÊME séparés du placeholder par des
- *                      espaces (echo " {{q}} " → echo " '$(cmd)' " et $(cmd) s'exécute car
- *                      $(...) et `...` s'exécutent AUSSI entre "..." ; idem dans un heredoc
- *                      non quoté où même '…' est littéral) — même si le template vient d'un
- *                      tools.json édité à la main. Un template SANS placeholder garde ses
- *                      quotes. Refuse aussi une valeur d'argument commençant par « - »
- *                      (risque d'option, ex. --output=/chemin) SAUF nombre négatif (-5)
- *                      ou si l'outil déclare allowDashArgs:true.
+ *                      Durcissement audit S7c : substShell REFUSE (isError), via la fonction
+ *                      pure checkTemplateSafe du module partagé src/core/shellsafe.js, tout
+ *                      template qui contient un placeholder {{param}} ET un guillemet
+ *                      (" ou '), un backtick, « $( », « ${ »/« $[ »/« (( », un heredoc
+ *                      « << », une process substitution « <( »/« >( », ou un mot-clé
+ *                      d'interpréteur (eval, exec, sh, bash, …, python3, node, …) — MÊME
+ *                      séparés du placeholder par des espaces (echo " {{q}} " → RCE prouvé ;
+ *                      « echo $[ {{q}} ] » / « (( {{q}} )) » → la valeur quotée est re-parsée
+ *                      par l'évaluateur arithmétique → RCE prouvé sur sh=bash 5.3 ; idem
+ *                      « sh -c {{q}} » passé comme script à un interpréteur) — même si le
+ *                      template vient d'un tools.json édité à la main. Un template SANS
+ *                      placeholder garde ses quotes. Refuse aussi une valeur d'argument
+ *                      commençant par « - » (risque d'option, ex. --output=/chemin) SAUF
+ *                      nombre négatif (isNegativeNumber : -5, -3.14) ou si l'outil déclare
+ *                      allowDashArgs:true.
  *   - Réponse tools/call : { result: { content: [{ type:'text', text }], isError? } },
  *     texte tronqué à 20000 car. ; isError:true en cas d'erreur (outil inconnu,
  *     URL invalide, réseau, timeout, exit != 0, HTTP >= 400).
@@ -54,6 +58,10 @@ import { isBlockedIp, safeLookup } from './core/netguard.js'; // SSRF VULN-01 (d
 import { withLockSync } from './core/lock.js'; // M9 — verrou cross-process partagé avec l'API web
 import { readDoc, writeDoc, RE_KIND, MEMORY_KINDS } from './core/memory.js'; // v9 §48.1 — mémoire/persona des profils
 import { writeSkillFile } from './core/skillsmd.js'; // v9 — self-improvement : vcw_skill_write
+// Audit S7c — source UNIQUE de la règle shell-safe (checkTemplateSafe + isNegativeNumber +
+// RE_PLACEHOLDER), partagée avec src/features/tools.js (même règle à l'enregistrement et à
+// l'exécution, même motif de placeholder)
+import { RE_PLACEHOLDER, checkTemplateSafe, isNegativeNumber } from './core/shellsafe.js';
 
 /* ================= Config ================= */
 
@@ -1005,7 +1013,7 @@ const NATIVE_TOOLS = [
 
 /* ================= Substitution {{param}} ================= */
 
-const RE_PLACEHOLDER = /\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g;
+// RE_PLACEHOLDER importé de src/core/shellsafe.js (motif unique partagé avec tools.js)
 
 function argToString(args, key) {
   if (!args || !Object.prototype.hasOwnProperty.call(args, key)) return '';
@@ -1018,49 +1026,27 @@ function substPlain(template, args) {
   return String(template).replace(RE_PLACEHOLDER, (m, key) => argToString(args, key));
 }
 
-// Règle robuste audit S7b — identique des deux côtés (src/features/tools.js et ce fichier) :
-// même motif de placeholder des deux côtés (RE_HAS_PLACEHOLDER est dérivé de RE_PLACEHOLDER).
-// Si le template contient AU MOINS UN placeholder {{…}}, il ne doit contenir AUCUN des
-// caractères/séquences suivants : "  '  `  $(  <<  — MÊME séparés du placeholder par des
-// espaces. Raison : à l'exécution chaque valeur est placée entre '…' par substShell ; un
-// guillemet/backtick autour du placeholder (même avec des espaces, ex. echo " {{q}} ")
-// rend ces '…' littéraux et la valeur n'est plus protégée — $(...) et `...` s'exécutent
-// AUSSI entre "..." (et dans un heredoc non quoté « << », où même '…' est littéral).
-// Un template SANS placeholder garde ses quotes (ex. printf '%s' x). Fonction pure :
-// retourne { ok:true, reason:null } ou { ok:false, reason:<message explicite> }.
-const RE_HAS_PLACEHOLDER = new RegExp(RE_PLACEHOLDER.source); // même motif, non global (test)
-const RE_UNSAFE_WITH_PLACEHOLDER = /["'`]|\$\(|\<\</;
-const FORBIDDEN_DESC = {
-  '"': 'un guillemet double « " »',
-  "'": "un guillemet simple « ' »",
-  '`': 'un backtick « ` »',
-  '$(': 'une substitution de commande « $( »',
-  '<<': 'un heredoc « << »',
-};
-
-function checkTemplateSafe(tpl) {
-  const s = typeof tpl === 'string' ? tpl : String(tpl);
-  const ph = RE_HAS_PLACEHOLDER.exec(s);
-  if (!ph) return { ok: true, reason: null }; // pas de placeholder → guillemets/backticks conservés
-  const bad = RE_UNSAFE_WITH_PLACEHOLDER.exec(s);
-  if (!bad) return { ok: true, reason: null };
-  return {
-    ok: false,
-    reason:
-      `template refusé (audit S7) : il contient le placeholder {{${ph[1]}}} et ${FORBIDDEN_DESC[bad[0]]} — ` +
-      'les valeurs sont automatiquement entourées de quotes simples ; n\'ajoutez aucun guillemet (" ou \'), backtick (`), $( ) ni heredoc (<<) dans un template avec placeholder ' +
-      '(ex. accepté : grep {{q}} fichier)',
-  };
-}
+// Règle robuste audit S7c — checkTemplateSafe vit dans src/core/shellsafe.js (source unique,
+// importée ci-dessus, même motif de placeholder RE_PLACEHOLDER que src/features/tools.js) :
+// si le template contient AU MOINS UN placeholder {{…}}, il ne doit contenir AUCUN guillemet
+// (" ou '), backtick, « $( », « ${ »/« $[ »/« (( », heredoc « << », process substitution
+// « <( »/« >( », ni mot-clé d'interpréteur (word-boundary) — MÊME séparés du placeholder par
+// des espaces. Raison : à l'exécution chaque valeur est placée entre '…' par substShell ; un
+// guillemet/backtick autour du placeholder (même avec des espaces, ex. echo " {{q}} ") rend
+// ces '…' littéraux et la valeur n'est plus protégée ; et dans un contexte RÉINTERPRÉTÉ
+// (arithmétique « $[ {{q}} ] » / « (( {{q}} )) », substitution de paramètre « ${ {{q}} } »,
+// heredoc non quoté, process substitution, ou comme script d'un interpréteur « sh -c {{q}} »)
+// la valeur quotée est RE-PARSÉE → la commande qu'elle contient s'exécute → RCE (prouvé par
+// le relecteur sur sh=bash 5.3). Un template SANS placeholder garde ses quotes.
 
 // Substitution shell-safe pour sh -c : chaque valeur entre single quotes,
 // ' échappé en '\''  →  'a'\''b'  (impossible de sortir du quoting).
-// Durcissement audit S7b (lève une Error, traduite en isError par callCommand) :
+// Durcissement audit S7c (lève une Error, traduite en isError par callCommand) :
 // - checkTemplateSafe(tpl) !ok → template refusé (défense en profondeur, même si le
 //   template vient d'un tools.json édité à la main) ;
 // - opts.allowDashArgs !== true → toute valeur commençant par « - » est refusée
 //   (sinon l'argument est pris pour une option : git log {{ref}} + --output=/chemin),
-//   SAUF un nombre négatif (« - » suivi d'un chiffre, ex. -5).
+//   SAUF un nombre négatif (isNegativeNumber : -5, -3.14 — « - » suivi d'un nombre).
 function substShell(template, args, opts) {
   const allowDashArgs = !!(opts && opts.allowDashArgs);
   const tpl = String(template);
@@ -1068,9 +1054,9 @@ function substShell(template, args, opts) {
   if (!chk.ok) throw new Error(chk.reason);
   return tpl.replace(RE_PLACEHOLDER, (m, key) => {
     const raw = argToString(args, key);
-    if (!allowDashArgs && raw.startsWith('-') && !/^-\d/.test(raw)) {
+    if (!allowDashArgs && raw.startsWith('-') && !isNegativeNumber(raw)) {
       throw new Error(
-        `valeur de « ${key} » refusée (audit S7) : elle commence par « - » (risque d'option, ex. --output=…) et l'outil n'a pas déclaré allowDashArgs: true (les nombres négatifs comme -5 sont acceptés)`
+        `valeur de « ${key} » refusée (audit S7c) : elle commence par « - » (risque d'option, ex. --output=…) et l'outil n'a pas déclaré allowDashArgs: true (les nombres négatifs comme -5 sont acceptés)`
       );
     }
     const v = raw.replace(/'/g, `'\\''`);
@@ -1078,7 +1064,7 @@ function substShell(template, args, opts) {
   });
 }
 
-export { substShell, checkTemplateSafe };
+export { substShell, checkTemplateSafe, isNegativeNumber };
 
 const trunc = (s) => (s.length > MAX_TEXT ? s.slice(0, MAX_TEXT) + `\n…[tronqué à ${MAX_TEXT} car.]` : s);
 
@@ -1177,8 +1163,9 @@ function callCommand(tool, args) {
   return new Promise((resolve) => {
     let cmd;
     try {
-      // audit S7b : substShell peut refuser l'appel (valeur en « - » non négative sans
-      // allowDashArgs, ou template avec placeholder contenant guillemet/backtick/$( /<<)
+      // audit S7c : substShell peut refuser l'appel (valeur en « - » non nombre négatif sans
+      // allowDashArgs, ou template avec placeholder dans un contexte réinterprété :
+      // guillemet/backtick/$( /${ /arithmétique/heredoc/process substitution/interpréteur)
       // → isError, RIEN n'est exécuté
       cmd = substShell(tool.command, args, { allowDashArgs: tool.allowDashArgs === true });
     } catch (e) {

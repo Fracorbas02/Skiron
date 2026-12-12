@@ -20,11 +20,22 @@
 //   (process fils, JSON-RPC stdio) — bypass « espace » refusé (API 400 + isError au pont,
 //   AUCUN fichier créé par $(touch …)), -5 accepté.
 //
+// fix S7c (dernier durcissement) — la blacklist est élargie dans un MODULE PARTAGÉ
+// src/core/shellsafe.js (source unique importée des deux côtés : tools.js et
+// mcp-tools-server.js, même fonction checkTemplateSafe, même motif RE_PLACEHOLDER) :
+// un template AVEC placeholder est aussi refusé s'il contient « $[ »/« (( » (arithmétique —
+// la valeur quotée y est re-parsée par l'évaluateur → RCE prouvée par le relecteur sur
+// sh=bash 5.3), « ${ », une process substitution « <( »/« >( », ou un mot-clé
+// d'interpréteur (word-boundary : eval, exec, sh, bash, …, python3, perl, node, lua) —
+// « eval {{q}} », « sh -c {{q}} », « python3 -c {{q}} » passent le placeholder COMME SCRIPT
+// à un interpréteur. isNegativeNumber(v) : règle « - » affinée (-5/-3.14 acceptés,
+// -5x/--output=/x refusés sans allowDashArgs).
+//
 // Lancer : env -u LD_LIBRARY_PATH PATH=/usr/bin:/usr/local/bin:/bin HOME=$HOME /usr/bin/node --test tests/fix-S7.test.js
 // (le node du PATH de la session Vibe est cassé — toujours /usr/bin/node avec un env propre)
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -122,7 +133,7 @@ test('S7b unit — checkTemplateSafe/substShell : TOUS les bypass du relecteur s
     // les deux côtés (tools.js et mcp-tools-server.js) répondent IDENTIQUEMENT (même motif de placeholder)
     assert.deepEqual(checkTools(tpl), chk, 'divergence tools.js vs pont pour ' + JSON.stringify(tpl));
     // substShell lève à l'exécution (défense en profondeur, tools.json édité à la main) → RIEN n'est exécuté
-    assert.throws(() => substShell(tpl, { q: 'x', a: 'x', b: 'y' }), /template refusé \(audit S7\)/, JSON.stringify(tpl));
+    assert.throws(() => substShell(tpl, { q: 'x', a: 'x', b: 'y' }), /template refusé \(audit S7/, JSON.stringify(tpl));
   }
   // templates SAINS avec placeholder : acceptés, identiques des deux côtés
   const safe = ['grep {{q}} f.txt', 'echo {{a}} {{b}}', 'printf %s {{a}}', 'git log {{ref}} -- {{path}}'];
@@ -489,4 +500,225 @@ test('S7b E2E — enregistrement (API) puis exécution (vrai pont MCP, process f
   assert.match(rogue2Res.result.content[0].text, /audit S7/);
   assert.match(rogue2Res.result.content[0].text, /quotes simples/);
   assert.ok(!fs.existsSync(pwned2), 'AUCUN fichier créé par le bypass « espace » + $(touch …) — RCE bloquée');
+});
+
+/* ==================== S7c — blacklist élargie dans le module partagé src/core/shellsafe.js ==================== */
+
+test('S7c unit — module unique partagé : checkTemplateSafe/isNegativeNumber de core/shellsafe.js = celles de tools.js = celles du pont', async () => {
+  const pont = await loadPont();
+  const core = await import('../src/core/shellsafe.js');
+  const { checkTemplateSafe: checkTools, isNegativeNumber: isNegTools } = toolsTest;
+  // UNE SEULE source : les trois exports sont la MÊME référence de fonction (pas de copie)
+  assert.equal(checkTools, core.checkTemplateSafe, 'tools.js doit importer checkTemplateSafe de core/shellsafe.js');
+  assert.equal(pont.checkTemplateSafe, core.checkTemplateSafe, 'le pont doit importer checkTemplateSafe de core/shellsafe.js');
+  assert.equal(isNegTools, core.isNegativeNumber);
+  assert.equal(pont.isNegativeNumber, core.isNegativeNumber);
+  assert.equal(toolsTest.RE_CMD_PLACEHOLDER.source, core.RE_PLACEHOLDER.source, 'même motif de placeholder des deux côtés');
+});
+
+test('S7c unit — checkTemplateSafe : TOUS les nouveaux vecteurs du relecteur refusés (arithmétique, ${ }, process substitution, eval/interpréteurs -c)', async () => {
+  const { substShell, checkTemplateSafe } = await loadPont();
+  const { checkTemplateSafe: checkTools, validateNewTool } = toolsTest;
+  // vecteurs arithmétiques / réinterprétés prouvés par le relecteur adversarial (sh = bash 5.3) :
+  // la valeur quotée '…' y est RE-PARSÉE → la commande qu'elle contient s'exécute → RCE
+  const refused = [
+    'echo $[ {{q}} ]',            // expansion arithmétique ancienne (RCE prouvée)
+    'echo $[{{q}}]',               // idem collé
+    'echo $(( {{q}} ))',           // arithmétique moderne avec espaces
+    '(( {{q}} ))',                 // évaluation arithmétique (RCE prouvée)
+    '(({{q}}))',                   // idem collé
+    'echo ${ {{q}} }',             // substitution de paramètre (indirection, nom re-parsé)
+    'echo ${{q}}',                 // idem collé
+    'cat <( {{q}} )',              // process substitution <(
+    'diff <( {{q}} ) <( {{r}} )',
+    'tee >( {{q}} )',              // process substitution >(
+    'eval {{q}}',                  // placeholder passé comme script à eval
+    'exec {{q}}',
+    'sh -c {{q}}',                 // placeholder passé comme script à sh
+    '/bin/sh -c {{q}}',
+    'bash -c {{q}}',
+    'zsh -c {{q}}',
+    'python -c {{q}}',
+    'python3 -c {{q}}',
+    'perl -e {{q}}',
+    'ruby -e {{q}}',
+    'php -r {{q}}',
+    'node -e {{q}}',
+    'lua -e {{q}}',
+    'echo {{q}} | sh',             // pipé dans un interpréteur
+  ];
+  const base = { name: 's7c_test', description: 'outil de test S7c', type: 'command', params: { type: 'object', properties: {} } };
+  for (const tpl of refused) {
+    const chk = checkTemplateSafe(tpl);
+    assert.equal(chk.ok, false, 'checkTemplateSafe doit refuser ' + JSON.stringify(tpl));
+    assert.match(chk.reason, /audit S7/, JSON.stringify(tpl));
+    assert.match(chk.reason, /quotes simples/, JSON.stringify(tpl));
+    assert.match(chk.reason, /réinterprété/, JSON.stringify(tpl)); // message explicite S7c
+    assert.match(chk.reason, /\{\{q\}\}/, JSON.stringify(tpl));
+    // les deux côtés répondent IDENTIQUEMENT (même fonction du module partagé)
+    assert.deepEqual(checkTools(tpl), chk, 'divergence tools.js vs pont pour ' + JSON.stringify(tpl));
+    // substShell lève à l'exécution → RIEN n'est exécuté
+    assert.throws(() => substShell(tpl, { q: 'x', r: 'y' }), /template refusé \(audit S7/, JSON.stringify(tpl));
+    // validateNewTool (enregistrement POST/PUT/import) → 400 explicite
+    let e;
+    try { validateNewTool({ ...base, command: tpl }); } catch (err) { e = err; }
+    assert.ok(e, 'validateNewTool doit refuser ' + JSON.stringify(tpl));
+    assert.equal(e.status, 400, JSON.stringify(tpl));
+    assert.match(e.message, /audit S7/, JSON.stringify(tpl));
+  }
+  // templates SAINS toujours acceptés (pas de faux positif) :
+  const safe = [
+    'grep {{q}} f.txt',
+    'echo {{a}} {{b}}',
+    'printf %s {{a}}',
+    'git log {{ref}} -- {{path}}',
+    'echo ${HOME}/data {{q}}',   // ${VAR} légitime (pas « ${ » suivi d'espace/{)
+    'cat flash.txt {{q}}',        // word-boundary : « flash » ne matche pas \bsh\b
+    'curl -s https://x.test/{{q}}',
+  ];
+  for (const tpl of safe) {
+    const chk = checkTemplateSafe(tpl);
+    assert.equal(chk.ok, true, JSON.stringify(tpl));
+    assert.equal(chk.reason, null);
+    assert.deepEqual(checkTools(tpl), chk);
+    assert.equal(validateNewTool({ ...base, command: tpl }).command, tpl);
+  }
+  // templates SANS placeholder : inchangés (quotes le choix de l'auteur)
+  for (const tpl of ['echo "hello"', "printf '%s\\n' x", 'cat <<EOF\nhello\nEOF', 'echo $(date) "fixe"', 'eval fixe']) {
+    assert.equal(checkTemplateSafe(tpl).ok, true, JSON.stringify(tpl));
+    assert.deepEqual(checkTools(tpl), checkTemplateSafe(tpl));
+  }
+});
+
+test('S7c unit — règle « - » affinée via isNegativeNumber : -5/-3.14/-1e3 passent, -5x/--output=/x/'-' refusés (sauf allowDashArgs)', async () => {
+  const { substShell, isNegativeNumber } = await loadPont();
+  const { isNegativeNumber: isNegTools, validateNewTool } = toolsTest;
+  // isNegativeNumber selon /^−\d+(\.\d+)?([eE][+-]?\d+)?$/
+  for (const v of ['-5', '-3.14', '-1e3', '-1E+5', '-42']) assert.equal(isNegativeNumber(v), true, v);
+  for (const v of ['-5x', '--output=/x', '-', '- 5', '-x', '5', '-.5', 'abc']) assert.equal(isNegativeNumber(v), false, v);
+  assert.equal(isNegTools, isNegativeNumber, 'même fonction des deux côtés');
+  // substShell : nombres négatifs acceptés SANS allowDashArgs (toujours quotés)
+  assert.equal(substShell('calc {{n}}', { n: '-5' }), "calc '-5'");
+  assert.equal(substShell('calc {{n}}', { n: '-3.14' }), "calc '-3.14'");
+  assert.equal(substShell('calc {{n}}', { n: -5 }), "calc '-5'");
+  assert.equal(substShell('calc {{n}}', { n: '-1e3' }), "calc '-1e3'");
+  // « - » non nombre → refusé sans allowDashArgs
+  assert.throws(() => substShell('calc {{n}}', { n: '-5x' }), /commence par « - »/);
+  assert.throws(() => substShell('cmd {{a}}', { a: '--output=/x' }), /allowDashArgs/);
+  assert.throws(() => substShell('cmd {{a}}', { a: '-' }), /allowDashArgs/);
+  assert.throws(() => substShell('cmd {{a}}', { a: '- 5' }), /allowDashArgs/);
+  // allowDashArgs: true → la valeur en « - » passe (toujours quotée)
+  assert.equal(substShell('cmd {{a}}', { a: '--output=/x' }, { allowDashArgs: true }), "cmd '--output=/x'");
+  assert.equal(substShell('cmd {{a}}', { a: '-5x' }, { allowDashArgs: true }), "cmd '-5x'");
+  // validateNewTool conserve allowDashArgs (booléen) — inchangé
+  assert.equal(validateNewTool({ name: 's7c_d', description: 'd', type: 'command', command: 'echo {{a}}' }).allowDashArgs, false);
+  assert.equal(validateNewTool({ name: 's7c_d2', description: 'd', type: 'command', command: 'echo {{a}}', allowDashArgs: true }).allowDashArgs, true);
+});
+
+test('S7c E2E — bypass arithmétique via le VRAI pont MCP (process fils, déterministe) : $[ ] / (( )) / eval / sh -c refusés, AUCUN fichier créé ; -5/-3.14 passent, -5x/--output=/x refusés', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-s7c-e2e-'));
+  t.after(() => { fs.rmSync(base, { recursive: true, force: true }); });
+  const dataDir = path.join(base, 'data');
+  const homeDir = path.join(base, 'home');
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(homeDir, { recursive: true });
+
+  /* ---- 0. PREUVE anti-bypass : le vecteur brut EST réel sur ce sh (bash 5.3), hors pont ----
+   * « echo $[ '<payload>' ] » : l'évaluateur arithmétique re-parse la valeur quotée et exécute
+   * le $(touch …) qu'elle contient (relecteur adversarial). On le reproduit ici pour prouver
+   * que seul le refus du template (et non le quoting) bloque la RCE. Fichiers dans le tmp du test. */
+  const proof = {
+    arith: path.join(base, 'proof-arith'),
+    paren: path.join(base, 'proof-paren'),
+    shc: path.join(base, 'proof-shc'),
+  };
+  const payload = (f) => `$(touch ${f})`;
+  spawnSync('sh', ['-c', `echo $[ '${payload(proof.arith)}' ]`], { encoding: 'utf8' });
+  spawnSync('sh', ['-c', `(( '${payload(proof.paren)}' ))`], { encoding: 'utf8' });
+  spawnSync('sh', ['-c', `/bin/sh -c '${payload(proof.shc)}'`], { encoding: 'utf8' });
+  assert.ok(fs.existsSync(proof.arith), 'PREUVE : le vecteur « $[ {{q}} ] » brut crée le fichier sur ce sh — la RCE est réelle');
+  assert.ok(fs.existsSync(proof.paren), 'PREUVE : le vecteur « (( {{q}} )) » brut crée le fichier sur ce sh');
+  assert.ok(fs.existsSync(proof.shc), 'PREUVE : « sh -c {{q}} » brut crée le fichier sur ce sh');
+
+  /* ---- 1. tools.json rogue écrit À LA MAIN (défense en profondeur côté pont) ---- */
+  const pwn = {
+    arith: path.join(base, 'pwned-arith'),
+    paren: path.join(base, 'pwned-paren'),
+    ev: path.join(base, 'pwned-eval'),
+    shc: path.join(base, 'pwned-shc'),
+    procsub: path.join(base, 'pwned-procsub'),
+    ctrl: path.join(base, 'pwned-ctrl'),
+  };
+  fs.writeFileSync(
+    path.join(dataDir, 'tools.json'),
+    JSON.stringify({
+      tools: [
+        { id: 'r1', name: 's7c_arith', description: 'd', type: 'command', command: 'echo $[ {{msg}} ]', enabled: true },
+        { id: 'r2', name: 's7c_paren', description: 'd', type: 'command', command: '(( {{msg}} ))', enabled: true },
+        { id: 'r3', name: 's7c_eval', description: 'd', type: 'command', command: 'eval {{msg}}', enabled: true },
+        { id: 'r4', name: 's7c_sh', description: 'd', type: 'command', command: '/bin/sh -c {{msg}}', enabled: true },
+        { id: 'r5', name: 's7c_procsub', description: 'd', type: 'command', command: 'cat <( {{msg}} )', enabled: true },
+        { id: 'r6', name: 's7c_ctrl', description: 'témoin sain', type: 'command', command: 'echo {{msg}}', enabled: true },
+      ],
+    })
+  );
+
+  const res = await mcpCall(
+    { dataDir, homeDir, home: base },
+    [
+      { name: 'vcw_s7c_arith', args: { msg: payload(pwn.arith) } },   // 1 — bypass arithmétique $[ ]
+      { name: 'vcw_s7c_paren', args: { msg: payload(pwn.paren) } },   // 2 — bypass arithmétique (( ))
+      { name: 'vcw_s7c_eval', args: { msg: payload(pwn.ev) } },       // 3 — eval {{msg}}
+      { name: 'vcw_s7c_sh', args: { msg: payload(pwn.shc) } },        // 4 — /bin/sh -c {{msg}}
+      { name: 'vcw_s7c_procsub', args: { msg: payload(pwn.procsub) } },// 5 — process substitution <(
+      { name: 'vcw_s7c_ctrl', args: { msg: payload(pwn.ctrl) } },     // 6 — témoin sain, même valeur $(touch …)
+      { name: 'vcw_s7c_ctrl', args: { msg: '-5' } },                    // 7 — nombre négatif accepté
+      { name: 'vcw_s7c_ctrl', args: { msg: '-3.14' } },                // 8 — nombre négatif accepté
+      { name: 'vcw_s7c_ctrl', args: { msg: '-5x' } },                  // 9 — « - » non nombre refusé
+      { name: 'vcw_s7c_ctrl', args: { msg: '--output=/x' } },           // 10 — option refusée sans allowDashArgs
+    ]
+  );
+  const call = (i) => {
+    const r = res.find((x) => x.id === i);
+    assert.ok(r && r.result, 'réponse tools/call id ' + i);
+    return { isError: !!r.result.isError, text: r.result.content[0].text };
+  };
+
+  // 1..5 : templates rogue REFUSÉS par le pont (isError, RIEN exécuté) — même hors API
+  // (le texte MCP est tronqué à 300 car. par callCommand : on matche le début du message)
+  for (const i of [1, 2, 3, 4, 5]) {
+    const c = call(i);
+    assert.equal(c.isError, true, 'template rogue refusé id ' + i + ': ' + c.text);
+    assert.match(c.text, /template refusé/, 'id ' + i);
+    assert.match(c.text, /audit S7/, 'id ' + i);
+    assert.match(c.text, /quotes simples/, 'id ' + i);
+  }
+  // AUCUN fichier créé par les vecteurs arithmétiques / eval / sh -c / procsub — RCE bloquée
+  for (const k of ['arith', 'paren', 'ev', 'shc', 'procsub']) {
+    assert.ok(!fs.existsSync(pwn[k]), `AUCUN fichier créé (${k}) — le pont a refusé avant exécution`);
+  }
+
+  // 6 : témoin sain — la même valeur $(touch …) est quotée '…' → imprimée telle quelle, JAMAIS exécutée
+  const ctrl = call(6);
+  assert.equal(ctrl.isError, false, ctrl.text);
+  assert.ok(ctrl.text.includes(payload(pwn.ctrl)), 'valeur imprimée telle quelle (quotée): ' + ctrl.text);
+  assert.ok(!fs.existsSync(pwn.ctrl), 'témoin : aucun fichier créé par $(touch …) grâce au quoting');
+
+  // 7+8 : nombres négatifs -5 / -3.14 ACCEPTÉS (isNegativeNumber) sans allowDashArgs
+  const neg1 = call(7);
+  assert.equal(neg1.isError, false, neg1.text);
+  assert.ok(neg1.text.includes('-5'), neg1.text);
+  const neg2 = call(8);
+  assert.equal(neg2.isError, false, neg2.text);
+  assert.ok(neg2.text.includes('-3.14'), neg2.text);
+
+  // 9+10 : -5x et --output=/x REFUSÉS (isError, RIEN exécuté) sans allowDashArgs
+  const bad1 = call(9);
+  assert.equal(bad1.isError, true, bad1.text);
+  assert.match(bad1.text, /refusée/);
+  assert.match(bad1.text, /allowDashArgs/);
+  const bad2 = call(10);
+  assert.equal(bad2.isError, true, bad2.text);
+  assert.match(bad2.text, /refusée/);
+  assert.match(bad2.text, /allowDashArgs/);
 });
