@@ -11,6 +11,21 @@
 //   5 mauvais codes (anti bruteforce) — persisté dans pairing.json (0600), code jamais loggué/audité.
 // - VIBECODEWEB_GATEWAY_ALLOWED_CHATS (H2) reste supporté et s'ajoute au gate.
 //
+// Correctif S1b (relecteur) :
+// - Migration au boot DM-ONLY : seuls les chats privés (DM) de gateway.json passent en approved
+//   (by "migration") ; un groupe/salon historiquement mappé passe en PENDING (jamais approuvé
+//   automatiquement) + warning au boot invitant à ré-approuver explicitement.
+// - TOCTOU : le gate (isApproved + allowlist user) est RE-VÉRIFIÉ au début de drain() et juste
+//   avant startRun, et dans le callback onRunFinished qui enchaîne → message jeté (audité
+//   « after-gate-recheck »), aucun run. DELETE /api/pairing/approved/… purge aussi la file et le
+//   drain différé du chat (comme DELETE /api/gateway/…).
+// - WhatsApp : si une allowlist users est définie pour whatsapp, VIBECODEWEB_WHATSAPP_APP_SECRET
+//   (HMAC X-Hub-Signature-256) est OBLIGATOIRE → sinon POST webhook 403 fail-closed ; signature
+//   invalide → 403.
+// - Discord : isPrivate correct (type 1 = DM via /users/@me/channels, ou id d'env en « D… »).
+// - Lockout temporaire 15 min (resetAt) après 5 mauvais codes, puis de nouveau testable ;
+//   1 seul pending actif par chat (slot remplacé, pas empilé).
+//
 // Méthode : tests unitaires purs de src/core/pairing.js + intégration (vrai serveur booté en process
 // fils, mock API Telegram + mock API Discord, faux binaire vibe — AUCUN vrai run vibe).
 // Sessions construites via les vrais chemins (polling gateway / route /test / approve).
@@ -19,6 +34,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -30,6 +46,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TOKEN = 'S'.repeat(32);
 const TG_TOKEN = 'test-bot-token-fix-s1';
 const DC_CHANNEL = '444555666777'; // salon texte de serveur (type 0 → isPrivate false)
+const DC_DM = '777000111222333444'; // DM du bot (type 1 via /users/@me/channels → isPrivate true)
+const WA_PATH_SECRET = 'wa-path-secret-s1b';
 
 /* ================= Tests unitaires purs — src/core/pairing.js ================= */
 
@@ -192,6 +210,103 @@ test('F1 (unit) — normalizePairingState conserve expiresAt/attempts/locked (le
   }
 });
 
+test('S1b (unit) — migrateFromGateway : DM → approved by "migration" ; groupe/salon → pending, JAMAIS approved automatiquement', () => {
+  const s = pairingCore.defaultPairingState();
+  const gw = {
+    telegram: { chats: { '313900': { sessionId: 'a', title: 'telegram: DM', isPrivate: true }, '-313901': { sessionId: 'b', title: 'telegram: Groupe' } } },
+    discord: { chats: { '333': { sessionId: 'c' } } }, // snowflake : DM non prouvable → groupe
+    slack: { chats: { 'D01': { sessionId: 'd' }, 'C01': { sessionId: 'e' } } },
+    whatsapp: { chats: { '33612345678': { sessionId: 'f' } } },
+  };
+  const r = pairingCore.migrateFromGateway(s, gw, '2026-02-01T00:00:00.000Z');
+  assert.deepEqual(r, { approved: 3, pending: 3 }); // telegram:313900 (isPrivate), slack:D01, whatsapp
+  assert.equal(s.migrated, true);
+  assert.equal(s.approved['telegram:313900'].by, 'migration');
+  assert.equal(s.approved['slack:D01'].by, 'migration');
+  assert.equal(s.approved['whatsapp:33612345678'].by, 'migration');
+  for (const [key, p, id] of [['telegram:-313901', 'telegram', '-313901'], ['discord:333', 'discord', '333'], ['slack:C01', 'slack', 'C01']]) {
+    assert.equal(s.approved[key], undefined, `${key} jamais approuvé automatiquement (S1b)`);
+    assert.ok(s.pending[key], `${key} → pending`);
+    assert.match(s.pending[key].code, pairingCore.RE_PAIRING_CODE);
+    assert.equal(s.pending[key].expiresAt, '2026-02-01T01:00:00.000Z');
+    assert.equal(pairingCore.isApproved(s, p, id), false);
+  }
+  // idempotent
+  assert.deepEqual(pairingCore.migrateFromGateway(s, gw), { approved: 0, pending: 0 });
+  assert.equal(Object.keys(s.approved).length, 3);
+  assert.equal(Object.keys(s.pending).length, 3);
+});
+
+test('S1b (unit) — lockout TEMPORAIRE 15 min (resetAt) : verrouillé à +14 min, de nouveau testable à +16 min ; legacy locked sans resetAt → verrouillé jusqu\'à expiresAt', () => {
+  const s = pairingCore.defaultPairingState();
+  const t0 = '2026-02-01T00:00:00.000Z';
+  const { entry } = pairingCore.registerPending(s, { platform: 'telegram', chatId: '700', label: 'L', userId: '42' }, t0);
+  const code = entry.code;
+  for (let i = 0; i < pairingCore.MAX_CODE_ATTEMPTS; i++) {
+    pairingCore.verifyPendingCode(s, 'telegram', '700', 'ZZZZZZ', t0);
+  }
+  // lockout posé avec resetAt = +15 min
+  assert.equal(s.pending['telegram:700'].locked, true);
+  assert.equal(s.pending['telegram:700'].resetAt, '2026-02-01T00:15:00.000Z');
+  let v = pairingCore.verifyPendingCode(s, 'telegram', '700', code, t0);
+  assert.equal(v.reason, 'locked');
+  assert.equal(v.resetAt, '2026-02-01T00:15:00.000Z');
+  // à +14 min : toujours verrouillé (même le bon code refusé)
+  v = pairingCore.verifyPendingCode(s, 'telegram', '700', code, '2026-02-01T00:14:00.000Z');
+  assert.equal(v.reason, 'locked');
+  assert.equal(pairingCore.isApproved(s, 'telegram', '700'), false);
+  // à +16 min : déverrouillé (attempts remis à 0) → mauvais code compte pour 1, bon code approuve
+  v = pairingCore.verifyPendingCode(s, 'telegram', '700', 'ZZZZZZ', '2026-02-01T00:16:00.000Z');
+  assert.equal(v.reason, 'bad_code');
+  assert.equal(v.attempts, 1);
+  assert.equal(s.pending['telegram:700'].locked, false);
+  assert.equal(s.pending['telegram:700'].resetAt, undefined);
+  v = pairingCore.verifyPendingCode(s, 'telegram', '700', code, '2026-02-01T00:16:30.000Z');
+  assert.equal(v.ok, true, 'après le lockout 15 min, le bon code approuve de nouveau');
+  assert.equal(pairingCore.isApproved(s, 'telegram', '700'), true);
+  // entrée legacy locked SANS resetAt → verrouillée jusqu'à expiresAt (fail-closed, pas jusqu'à la purge 1 h ? si : expiresAt = purge)
+  const s2 = pairingCore.defaultPairingState();
+  pairingCore.registerPending(s2, { platform: 'telegram', chatId: '701' }, t0);
+  s2.pending['telegram:701'].locked = true;
+  s2.pending['telegram:701'].attempts = 5; // legacy : pas de resetAt
+  v = pairingCore.verifyPendingCode(s2, 'telegram', '701', 'ABC123', '2026-02-01T00:30:00.000Z');
+  assert.equal(v.reason, 'locked', 'legacy sans resetAt → verrouillé jusqu\'à expiresAt (00:30 < 01:00)');
+});
+
+test('S1b (unit) — registerPending : UN SEUL pending actif par chat (slot remplacé, pas empilé) ; normalizePairingState conserve resetAt, listPending l\'expose', () => {
+  const s = pairingCore.defaultPairingState();
+  const now = '2026-02-01T00:00:00.000Z';
+  const r1 = pairingCore.registerPending(s, { platform: 'telegram', chatId: '800', label: 'A', userId: '42' }, now);
+  for (let i = 0; i < 5; i++) {
+    const r = pairingCore.registerPending(s, { platform: 'telegram', chatId: '800', label: `A${i}`, userId: '42' }, now);
+    assert.equal(r.created, false, 'slot existant remplacé (mise à jour), pas de nouvelle entrée');
+    assert.equal(r.entry.code, r1.entry.code, 'code conservé tant que le pending est actif');
+  }
+  assert.equal(Object.keys(s.pending).length, 1, '1 seul pending actif pour ce chat');
+  // normalize conserve resetAt + listPending l'expose (UI admin)
+  const raw = {
+    migrated: true,
+    config: { allowAllUsers: false, pairingRequired: true, dmOnly: true },
+    pending: {
+      'telegram:801': {
+        id: 'telegram:801', platform: 'telegram', chatId: '801', label: 'B', userId: '43',
+        firstSeenAt: now, expiresAt: '2026-02-01T01:00:00.000Z', attempts: 5, locked: true,
+        resetAt: '2026-02-01T00:15:00.000Z', code: 'ABC123',
+      },
+    },
+    approved: {},
+  };
+  const st = pairingCore.normalizePairingState(raw);
+  assert.equal(st.pending['telegram:801'].resetAt, '2026-02-01T00:15:00.000Z');
+  assert.equal(st.pending['telegram:801'].locked, true);
+  const lp = pairingCore.listPending(st);
+  assert.equal(lp[0].resetAt, '2026-02-01T00:15:00.000Z');
+  assert.equal(lp[0].locked, true);
+  // entrée sans resetAt → resetAt null dans la projection
+  const st2 = pairingCore.normalizePairingState({ pending: { 'telegram:802': { id: 'telegram:802', platform: 'telegram', chatId: '802', firstSeenAt: now, code: 'DEF234' } } });
+  assert.equal(pairingCore.listPending(st2)[0].resetAt, null);
+});
+
 /* ================= Harnais d'intégration : vrai serveur + mocks plateformes + faux vibe ================= */
 
 function startTgMock() {
@@ -240,7 +355,7 @@ function startTgMock() {
   });
 }
 
-function startDcMock() {
+function startDcMock(dms = []) {
   const queue = [];
   const sent = [];
   let msgId = 900000000000000000n;
@@ -251,15 +366,21 @@ function startDcMock() {
       res.writeHead(status, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(obj));
     };
+    // S1b — DM du bot (type 1) exposés par /users/@me/channels
+    if (req.method === 'GET' && parts[0] === 'users' && parts[1] === '@me' && parts[2] === 'channels') return json(dms);
     if (req.method === 'GET' && parts[0] === 'users' && parts[1] === '@me') return json({ id: 'bot-dc-1' });
     if (req.method === 'GET' && parts[0] === 'channels' && parts[2] === 'messages') {
-      return json(queue.splice(0, queue.length)); // liste de messages (snowflakes croissants)
+      // comme l'API Discord : uniquement les messages DU salon demandé (les autres restent en file)
+      const all = queue.splice(0, queue.length);
+      const mine = [];
+      for (const m of all) (String(m.channel_id) === parts[1] ? mine : queue).push(m);
+      return json(mine);
     }
     if (req.method === 'POST' && parts[0] === 'channels' && parts[2] === 'messages') {
       let b = '';
       req.on('data', (c) => { b += c; });
       req.on('end', () => {
-        try { sent.push(JSON.parse(b)); } catch { /* ignore */ }
+        try { sent.push({ ...JSON.parse(b), channel_id: parts[1] }); } catch { /* ignore */ }
         json({ id: String(++msgId), channel_id: parts[1] });
       });
       return;
@@ -282,18 +403,58 @@ function startDcMock() {
   });
 }
 
-function writeFakeVibe(base) {
+function writeFakeVibe(base, slowMs = 0) {
   const p = path.join(base, 'fake-vibe');
   fs.writeFileSync(
     p,
     '#!/usr/bin/node\n' +
+      '(async () => {\n' +
       'const i = process.argv.indexOf("-p");\n' +
       'const p = i >= 0 ? String(process.argv[i + 1]) : "";\n' +
+      (slowMs > 0 ? `await new Promise((r) => setTimeout(r, ${slowMs}));\n` : '') +
       'const entry = { id: "e1", sessionId: "fake-sess-1", turnId: "t1", type: "message", role: "assistant", text: "pong(" + p.slice(0, 60) + ")" };\n' +
-      'process.stdout.write(JSON.stringify(entry) + "\\n");\n',
+      'process.stdout.write(JSON.stringify(entry) + "\\n");\n' +
+      '})();\n',
     { mode: 0o755 }
   );
   return p;
+}
+
+/* Helpers webhook WhatsApp (route publique : pas d'auth ni X-Requested-With) */
+function waPayload(from) {
+  return {
+    object: 'whatsapp_business_account',
+    entry: [
+      {
+        id: 'WID1',
+        changes: [
+          {
+            field: 'messages',
+            value: {
+              messaging_product: 'whatsapp',
+              contacts: [{ wa_id: String(from), profile: { name: 'Wa User' } }],
+              messages: [{ from: String(from), id: 'wamid.s1b', type: 'text', text: { body: 'salut whatsapp s1b' } }],
+            },
+          },
+        ],
+      },
+    ],
+  };
+}
+async function postWa(port, secret, body, headers = {}) {
+  const r = await fetch(`http://127.0.0.1:${port}/api/gateway/whatsapp/webhook/${secret}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(body),
+  });
+  const text = await r.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* ignore */ }
+  return { status: r.status, json, text };
+}
+// HMAC façon Meta : le core ne conserve pas le body brut (F5) → signature sur JSON.stringify(body)
+function waSig(appSecret, body) {
+  return 'sha256=' + crypto.createHmac('sha256', appSecret).update(JSON.stringify(body)).digest('hex');
 }
 
 async function bootServerOnce(base, env, port) {
@@ -362,14 +523,17 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * Boot un serveur réel (process fils) + mock Telegram (+ mock Discord si opts.discord) + faux vibe.
- * opts.seedPairing écrit data/pairing.json AVANT le boot. Retourne un handle ; le cleanup est
- * enregistré sur t.after.
+ * opts.seedPairing écrit data/pairing.json AVANT le boot ; opts.seedGateway écrit data/gateway.json
+ * AVANT le boot (teste la migration S1b) ; opts.slowVibe ralentit le faux vibe (~1,5 s) pour
+ * laisser un run actif le temps d'enfiler un 2ᵉ message (TOCTOU) ; opts.whatsapp configure la
+ * plateforme WhatsApp (webhook) avec une base bidon (le mock Telegram). Retourne un handle ;
+ * le cleanup est enregistré sur t.after.
  */
 async function setupGw(t, extraEnv = {}, opts = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-fixS1-'));
   fs.mkdirSync(path.join(base, 'vibehome'), { recursive: true });
   fs.mkdirSync(path.join(base, 'home'), { recursive: true });
-  const fakeVibe = writeFakeVibe(base);
+  const fakeVibe = writeFakeVibe(base, opts.slowVibe ? 1500 : 0);
   const tg = await startTgMock();
   const env = {
     PATH: '/usr/bin:/bin',
@@ -386,16 +550,26 @@ async function setupGw(t, extraEnv = {}, opts = {}) {
     VIBECODEWEB_GATEWAY_POLL_SEC: '1',
     ...extraEnv,
   };
+  fs.mkdirSync(path.join(base, 'data'), { recursive: true });
+  if (opts.seedGateway) {
+    fs.writeFileSync(path.join(base, 'data', 'gateway.json'), JSON.stringify(opts.seedGateway), { mode: 0o600 });
+  }
   if (opts.seedPairing) {
-    fs.mkdirSync(path.join(base, 'data'), { recursive: true });
     fs.writeFileSync(path.join(base, 'data', 'pairing.json'), JSON.stringify(opts.seedPairing), { mode: 0o600 });
+  }
+  if (opts.whatsapp) {
+    env.WHATSAPP_ACCESS_TOKEN = 'wa-token-s1b';
+    env.WHATSAPP_PHONE_NUMBER_ID = 'wa-phone-1';
+    env.WHATSAPP_VERIFY_TOKEN = 'wa-verify-s1b';
+    env.WHATSAPP_WEBHOOK_SECRET = WA_PATH_SECRET;
+    env.VIBECODEWEB_WHATSAPP_API_BASE = `http://127.0.0.1:${tg.port}`; // base bidon (jamais atteinte avant le 403)
   }
   let dc = null;
   if (opts.discord) {
-    dc = await startDcMock();
+    dc = await startDcMock(opts.discord.dms || []);
     env.DISCORD_BOT_TOKEN = 'dc-token-fix-s1';
     env.VIBECODEWEB_DISCORD_API_BASE = `http://127.0.0.1:${dc.port}`;
-    env.VIBECODEWEB_DISCORD_CHANNELS = opts.discord.channel; // salon texte de serveur (type 0)
+    env.VIBECODEWEB_DISCORD_CHANNELS = opts.discord.channel; // CSV d'ids (salon type 0 et/ou DM type 1)
   }
   const { srv, port, logFile } = await bootServerRetry(base, env);
   const handle = {
@@ -644,4 +818,171 @@ test('F1 intégration B — allowlist utilisateurs (VIBECODEWEB_GATEWAY_ALLOWED_
     assert.ok(audit.includes('user-not-allowed'), 'refus allowlist audité');
     assert.ok(!audit.includes('dm user 777'), 'jamais de contenu de message dans l\'audit');
   });
+});
+
+/* ================= S1b — migration au boot DM-ONLY (intégration) ================= */
+
+test('S1b intégration — migration au boot : DM de gateway.json → approved by "migration" ; groupe → pending (jamais approved) + warning au boot ; aucun run dans le groupe', async (t) => {
+  const seedGateway = {
+    telegram: {
+      enabled: false, lastUpdateId: null, lastMessageId: null, lastTs: null,
+      chats: {
+        '313900': { sessionId: 'sess-dm-mig', title: 'telegram: DM mig', createdAt: '2026-01-01T00:00:00.000Z', isPrivate: true },
+        '-313901': { sessionId: 'sess-grp-mig', title: 'telegram: Groupe mig', createdAt: '2026-01-01T00:00:00.000Z' }, // pas d'isPrivate → heuristique : id négatif = groupe
+      },
+    },
+  };
+  const h = await setupGw(t, {}, { seedGateway });
+  await h.api('POST', '/api/gateway/telegram/toggle', { enabled: true });
+
+  const g = await h.api('GET', '/api/pairing');
+  const aDm = g.json.approved.find((x) => x.platform === 'telegram' && x.chatId === '313900');
+  assert.ok(aDm && aDm.by === 'migration', 'DM historique → approved by "migration"');
+  assert.ok(!g.json.approved.some((x) => x.chatId === '-313901'), 'S1b : un groupe n\'est JAMAIS approuvé automatiquement par la migration');
+  const pGrp = g.json.pending.find((x) => x.platform === 'telegram' && x.chatId === '-313901');
+  assert.ok(pGrp, 'groupe historique → pending (ré-approbation explicite requise)');
+  assert.match(pGrp.code, pairingCore.RE_PAIRING_CODE);
+  assert.equal(pGrp.locked, false);
+  const slog = fs.readFileSync(h.logFile, 'utf8');
+  assert.ok(/NON approuvé/i.test(slog) && /ré-approuvez/i.test(slog), 'warning au boot invitant à ré-approuver le groupe migré');
+
+  // DM migré → run direct
+  h.pushTg(313900, 'msg dm migré', { type: 'private', label: 'DM mig', userId: 42 });
+  const ran = await waitFor(() => h.tg.pongs().some((m) => String(m.chat_id) === '313900' && /msg dm migré/.test(String(m.text))));
+  assert.ok(ran, 'DM migré (approved) → run direct');
+  // groupe migré non approuvé → AUCUN run (silence dmOnly:true)
+  h.pushTg(-313901, 'msg groupe migré', { type: 'group', label: 'Groupe mig', userId: 42 });
+  await sleep(2500); // laisser passer 2 polls
+  assert.ok(!h.tg.pongs().some((m) => String(m.chat_id) === '-313901'), 'groupe migré non approuvé → aucun run');
+  assert.ok(!h.tg.sent.some((m) => String(m.chat_id) === '-313901'), 'groupe + dmOnly:true → silence (pas d\'acquittement)');
+});
+
+/* ================= S1b — TOCTOU : re-check du gate au drain + purge sur revoke ================= */
+
+test('S1b intégration — TOCTOU : message enfilé puis gate renforcé avant le drain → aucun run (after-gate-recheck) ; revoke purge la file du chat', async (t) => {
+  const h = await setupGw(t, {}, {
+    slowVibe: true, // run lent (~1,5 s) pour enfiler un 2ᵉ message pendant le run
+    seedPairing: { migrated: true, config: { allowAllUsers: true, pairingRequired: true, dmOnly: true }, pending: {}, approved: {} },
+  });
+  await h.api('POST', '/api/gateway/telegram/toggle', { enabled: true });
+
+  await t.test('gate renforcé (allowAllUsers false) entre l\'envoi et le drain → le message enfilé est jeté, aucun run', async () => {
+    // allowAllUsers:true → pas de gate : msg1 lance un run (lent), msg2 reste en file
+    h.pushTg(3131301, 'msg1 toctou', { type: 'private', label: 'TOCTOU', userId: 42 });
+    h.pushTg(3131301, 'msg2 toctou', { type: 'private', label: 'TOCTOU', userId: 42 });
+    await sleep(1500); // les 2 messages sont pollés : msg1 en run actif, msg2 en file
+    const cfg = await h.api('PATCH', '/api/pairing/config', { allowAllUsers: false });
+    assert.equal(cfg.status, 200);
+    assert.equal(cfg.json.config.allowAllUsers, false, 'le gate s\'applique désormais à tous les chats');
+    // msg1 (envoyé avant le basculement) aboutit
+    const ran1 = await waitFor(() => h.tg.pongs().some((m) => String(m.chat_id) === '3131301' && /msg1 toctou/.test(String(m.text))), 20000);
+    assert.ok(ran1, 'msg1 lancé avant le basculement → run');
+    await sleep(2500);
+    assert.ok(!h.tg.pongs().some((m) => /msg2 toctou/.test(String(m.text))), 'TOCTOU : msg2 enfilé puis gate renforcé avant le drain → AUCUN run');
+    const audit = fs.readFileSync(path.join(h.base, 'data', 'audit.log'), 'utf8');
+    assert.ok(audit.includes('after-gate-recheck'), 'drop audité « after-gate-recheck » (jamais de contenu)');
+    assert.ok(!audit.includes('msg2 toctou'), 'jamais de contenu de message dans l\'audit');
+  });
+
+  await t.test('révocation d\'un chat approuvé → purge la file : le message enfilé pendant le run ne part pas', async () => {
+    const ap = await h.api('POST', '/api/pairing/approve', { platform: 'telegram', chatId: '3131302' });
+    assert.equal(ap.status, 200);
+    h.pushTg(3131302, 'msg1 revoke', { type: 'private', label: 'REVOKE', userId: 42 });
+    h.pushTg(3131302, 'msg2 revoke', { type: 'private', label: 'REVOKE', userId: 42 });
+    await sleep(1500); // msg1 en run actif, msg2 en file
+    const del = await h.api('DELETE', '/api/pairing/approved/telegram/3131302');
+    assert.equal(del.status, 200, 'révocation du chat approuvé');
+    const ranA = await waitFor(() => h.tg.pongs().some((m) => String(m.chat_id) === '3131302' && /msg1 revoke/.test(String(m.text))), 20000);
+    assert.ok(ranA, 'msg1 lancé avant la révocation → run');
+    await sleep(2500);
+    assert.ok(!h.tg.pongs().some((m) => /msg2 revoke/.test(String(m.text))), 'revoke purge la file : msg2 enfilé avant la révocation → aucun run');
+    // après révocation, plus rien n'est enfilé pour ce chat
+    const t2 = await h.api('POST', '/api/gateway/telegram/test', { chatId: '3131302', text: 'après révocation' });
+    assert.equal(t2.status, 202);
+    assert.equal(t2.json.enqueued, false, 'chat révoqué → plus rien n\'est enfilé (gate)');
+    const g = await h.api('GET', '/api/pairing');
+    assert.ok(!g.json.approved.some((a) => a.chatId === '3131302'), 'chat révoqué retiré des approved');
+  });
+});
+
+/* ================= S1b — WhatsApp : HMAC obligatoire si allowlist (fail-closed) ================= */
+
+test('S1b intégration — WhatsApp : allowlist définie SANS VIBECODEWEB_WHATSAPP_APP_SECRET → POST webhook 403 fail-closed (missing_app_secret)', async (t) => {
+  const h = await setupGw(t, { VIBECODEWEB_WHATSAPP_ALLOWED_USERS: '336001122' }, { whatsapp: true });
+  await h.api('POST', '/api/gateway/whatsapp/toggle', { enabled: true });
+
+  // handshake GET (vérification Meta, sans corps) toujours OK avec le bon secret de path
+  const hs = await fetch(`http://127.0.0.1:${h.port}/api/gateway/whatsapp/webhook/${WA_PATH_SECRET}?hub.mode=subscribe&hub.verify_token=wa-verify-s1b&hub.challenge=abc`);
+  assert.equal(hs.status, 200);
+
+  const payload = waPayload('336009999');
+  // POST avec le BON secret de path mais sans app secret configuré → 403 fail-closed
+  const r = await postWa(h.port, WA_PATH_SECRET, payload);
+  assert.equal(r.status, 403);
+  assert.equal(r.json.error, 'forbidden');
+  // même avec un header signature quelconque → toujours 403 (le check « secret requis » passe avant)
+  const r2 = await postWa(h.port, WA_PATH_SECRET, payload, { 'X-Hub-Signature-256': waSig('bidon', payload) });
+  assert.equal(r2.status, 403);
+  const audit = fs.readFileSync(path.join(h.base, 'data', 'audit.log'), 'utf8');
+  assert.ok(audit.includes('missing_app_secret'), 'refus fail-closed audité');
+  // aucun message traité : pas de pending, pas de run
+  const g = await h.api('GET', '/api/pairing');
+  assert.equal(g.json.pending.length, 0);
+  const sessions = await h.api('GET', '/api/sessions');
+  assert.ok(!sessions.json.sessions.some((s) => s.gateway === 'whatsapp'));
+});
+
+test('S1b intégration — WhatsApp : allowlist + app secret → signature absente/invalide 403 (bad_signature), valide 200 ; secret jamais loggué', async (t) => {
+  const h = await setupGw(t, {
+    VIBECODEWEB_WHATSAPP_ALLOWED_USERS: '336001122',
+    VIBECODEWEB_WHATSAPP_APP_SECRET: 'app-secret-s1b',
+  }, { whatsapp: true });
+  await h.api('POST', '/api/gateway/whatsapp/toggle', { enabled: true });
+
+  const payload = waPayload('336009999'); // user hors allowlist
+  // sans header X-Hub-Signature-256 → 403
+  assert.equal((await postWa(h.port, WA_PATH_SECRET, payload)).status, 403);
+  // signature invalide (64 hex mais mauvais HMAC) → 403
+  assert.equal((await postWa(h.port, WA_PATH_SECRET, payload, { 'X-Hub-Signature-256': 'sha256=' + 'ab'.repeat(32) })).status, 403);
+  // signature valide (HMAC-SHA256 du body re-sérialisé, clé = app secret) → 200, message traité
+  const ok = await postWa(h.port, WA_PATH_SECRET, payload, { 'X-Hub-Signature-256': waSig('app-secret-s1b', payload) });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.json.processed, 1);
+  // user 336009999 hors allowlist → refus allowlist, AUCUN run
+  const sessions = await h.api('GET', '/api/sessions');
+  assert.ok(!sessions.json.sessions.some((s) => s.gateway === 'whatsapp'), 'user hors allowlist → aucun run');
+  const audit = fs.readFileSync(path.join(h.base, 'data', 'audit.log'), 'utf8');
+  assert.ok(audit.includes('bad_signature'), 'signature invalide auditée');
+  assert.ok(audit.includes('user-not-allowed'), 'refus allowlist audité');
+  assert.ok(!audit.includes('app-secret-s1b'), 'l\'app secret n\'est jamais audité');
+  const slog = fs.readFileSync(h.logFile, 'utf8');
+  assert.ok(!slog.includes('app-secret-s1b'), 'l\'app secret n\'est jamais loggué');
+});
+
+/* ================= S1b — Discord : isPrivate correct (DM type 1) ================= */
+
+test('S1b intégration — Discord : DM (type 1 via /users/@me/channels) → isPrivate=true → acquittement en DM ; salon (type 0) → silence (dmOnly:true)', async (t) => {
+  const h = await setupGw(t, {}, { discord: { channel: `${DC_DM},${DC_CHANNEL}`, dms: [{ id: DC_DM, type: 1 }] } });
+  await h.api('POST', '/api/gateway/discord/toggle', { enabled: true });
+
+  h.pushDc(DC_DM, 'salut en DM discord', '222');
+  h.pushDc(DC_CHANNEL, 'salut salon discord', '111');
+  const got = await waitFor(async () => {
+    const g = await h.api('GET', '/api/pairing');
+    return g.json.pending.some((p) => p.platform === 'discord' && p.chatId === DC_DM) &&
+      g.json.pending.some((p) => p.platform === 'discord' && p.chatId === DC_CHANNEL);
+  });
+  assert.ok(got, 'pending enregistrés pour le DM et pour le salon');
+  await sleep(2500); // laisser passer 2 polls
+  // DM (isPrivate=true) → acquittement « en attente d'approbation » envoyé
+  assert.ok(
+    h.dc.sent.some((m) => String(m.channel_id) === DC_DM && /en attente d'approbation/.test(String(m.content))),
+    'DM non approuvé → acquittement (isPrivate=true, pas de silence)'
+  );
+  // salon (isPrivate=false) + dmOnly:true → AUCUNE réponse (refus silencieux)
+  assert.ok(!h.dc.sent.some((m) => String(m.channel_id) === DC_CHANNEL), 'salon non approuvé → silence (dmOnly:true)');
+  // aucun run dans les deux cas
+  assert.ok(!h.dc.sent.some((m) => /pong\(/.test(String(m.content))), 'aucun run pour les chats non approuvés');
+  const sessions = await h.api('GET', '/api/sessions');
+  assert.ok(!sessions.json.sessions.some((s) => s.gateway === 'discord'), 'aucune session discord créée');
 });

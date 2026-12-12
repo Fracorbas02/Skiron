@@ -4,13 +4,14 @@
 //   { migrated: bool,
 //     config: { allowAllUsers: bool, pairingRequired: bool, dmOnly: bool },
 //     pending:  { "<platform>:<chatId>": { id, platform, chatId, label, userId, firstSeenAt,
-//                 expiresAt, attempts, locked, code } },
+//                 expiresAt, attempts, locked, resetAt?, code } },
 //     approved: { "<platform>:<chatId>": { platform, chatId, label, approvedAt, by } } }
 //
 // - code = 6 caractères alphanumériques, affiché dans l'UI admin (GET /api/pairing), JAMAIS loggué/audité.
-// - Migration : au boot, si !migrated, tous les chats déjà connus de data/gateway.json
-//   (<platform>.chats) passent en approved (by: "migration") puis migrated:true — les rooms
-//   déjà mappées continuent de fonctionner sans ré-approbation.
+// - Migration (S1b) : au boot, si !migrated, seuls les chats PRIVÉS (DM) déjà connus de
+//   data/gateway.json passent en approved (by: "migration") puis migrated:true. Un chat de
+//   groupe/salon n'est JAMAIS approuvé automatiquement : il passe en pending (code généré, visible
+//   de l'admin, TTL 1 h) et gateway.js loggue un warning au boot invitant à ré-approuver explicitement.
 // - Barrière (gateApplies) — F1/S1 : pairingRequired && !allowAllUsers → **TOUS les chats**
 //   (DM, groupes Telegram, salons Discord, salons Slack). `dmOnly` ne change plus le périmètre
 //   du gate : dmOnly:true signifie « les groupes non approuvés sont REFUSÉS SILENCIEUSEMENT »
@@ -23,6 +24,12 @@
 //   plateforme (MAX_PENDING_PER_PLATFORM), verrouillage après 5 mauvais codes
 //   (MAX_CODE_ATTEMPTS, verifyPendingCode — comparaison en temps constant), le tout persisté
 //   dans pairing.json (0600).
+// - S1b — lockout TEMPORAIRE : après MAX_CODE_ATTEMPTS mauvais codes, la demande est verrouillée
+//   15 min (LOCKOUT_MS, resetAt persisté) puis de nouveau testable (attempts remis à 0) — plus
+//   persistant jusqu'à la purge 1 h. Une entrée legacy locked sans resetAt reste verrouillée
+//   jusqu'à son expiresAt (fail-closed).
+// - S1b — 1 seule demande en attente ACTIVE par chat : pending est indexé par "<platform>:<chatId>",
+//   registerPending remplace/met à jour le slot existant au lieu d'empiler.
 //
 // Zéro dépendance externe — Node >= 20, stdlib uniquement. Voir CONTRACT.md §5/§48.2.
 
@@ -43,6 +50,9 @@ export const PAIRING_CONFIG_KEYS = ['allowAllUsers', 'pairingRequired', 'dmOnly'
 export const CODE_TTL_MS = 60 * 60 * 1000; // 1 h
 export const MAX_PENDING_PER_PLATFORM = 3;
 export const MAX_CODE_ATTEMPTS = 5;
+// S1b — lockout temporaire après MAX_CODE_ATTEMPTS mauvais codes : 15 min (resetAt), puis la
+// demande est de nouveau testable (et non plus verrouillée jusqu'à la purge 1 h)
+export const LOCKOUT_MS = 15 * 60 * 1000; // 15 min
 
 /** Code de pairing : 6 caractères alphanum (crypto.randomInt, pas de biais de modulo). */
 export function generateCode() {
@@ -140,7 +150,7 @@ export function normalizePairingState(raw) {
         key === pairingKey(p.platform, p.chatId)
       ) {
         const firstSeenAt = typeof p.firstSeenAt === 'string' ? p.firstSeenAt : new Date().toISOString();
-        out.pending[key] = {
+        const entry = {
           id: key,
           platform: p.platform,
           chatId: String(p.chatId),
@@ -153,6 +163,9 @@ export function normalizePairingState(raw) {
           locked: p.locked === true,
           code: p.code,
         };
+        // S1b — lockout temporaire : resetAt (fin du verrouillage 15 min) persisté si présent
+        if (typeof p.resetAt === 'string' && p.resetAt) entry.resetAt = p.resetAt;
+        out.pending[key] = entry;
       }
     }
   }
@@ -219,6 +232,9 @@ export function pruneExpiredPending(state, now = new Date().toISOString()) {
  * attempts = 0, locked = false. Les demandes expirées sont purgées avant comptage.
  * F1/S1 — max MAX_PENDING_PER_PLATFORM demandes en attente par plateforme (anti-spam) :
  * au-delà, aucune entrée n'est créée.
+ * S1b — UN SEUL pending actif par chat : l'index est "<platform>:<chatId>", un nouveau message
+ * dans un chat déjà en attente REMPLACE le slot (mise à jour in place, created:false) au lieu
+ * d'empiler — un chat ne peut pas spammer de demandes.
  * Retourne { entry, created, reason } avec reason = 'ok' | 'max_pending' (entry null alors).
  */
 export function registerPending(state, { platform, chatId, label, userId }, now = new Date().toISOString()) {
@@ -253,9 +269,12 @@ export function registerPending(state, { platform, chatId, label, userId }, now 
 /**
  * F1/S1 — vérifie un code de pairing soumis par l'utilisateur (message = exactement un code
  * de 6 caractères dans un chat en attente). Le code expire après 1 h ; après MAX_CODE_ATTEMPTS
- * (5) mauvais codes la demande est verrouillée (même le bon code est alors refusé — purge
- * admin via rejectPending). Comparaison en temps constant ; le code n'est jamais loggué.
- * En cas de succès, le chat est approuvé (by: "code") et le pending consommé.
+ * (5) mauvais codes la demande est verrouillée TEMPORAIREMENT LOCKOUT_MS (15 min, resetAt
+ * persisté) — puis de nouveau testable (S1b : plus de lockout persistant jusqu'à la purge 1 h ;
+ * une entrée legacy locked sans resetAt reste verrouillée jusqu'à expiresAt, fail-closed) —
+ * même le bon code est refusé tant que le lockout est actif. Comparaison en temps constant ;
+ * le code n'est jamais loggué. En cas de succès, le chat est approuvé (by: "code") et le
+ * pending consommé.
  * Retourne { ok:true, approved } ou { ok:false, reason:'no_pending'|'expired'|'locked'|'bad_code', … }.
  */
 export function verifyPendingCode(state, platform, chatId, code, now = new Date().toISOString()) {
@@ -271,13 +290,26 @@ export function verifyPendingCode(state, platform, chatId, code, now = new Date(
     return { ok: false, reason: 'expired' };
   }
   if (entry.locked === true || (Number.isInteger(entry.attempts) && entry.attempts >= MAX_CODE_ATTEMPTS)) {
-    return { ok: false, reason: 'locked', attempts: entry.attempts };
+    // S1b — lockout temporaire : resetAt dépassé → déverrouillage (attempts remis à 0) ;
+    // legacy (locked sans resetAt) → verrouillé jusqu'à expiresAt (fail-closed)
+    const resetMs = Date.parse(String(entry.resetAt || ''));
+    const fallbackMs = Date.parse(String(entry.expiresAt || ''));
+    const lockEnd = Number.isFinite(resetMs) ? resetMs : fallbackMs;
+    if (Number.isFinite(lockEnd) && nowMs >= lockEnd) {
+      entry.locked = false;
+      entry.attempts = 0;
+      delete entry.resetAt;
+    } else {
+      return { ok: false, reason: 'locked', attempts: entry.attempts, resetAt: entry.resetAt || null };
+    }
   }
   if (!codeEquals(String(code || ''), entry.code)) {
     entry.attempts = (Number.isInteger(entry.attempts) ? entry.attempts : 0) + 1;
     if (entry.attempts >= MAX_CODE_ATTEMPTS) {
-      entry.locked = true; // anti bruteforce : verrouillage après 5 échecs
-      return { ok: false, reason: 'locked', attempts: entry.attempts };
+      // anti bruteforce : verrouillage TEMPORAIRE (15 min, S1b) — resetAt persisté
+      entry.locked = true;
+      entry.resetAt = isoPlusMs(now, LOCKOUT_MS);
+      return { ok: false, reason: 'locked', attempts: entry.attempts, resetAt: entry.resetAt };
     }
     return { ok: false, reason: 'bad_code', attempts: entry.attempts, attemptsLeft: MAX_CODE_ATTEMPTS - entry.attempts };
   }
@@ -318,13 +350,41 @@ export function revokeApproved(state, platform, chatId) {
 }
 
 /**
- * Migration au boot : si !state.migrated, tous les chats déjà connus de data/gateway.json
- * (<platform>.chats) passent en approved (by: "migration"), puis migrated = true.
- * Idempotente. Retourne le nombre de chats migrés.
+ * S1b — heuristique de « chat privé (DM) » pour un chat historique de gateway.json (qui ne
+ * stocke pas toujours isPrivate) :
+ *   telegram : id négatif (-100…) = groupe/salon → PAS privé ; id positif = DM privé ;
+ *   slack    : id en « D… » = DM ; « C… »/« G… » = salon/groupe ;
+ *   whatsapp : toujours privé (wa_id = numéro individuel) ;
+ *   discord  : snowflake non prouvable depuis gateway.json → PAS privé (traité comme groupe :
+ *              JAMAIS d'approbation automatique sans preuve de DM).
  */
-export function migrateFromGateway(state, gatewayData, now = new Date().toISOString()) {
-  if (!state || state.migrated) return 0;
-  let n = 0;
+export function defaultIsPrivateChat(platform, chatId) {
+  const id = String(chatId || '');
+  switch (String(platform)) {
+    case 'telegram':
+      return !id.startsWith('-');
+    case 'slack':
+      return /^d/i.test(id);
+    case 'whatsapp':
+      return true;
+    default:
+      return false; // discord et inconnu : non prouvable → conservateur (pas d'auto-approve)
+  }
+}
+
+/**
+ * S1b — Migration au boot : si !state.migrated, seuls les chats PRIVÉS (DM) déjà connus de
+ * data/gateway.json (<platform>.chats) passent en approved (by: "migration"). Un chat de
+ * groupe/salon n'est JAMAIS approuvé automatiquement : il passe en pending (code généré, TTL 1 h,
+ * visible de l'admin dans l'UI) et l'appelant (gateway.js) loggue un warning invitant à
+ * ré-approuver explicitement. La privacité est lue du champ `isPrivate` posé dans gateway.json
+ * par les mappings récents, sinon de l'heuristique `isPrivateChat` (défaut defaultIsPrivateChat).
+ * Idempotente. Retourne { approved, pending } (nombres de chats migrés dans chaque bac).
+ */
+export function migrateFromGateway(state, gatewayData, now = new Date().toISOString(), isPrivateChat = defaultIsPrivateChat) {
+  if (!state || state.migrated) return { approved: 0, pending: 0 };
+  let approved = 0;
+  let pending = 0;
   for (const p of PAIRING_PLATFORMS) {
     const chats = gatewayData && gatewayData[p] && typeof gatewayData[p] === 'object' && !Array.isArray(gatewayData[p])
       ? gatewayData[p].chats
@@ -332,21 +392,45 @@ export function migrateFromGateway(state, gatewayData, now = new Date().toISOStr
     if (!chats || typeof chats !== 'object' || Array.isArray(chats)) continue;
     for (const chatId of Object.keys(chats)) {
       const key = pairingKey(p, chatId);
-      if (!state.approved[key]) {
-        const m = chats[chatId];
+      if (state.approved[key]) continue;
+      const m = chats[chatId];
+      const priv = m && typeof m.isPrivate === 'boolean'
+        ? m.isPrivate
+        : (typeof isPrivateChat === 'function' ? isPrivateChat(p, chatId) : defaultIsPrivateChat(p, chatId));
+      const label = String((m && m.title) || chatId).slice(0, 180);
+      if (priv === true) {
+        // DM historique → pré-approuvé (by "migration") : le DM continue de fonctionner
         state.approved[key] = {
           platform: p,
           chatId,
-          label: String((m && m.title) || chatId).slice(0, 180),
+          label,
           approvedAt: now,
           by: 'migration',
         };
-        n++;
+        approved++;
+      } else {
+        // S1b — groupe/salon historique → PAS approved : pending (code généré pour l'admin),
+        // ré-approbation EXPLICITE requise. Un groupe n'est jamais approuvé automatiquement.
+        if (!state.pending[key]) {
+          state.pending[key] = {
+            id: key,
+            platform: p,
+            chatId,
+            label,
+            userId: null,
+            firstSeenAt: now,
+            expiresAt: isoPlusMs(now, CODE_TTL_MS),
+            attempts: 0,
+            locked: false,
+            code: generateCode(),
+          };
+        }
+        pending++;
       }
     }
   }
   state.migrated = true;
-  return n;
+  return { approved, pending };
 }
 
 /**
@@ -373,7 +457,8 @@ export function applyConfigPatch(config, patch) {
 /* ================= Projections publiques (API) ================= */
 
 /** pending en tableau trié par firstSeenAt croissant — inclut le code (UI admin uniquement),
- *  plus expiresAt / attempts / locked (F1/S1 : péremption 1 h + anti bruteforce). */
+ *  plus expiresAt / attempts / locked / resetAt (F1/S1 + S1b : péremption 1 h, lockout temporaire
+ *  15 min avec resetAt, anti bruteforce). */
 export function listPending(state) {
   return Object.values((state && state.pending) || {})
     .filter((p) => p && typeof p === 'object')
@@ -387,6 +472,7 @@ export function listPending(state) {
       expiresAt: p.expiresAt,
       attempts: p.attempts,
       locked: p.locked === true,
+      resetAt: typeof p.resetAt === 'string' ? p.resetAt : null, // S1b — fin du lockout 15 min
       code: p.code,
     }))
     .sort((a, b) => String(a.firstSeenAt).localeCompare(String(b.firstSeenAt)));
