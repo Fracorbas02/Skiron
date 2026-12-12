@@ -730,6 +730,8 @@ api('POST', '/api/sessions/:id/messages', async ({ res, params, body, ip }) => {
       return httpError(res, 400, 'bad_request', `trop d'images (max ${MAX_IMAGES_PER_MSG} par message)`);
     }
     const workdirReal = fs.realpathSync(s.workdir);
+    // F14 (B9) — noms déjà pris dans CE lot (le serveur ne fait pas confiance au dédup client)
+    const claimed = new Set();
     // 1re passe : validation de TOUT le lot (aucune écriture partielle sur 400/413)
     for (const im of rawImages) {
       const name = im && typeof im.name === 'string' ? im.name : '';
@@ -749,11 +751,16 @@ api('POST', '/api/sessions/:id/messages', async ({ res, params, body, ip }) => {
       }
       const buf = Buffer.from(dataBase64, 'base64');
       if (buf.length > MAX_IMAGE_BYTES) return httpError(res, 413, 'too_large', `image trop lourde (max ${MAX_IMAGE_BYTES} octets décodés)`);
-      const file = path.join(workdirReal, name);
-      const real = fs.realpathSync(path.dirname(file)) + path.sep + name;
+      // F14 (B9) — nom unique côté serveur, JAMAIS d'écrasement (collage « image.png » répété
+      // ou vrai fichier du projet « logo.png » préservé) : le nom retenu part dans le prompt,
+      // l'écriture disque et l'annotation d'entrée (vignettes).
+      const uniq = uniqueImageName(workdirReal, name, claimed);
+      claimed.add(uniq);
+      const file = path.join(workdirReal, uniq);
+      const real = fs.realpathSync(path.dirname(file)) + path.sep + uniq;
       if (!real.startsWith(workdirReal + path.sep)) return httpError(res, 403, 'forbidden', 'hors workdir');
-      prepared.push({ name, mimeType, dataBase64, buf, file });
-      images.push({ name, mimeType, dataBase64 });
+      prepared.push({ name: uniq, mimeType, dataBase64, buf, file });
+      images.push({ name: uniq, mimeType, dataBase64 });
     }
   }
   // addendum §11.3 — titre automatique depuis le premier message (§27 : titleAuto → titre LLM ensuite)
@@ -820,6 +827,31 @@ api('POST', '/api/sessions/:id/messages', async ({ res, params, body, ip }) => {
 // extensions image uniquement, taille plafonnée, jamais de contenu loggué.
 const IMAGE_MIME_EXT = { 'image/png': ['.png'], 'image/jpeg': ['.jpg', '.jpeg'], 'image/webp': ['.webp'], 'image/gif': ['.gif'] };
 const IMAGE_EXT_MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' };
+
+// F14 (audit B9) — nom d'image UNIQUE côté serveur, jamais d'écrasement : un collage
+// s'appelle presque toujours « image.png », donc sans suffixe chaque nouveau collage
+// écraserait le précédent (et pourrait écraser un vrai fichier du projet, ex. logo.png).
+// Si le nom existe déjà dans le workdir (ou est déjà pris dans ce lot), on suffixe -2, -3…
+// (uuid8 au-delà de 100), tronqué pour rester dans RE_ATTACH_SEGMENT (≤ 80 car.). Le nom final
+// alimente l'écriture disque, le prompt du run ET l'annotation d'entrée → les vignettes UI
+// (/api/sessions/:id/files/:name) pointent vers le nouveau chemin.
+function uniqueImageName(workdirReal, name, claimed) {
+  const ext = path.extname(name).toLowerCase();
+  const base = name.slice(0, name.length - ext.length);
+  let cand = name;
+  let n = 1;
+  while ((claimed.has(cand) || fs.existsSync(path.join(workdirReal, cand))) && n <= 100) {
+    n++;
+    const suffix = `-${n}`;
+    const maxBase = 80 - ext.length - suffix.length; // RE_ATTACH_SEGMENT : 1..80 car.
+    const b = base.length > maxBase ? base.slice(0, maxBase) : base;
+    cand = b + suffix + ext;
+  }
+  if (claimed.has(cand) || fs.existsSync(path.join(workdirReal, cand))) {
+    cand = `img-${crypto.randomUUID().slice(0, 8)}${ext}`; // repli sûr, jamais d'écrasement
+  }
+  return cand;
+}
 const MAX_IMAGES_PER_MSG = 8; // = MAX_IMAGES_PER_MESSAGE de vibe-acp
 const MAX_IMAGE_B64_LEN = 10 * 1024 * 1024; // = MAX_ENCODED_IMAGE_BYTES de vibe-acp (10 MiB encodés)
 const MAX_IMAGE_BYTES = ((10 * 1024 * 1024) * 3) / 4 | 0; // = MAX_IMAGE_BYTES de vibe-acp (décodés)

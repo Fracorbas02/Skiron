@@ -1931,7 +1931,10 @@ function buildMessage(entry, kind) {
   return wrap;
 }
 
-/* v9 vision — galerie de vignettes d'un message (images servies par /api/sessions/:id/files/:name) */
+/* v9 vision — galerie de vignettes d'un message (images servies par /api/sessions/:id/files/:name).
+ * F14 (audit B9) : le serveur renomme chaque image collée en nom UNIQUE (jamais d'écrasement :
+ * « image.png » → « image-2.png »…), et c'est CE nom final, annoté dans l'entrée par le
+ * serveur, qui est utilisé ici pour l'URL de la vignette — jamais le nom d'origine du presse-papiers. */
 function buildMsgImages(images) {
   const gal = el('div', 'msg-images');
   for (const im of images) {
@@ -2517,7 +2520,10 @@ const MAX_IMAGES_PER_MSG = 8;   // = MAX_IMAGES_PER_MESSAGE de vibe-acp
 
 /* v9 — assainit le nom d'une image collée (ex. « Capture d'écran du 2026-12-04 17-13-41.png » macOS) :
  * accents retirés, caractères hors [A-Za-z0-9_.-] → '-', extension forcée depuis le mime,
- * dédupliqué contre les images déjà en attente. */
+ * dédupliqué contre les images déjà en attente.
+ * F14 (audit B9) : ce dédup n'est qu'heuristique (lot en attente) — le serveur attribue de toute
+ * façon un nom unique à chaque image reçue (jamais d'écrasement), c'est ce nom final qui est
+ * persisté dans l'entrée et utilisé pour la vignette. */
 function sanitizeImageName(name, mimeType) {
   const ext = IMAGE_EXT[mimeType] || 'png';
   let base = String(name || '')

@@ -11,13 +11,19 @@
  *       vibeAgents: [{ name, content }] }                              // ~/.vibe/agents/*.toml
  *   AUCUN secret n'est exporté (les tokens restent dans l'env ; gateway.json ne contient que
  *   enabled/cursors/chats).
- * - POST /api/backup/restore  body = bundle → valide strictement, réécrit les fichiers data/*.json
- *   (atomique 0600, SAUF sessions : plus aucun sessions.json écrit), les profils
- *   (<homeDir>/profiles/<name>/…), les skills et les agents vibe (realpath + contrôle de préfixe),
- *   upsert le store (sessions via insertSession/saveSession — UNE transaction en mode db avec
- *   resync des entries, entries seules via upsertEntry ; teams/projects/settings en mémoire)
- *   → 200 { ok, restored:{…}, restartRequired:true } (les stores features cron/gateway/tools
- *   rechargeant au boot, un redémarrage est conseillé — documenté).
+ * - POST /api/backup/restore  body = bundle → valide strictement, prend d'abord un SNAPSHOT
+ *   automatique de l'état courant (F13/B8 : copie des data/*.json + state.db via VACUUM INTO dans
+ *   data/state-snapshots/<ts>/ + manifest minimal — P5.1 ajoutera sha256 + rotation), puis
+ *   réécrit les fichiers data/*.json (atomique 0600, SAUF sessions : plus aucun sessions.json
+ *   écrit), les profils (<homeDir>/profiles/<name>/…), les skills et les agents vibe (realpath +
+ *   contrôle de préfixe), upsert le store (sessions via insertSession/saveSession — UNE
+ *   transaction en mode db avec resync des entries, entries seules via upsertEntry ;
+ *   teams/projects/settings rechargés EN MÉMOIRE depuis les fichiers restaurés) ; les headers
+ *   d'outils masqués (••••••) du bundle reprennent la valeur existante de tools.json (même règle
+ *   que l'import d'outils — jamais « •••••• » persisté, l'outil HTTP reste fonctionnel)
+ *   → 200 { ok, restored:{…, maskedHeadersKept}, snapshot:'state-snapshots/<ts>',
+ *   restartRequired:true } (champ gardé pour compat UI ; les stores features cron/gateway/tools
+ *   ne se rechargeant qu'au boot, un redémarrage reste conseillé pour l'intégralité du bundle).
  *
  * Sécurité : bundle ≤ 1 MiB (cap httpd), format vérifié, ids RE_ID, segments de chemins validés
  * (pas de « .. »), realpath + préfixe avant chaque écriture, fichiers écrits en 0600 atomique,
@@ -34,6 +40,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite'; // F13(a) — snapshot state.db via VACUUM INTO (2e connexion, busy_timeout)
 import { HttpError, RE_ID, wrap, auditCall, sendJson, dataDir, vibeHome } from './mcp.js';
 import { checkWorkdir } from '../core/paths.js';
 
@@ -236,6 +243,101 @@ function buildBundle(ctx) {
   };
 }
 
+/* ================= F13(a) — snapshot automatique AVANT restore (audit B8) ================= */
+
+// data/state-snapshots/<ts>/ : copie des data/*.json (0600) + state.db via VACUUM INTO (copie
+// cohérente même en WAL — jamais de -wal/-shm copiés à la main) + manifest minimal. Un restore
+// qui échouerait en cours de route laisse donc l'état d'avant intact. P5.1 ajoutera le sha256
+// dans le manifest + la rotation (5 snapshots) + les routes de liste/restauration.
+const SNAPSHOT_DIR = 'state-snapshots';
+
+function snapshotBeforeRestore(ctx) {
+  const dir = dataDir(ctx);
+  const ts = new Date().toISOString().replace(/[:.]/g, '-');
+  const snapDir = path.join(dir, SNAPSHOT_DIR, ts);
+  fs.mkdirSync(snapDir, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(snapDir, 0o700); } catch { /* best-effort (umask) */ }
+  const files = {};
+  let entries = [];
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { entries = []; }
+  for (const e of entries) {
+    // fichiers *.json du dataDir uniquement (les .tmp-<uuid> ne finissent pas par .json ; le
+    // sous-dossier state-snapshots/ n'est pas un fichier)
+    if (!e.isFile() || !e.name.endsWith('.json')) continue;
+    const src = path.join(dir, e.name);
+    const dst = path.join(snapDir, e.name);
+    const buf = fs.readFileSync(src);
+    const tmp = `${dst}.tmp-${randomUUID()}`;
+    fs.writeFileSync(tmp, buf, { mode: 0o600 });
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, dst);
+    fs.chmodSync(dst, 0o600);
+    files[e.name] = buf.length;
+  }
+  // state.db → VACUUM INTO sur une 2e connexion (busy_timeout : la connexion principale du
+  // serveur peut être en pleine tx WAL) — le snapshot inclut les données validées du WAL.
+  const dbPath = path.join(dir, 'state.db');
+  if (fs.existsSync(dbPath)) {
+    const snapDb = path.join(snapDir, 'state.db');
+    const con = new DatabaseSync(dbPath);
+    try {
+      con.exec('PRAGMA busy_timeout=5000');
+      con.exec(`VACUUM INTO '${snapDb.replace(/'/g, "''")}'`);
+    } finally {
+      try { con.close(); } catch { /* ignore */ }
+    }
+    try { fs.chmodSync(snapDb, 0o600); } catch { /* best-effort */ }
+    files['state.db'] = fs.statSync(snapDb).size;
+  }
+  // manifest minimal (P5.1 : + sha256 par fichier + rotation)
+  const manifest = { createdAt: new Date().toISOString(), reason: 'pre-restore', files };
+  const mtmp = `${path.join(snapDir, 'manifest.json')}.tmp-${randomUUID()}`;
+  fs.writeFileSync(mtmp, JSON.stringify(manifest, null, 2), { mode: 0o600 });
+  fs.chmodSync(mtmp, 0o600);
+  fs.renameSync(mtmp, path.join(snapDir, 'manifest.json'));
+  return { dir: `${SNAPSHOT_DIR}/${ts}`, files: Object.keys(files) };
+}
+
+/* ================= F13(c) — headers masqués (••••••) du bundle ================= */
+
+// Même règle que l'import d'outils (preserveMaskedHeaders de src/features/tools.js) : dans le
+// bundle exporté, un header sensible vaut le masque « •••••• » (jamais le secret). Au restore,
+// un header masqué reprend la valeur EXISTANTE dans tools.json (match par id, sinon par name) :
+// jamais « •••••• » persisté — l'outil HTTP authentifié reste fonctionnel après le restore.
+function keepMaskedHeadersFromDisk(toolsData, toolsFile) {
+  let kept = 0;
+  if (!toolsData || typeof toolsData !== 'object') return { data: toolsData, kept };
+  const existing = readJsonSafe(toolsFile);
+  const prevArr = Array.isArray(existing) ? existing : existing && Array.isArray(existing.tools) ? existing.tools : [];
+  const byId = new Map();
+  const byName = new Map();
+  for (const t of prevArr) {
+    if (!t || typeof t !== 'object') continue;
+    if (t.id != null) byId.set(String(t.id), t);
+    if (t.name != null) byName.set(String(t.name), t);
+  }
+  const prevHeaders = (t) =>
+    t && t.http && typeof t.http === 'object' && t.http.headers &&
+    typeof t.http.headers === 'object' && !Array.isArray(t.http.headers) ? t.http.headers : null;
+  const mergeOne = (t) => {
+    if (!t || typeof t !== 'object' || !t.http || typeof t.http !== 'object' ||
+        !t.http.headers || typeof t.http.headers !== 'object' || Array.isArray(t.http.headers)) return t;
+    const prev = byId.get(String(t.id || '')) || byName.get(String(t.name || '')) || null;
+    const ph = prev ? prevHeaders(prev) : null;
+    if (!ph) return t;
+    let changed = false;
+    const headers = { ...t.http.headers };
+    for (const [k, v] of Object.entries(headers)) {
+      if (v === MASKED && typeof ph[k] === 'string') { headers[k] = ph[k]; kept++; changed = true; }
+    }
+    return changed ? { ...t, http: { ...t.http, headers } } : t;
+  };
+  const arr = Array.isArray(toolsData) ? toolsData : Array.isArray(toolsData.tools) ? toolsData.tools : null;
+  if (!arr) return { data: toolsData, kept };
+  const mapped = arr.map(mergeOne);
+  return { data: Array.isArray(toolsData) ? mapped : { ...toolsData, tools: mapped }, kept };
+}
+
 /* ================= validation / restore ================= */
 
 /**
@@ -414,25 +516,40 @@ export function register(ctx) {
     c.res.end(JSON.stringify(bundle, null, 2));
   }));
 
-  // POST /api/backup/restore — réécrit les fichiers (atomique 0600) + upsert le store en mémoire
+  // POST /api/backup/restore — snapshot d'abord, puis réécrit les fichiers (atomique 0600) +
+  // upsert le store en mémoire (rechargé depuis les fichiers restaurés, F13/B8)
   // maxBody rehaussé : un vrai bundle (transcripts) dépasse le plafond par défaut de 1 MiB
   ctx.app.post('/api/backup/restore', wrap(ctx, 'POST', '/api/backup/restore', async (c) => {
     const v = validateBundle(c.body, ctx); // H1 : revalidation complète (workdir sandbox, ids, existence)
     const dir = dataDir(ctx);
-    const restored = { dataFiles: 0, sessions: 0, teams: 0, projects: 0, profiles: 0, skills: 0, vibeAgents: 0 };
+    const restored = { dataFiles: 0, sessions: 0, teams: 0, projects: 0, profiles: 0, skills: 0, vibeAgents: 0, maskedHeadersKept: 0 };
+
+    // F13(a) — SNAPSHOT AUTOMATIQUE D'ABORD (audit B8) : copie des data/*.json + state.db
+    // (VACUUM INTO) dans data/state-snapshots/<ts>/ + manifest minimal, AVANT toute écriture.
+    // Échec du snapshot → HttpError 500 (fail-closed) : jamais de restore sans filet.
+    const snapshot = snapshotBeforeRestore(ctx);
 
     // fichiers data/*.json (P2.10b : sessions.json EXCLU — les sessions passent par le store,
     // state.db = source unique en mode db ; pairing.json inclus — audit B8)
     const fileFor = { teams: 'teams.json', projects: 'projects.json', settings: 'settings.json', tools: 'tools.json', cron: 'cron.json', kanban: 'kanban.json', gateway: 'gateway.json', pairing: 'pairing.json' };
     for (const [key, file] of Object.entries(fileFor)) {
       if (v.data[key] === undefined) continue;
-      writeAtomic0600(path.join(dir, file), JSON.stringify(v.data[key], null, 2));
+      let content = v.data[key];
+      if (key === 'tools') {
+        // F13(c) — headers masqués « •••••• » du bundle → valeur existante de tools.json
+        // (même règle que l'import d'outils) : le secret n'est JAMAIS perdu par un restore.
+        const r = keepMaskedHeadersFromDisk(content, path.join(dir, file));
+        content = r.data;
+        restored.maskedHeadersKept += r.kept;
+      }
+      writeAtomic0600(path.join(dir, file), JSON.stringify(content, null, 2));
       restored.dataFiles++;
     }
-    // P2.10b — sessions restaurées VIA LE STORE, jamais d'écriture de sessions.json :
-    // session inconnue → insertSession(s) (mode db : UNE transaction = upsert meta + resync
-    // complet des entries) ; session existante → saveSession meta-only (pas de resync qui viderait
-    // les entries courantes) puis upsertEntry par entry (dédup par entry.id, UNE tx chacune).
+    // P2.10b — sessions restaurées VIA LE STORE, jamais d'écriture de sessions.json, et EN
+    // TRANSACTION (vérifié) : session inconnue → insertSession(s) (mode db : UNE transaction =
+    // upsert meta + resync complet des entries) ; session existante → saveSession meta-only
+    // (tx, pas de resync qui viderait les entries courantes) puis upsertEntry par entry
+    // (dédup par entry.id, UNE tx chacune).
     if (v.data.sessions) {
       for (const s of v.data.sessions) {
         const exists = typeof ctx.store.getSession === 'function' && !!ctx.store.getSession(s.id);
@@ -448,10 +565,37 @@ export function register(ctx) {
         restored.sessions++;
       }
     }
-    // upsert en mémoire pour que l'UI voie immédiatement teams/projects/settings
-    if (v.data.teams) for (const t of v.data.teams) { ctx.store.saveTeam(t); restored.teams++; }
-    if (v.data.projects) for (const p of v.data.projects) { ctx.store.saveProject(p); restored.projects++; }
-    if (v.data.settings) ctx.store.saveSettings(v.data.settings);
+    // F13(b) — RECHARGEMENT EN MÉMOIRE des stores JSON du store principal depuis les fichiers
+    // restaurés (audit B8 : sinon le prochain persist d'un poller/mutation réécrirait les
+    // fichiers restaurés avec l'état d'avant) :
+    //  - settings : l'objet live renvoyé par getSettings() est remplacé EN PLACE (les
+    //    lecteurs qui tiennent la référence voient l'état restauré immédiatement) ;
+    //  - teams/projects : synchronisation complète (les entrées absentes du bundle sont
+    //    supprimées de la mémoire, comme du fichier) ;
+    //  - sessions : upsert ci-dessus (state.db = source unique).
+    // Le champ restartRequired reste présent pour compat UI (les stores features
+    // cron/gateway/tools/pairing ne se rechargeant qu'au boot, un redémarrage reste conseillé).
+    if (v.data.settings && typeof ctx.store.getSettings === 'function') {
+      const live = ctx.store.getSettings();
+      if (live && typeof live === 'object') {
+        for (const k of Object.keys(live)) delete live[k];
+        Object.assign(live, v.data.settings);
+      }
+    }
+    if (v.data.teams && typeof ctx.store.listTeams === 'function') {
+      const wanted = new Set(v.data.teams.map((t) => t && t.id != null ? String(t.id) : null).filter(Boolean));
+      for (const t of ctx.store.listTeams()) {
+        if (t && t.id != null && !wanted.has(String(t.id)) && typeof ctx.store.deleteTeam === 'function') ctx.store.deleteTeam(t.id);
+      }
+      for (const t of v.data.teams) { ctx.store.saveTeam(t); restored.teams++; }
+    }
+    if (v.data.projects && typeof ctx.store.listProjects === 'function') {
+      const wanted = new Set(v.data.projects.map((p) => p && p.id != null ? String(p.id) : null).filter(Boolean));
+      for (const p of ctx.store.listProjects()) {
+        if (p && p.id != null && !wanted.has(String(p.id)) && typeof ctx.store.deleteProject === 'function') ctx.store.deleteProject(p.id);
+      }
+      for (const p of v.data.projects) { ctx.store.saveProject(p); restored.projects++; }
+    }
 
     // profils <homeDir>/profiles/<name>/…
     if (v.profiles.length) {
@@ -491,12 +635,15 @@ export function register(ctx) {
       }
     }
 
-    auditCall(ctx, c.ip, 'backup.restore', '-', JSON.stringify(restored));
+    auditCall(ctx, c.ip, 'backup.restore', '-', JSON.stringify(restored) + ` snapshot:${snapshot.dir}`);
     sendJson(c.res, 200, {
       ok: true,
       restored,
-      // les stores des features cron/gateway/tools ne se rechargent qu'au boot :
-      // un redémarrage du serveur est conseillé pour prendre tout le bundle en compte
+      // F13(a) — snapshot pris AVANT le restore (data/state-snapshots/<ts>/ + manifest)
+      snapshot: snapshot.dir,
+      // champ gardé pour compat UI (public/app.js) : les stores des features
+      // cron/gateway/tools ne se rechargent qu'au boot, un redémarrage reste conseillé
+      // pour prendre l'intégralité du bundle en compte
       restartRequired: true,
     });
   }), { maxBody: 64 * 1024 * 1024 }); // bundle de backup : 64 MiB max
