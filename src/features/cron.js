@@ -8,6 +8,8 @@
  *     schedule: { kind:'interval', everySec } | { kind:'cron', expr },   // expr 5 champs façon cron UNIX
  *     sessionId: string|null,                  // session de livraison (créée auto sinon : « cron: <name> »)
  *     workdir?, agent?, profile?, model?, approvalPolicy?,  // surcharges de la session cible (création auto)
+ *                                                        // F3 : la session auto a source:'cron' et
+ *                                                        // approvalPolicy:null (sauf surcharge job)
  *     deliver: { platform, roomId } | null,     // addendum v8 §24 — livraison gateway historique
  *     delivery: { type:'session', sessionId? } | { type:'gateway', platform, chatId, label? },  // v9 §48.3 (défaut session)
  *     enabled: bool,
@@ -36,8 +38,10 @@
  * Livraison gateway v9 : sendToPlatform importé de ./gateway.js (contrat §48.2, fourni par B2) — tant que
  * l'export n'existe pas, repli sur ctx.gatewaySend exposé par gateway.js (§24).
  * S1d — les DEUX chemins sont gatés côté gateway.js : avant tout sendReply, le gate est re-vérifié
- * (isRoomAllowed + isApproved si pairing actif sur la plateforme + userGateDenies si pertinent) ;
- * si refus (chat révoqué / non approuvé) → AUCUN envoi, audité « gateway.message.dropped / delivery-gate ».
+ * (isRoomAllowed + isApproved si pairing actif + userGateDenies si pertinent) ; le gate de livraison
+ * ne dépend PAS de enabled (résidu relecteur verify-S1d finding 1) : chat révoqué/non approuvé +
+ * plateforme désactivée → livraison quand même REFUSÉE. Si refus → AUCUN envoi, audité
+ * « gateway.message.dropped / delivery-gate ».
  *
  * Sécurité : prompt jamais loggué (audit = id + nom du job uniquement) ; ids validés RE_ID ;
  * workdir validé contre allowedDirs (realpath + préfixe) ; tailles plafonnées. Zéro dépendance.
@@ -256,6 +260,9 @@ function resolveJobWorkdir(ctx, job) {
 // Session de livraison du job : session liée si elle existe, sinon session dédiée « cron: <name> »
 // (recherchée par cronJobId, créée au besoin avec le même shape que POST /api/sessions).
 // v9 §48.3 : delivery {type:'session', sessionId?} prioritaire sur job.sessionId (rétrocompatible).
+// F3 (audit §1 S3 / §5 F3) : la session dédiée est créée avec source:'cron' et approvalPolicy:null
+// (sauf surcharge explicite du job) → platformApprovals.cron / platformToolsets.cron s'appliquent au
+// run via resolveRunOptions (ils ne s'appliquaient jamais quand la source était 'web').
 function ensureSession(ctx, job) {
   const linkedId =
     job.delivery && job.delivery.type === 'session' && job.delivery.sessionId
@@ -282,7 +289,11 @@ function ensureSession(ctx, job) {
     projectId: null,
     promptId: null,
     mode: null,
-    approvalPolicy: job.approvalPolicy || eff.defaultApprovalPolicy,
+    // F3 (audit §1 S3 / §5 F3) — approvalPolicy NON FIGÉ à la création : null sauf surcharge
+    // EXPLICITE du job (job.approvalPolicy, déjà whitelisté à la validation). La résolution se
+    // fait au run via resolveRunOptions → platformApprovals['cron'] > défaut ; le figer ici à
+    // eff.defaultApprovalPolicy rendait platformApprovals.cron inopérant.
+    approvalPolicy: job.approvalPolicy || null,
     kind: 'vibe',
     mistralAgentId: null,
     vibeSessionId: null,
@@ -290,6 +301,9 @@ function ensureSession(ctx, job) {
     updatedAt: now,
     activeRunId: null,
     entries: [],
+    // F3 — source 'cron' : sans ce champ la source résolvait à 'web' et platformApprovals.cron /
+    // platformToolsets.cron ne s'appliquaient jamais aux sessions de jobs cron.
+    source: 'cron',
     cronJobId: job.id, // lien retour vers le job (session dédiée)
   };
   ctx.store.insertSession(session);

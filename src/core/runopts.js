@@ -1,7 +1,10 @@
 // src/core/runopts.js — addendum v9 §48.5 (bloc B5) : options de run « façon Hermes ».
 // Module PUREMENT FONCTIONNEL (aucun import, aucune I/O) → testable à l'unité :
-//   - resolveRunOptions({ session, settings, config, soul })
-//       → { source, approvalPolicy, toolGlobs:[], promptPrefix }
+//   - resolveRunOptions({ session, settings, config, soul, logger? })
+//       → { source, approvalPolicy, toolGlobs:[], promptPrefix, profileHint, toolsetFailClosed }
+//       (`logger` est optionnel et purement injecté — le module reste sans I/O : quand un
+//        toolset est défini pour la source mais que TOUS ses globs sont invalides, on retombe
+//        en FAIL-CLOSED sur NATIVE_READONLY_TOOLS et on loggue l'événement via logger.warn)
 //   - resolveSessionRunOptions({ config, store, settings, session, gateway, readSoul })
 //       → variante « câblée » pour les ponts (vibe.js / vibe-acp.js) : lit les settings
 //         via store.getSettings(), lit le SOUL via readSoul(name) (injecté par l'appelant
@@ -14,7 +17,12 @@
 //   source          = session.gateway || session.source || 'web'
 //   approvalPolicy  = session.approvalPolicy || settings.v9.platformApprovals[source] || config.defaultApproval
 //   toolGlobs       = settings.v9.platformToolsets[source] || [] (+ NATIVE_READONLY_TOOLS forcés
-//                     quand un toolset est défini pour la source — F4 : jamais '*vcw_*')
+//                     quand un toolset est défini pour la source — F4 : jamais '*vcw_*') ;
+//                     FAIL-CLOSED (relecteur S4 finding 4) : si le toolset de la source existe
+//                     mais ne contient AUCUN glob valide, on émet quand même un --enabled-tools
+//                     restrictif (NATIVE_READONLY_TOOLS) au lieu de retomber sur « aucun
+//                     --enabled-tools » (fail-open) ; l'incident est loggué (logger injecté)
+//                     et signalé par toolsetFailClosed:true dans le résultat.
 //   promptPrefix    = (settings.v9.injectSoul !== false && soul non vide)
 //                     ? ("\n\n[SOUL]\n" + soul + "\n[/SOUL]\n").slice(0, 8000) : ''
 //                     → injecté sur le PREMIER message du run uniquement (même pattern que
@@ -69,10 +77,12 @@ function asObj(v) {
  * @param {object}  args.settings réglages persistés (data/settings.json) — clé `v9` optionnelle
  * @param {object}  args.config   config serveur (champ lu : defaultApproval)
  * @param {string}  args.soul     contenu du SOUL.md de l'agent de la session ('' si aucun)
- * @returns {{ source:string, approvalPolicy:string, toolGlobs:string[], promptPrefix:string }}
+ * @param {object}  [args.logger] logger optionnel (méthode warn) — fail-closed toolset uniquement
+ * @returns {{ source:string, approvalPolicy:string, toolGlobs:string[], promptPrefix:string,
+ *             profileHint:string, toolsetFailClosed:boolean }}
  */
 export function resolveRunOptions(args = {}) {
-  const { session, settings, config, soul } = args || {}; // null safe
+  const { session, settings, config, soul, logger } = args || {}; // null safe
   const sess = asObj(session) || {};
   const st = asObj(settings) || {};
   const cfg = asObj(config) || {};
@@ -98,12 +108,30 @@ export function resolveRunOptions(args = {}) {
 
   // toolGlobs = platformToolsets[source] || [] (chaque glob validé, plafonné)
   let toolGlobs = [];
+  // FAIL-CLOSED (relecteur S4 finding 4) : un toolset défini pour la source mais entièrement
+  // invalide ne doit JAMAIS retomber sur « aucun --enabled-tools » (fail-open : tous les
+  // outils resteraient actifs, dont les outils custom vcwx_* type=command) → on émet à la place
+  // un --enabled-tools RESTRICTIF (NATIVE_READONLY_TOOLS seuls) + log + toolsetFailClosed.
+  let toolsetFailClosed = false;
   const ts = asObj(v9.platformToolsets) || {};
   const raw = ts[source];
   if (Array.isArray(raw)) {
     toolGlobs = raw
       .filter((g) => typeof g === 'string' && RE_TOOL_GLOB.test(g))
       .slice(0, V9_GLOBS_MAX_PER_SOURCE);
+    if (raw.length > 0 && toolGlobs.length === 0) {
+      toolGlobs = [...NATIVE_READONLY_TOOLS];
+      toolsetFailClosed = true;
+    }
+  } else if (raw !== undefined && raw !== null) {
+    // valeur non tableau (settings édités à la main) = toolset illisible → fail-closed idem
+    toolGlobs = [...NATIVE_READONLY_TOOLS];
+    toolsetFailClosed = true;
+  }
+  if (toolsetFailClosed && logger && typeof logger.warn === 'function') {
+    try {
+      logger.warn(`runopts: toolset défini pour la source « ${source} » mais sans aucun glob valide — fail-closed : --enabled-tools restreint à NATIVE_READONLY_TOOLS (${toolGlobs.length} outil(s))`);
+    } catch { /* ignore */ }
   }
   // F4 (audit S4) — les toolsets sont une RESTRICTION posée par-dessus la liste de l'agent,
   // jamais un remplacement brutal : quand un toolset est défini pour la source, on force
@@ -132,7 +160,7 @@ export function resolveRunOptions(args = {}) {
     profileHint = `\n\n[Profil VibeCodeWeb : « ${agent} » — pour vcw_memory_read / vcw_memory_write / vcw_soul_read / vcw_profile_memory, passe profile="${agent}".]`;
   }
 
-  return { source, approvalPolicy, toolGlobs, promptPrefix, profileHint };
+  return { source, approvalPolicy, toolGlobs, promptPrefix, profileHint, toolsetFailClosed };
 }
 
 /**
@@ -142,10 +170,11 @@ export function resolveRunOptions(args = {}) {
  *   (readProfileSoul de profiles.js ; toute erreur → '' — un SOUL illisible ne bloque pas le run) ;
  * - gateway : opts.gateway du startRun (ex. gateway.js passe la plateforme) sert de source
  *   seulement si la session n'a ni `gateway` ni `source` (la session persistée reste prioritaire).
- * Toujours pure (readSoul injecté) : aucun import, aucune I/O directe.
+ * - logger  : optionnel, passé à resolveRunOptions (fail-closed toolset uniquement).
+ * Toujours pure (readSoul/logger injectés) : aucun import, aucune I/O directe.
  */
 export function resolveSessionRunOptions(args = {}) {
-  const { config, store, settings, session, gateway, readSoul } = args || {}; // null safe
+  const { config, store, settings, session, gateway, readSoul, logger } = args || {}; // null safe
   const st = settings !== undefined ? settings : (store && typeof store.getSettings === 'function' ? store.getSettings() : {});
   const sess = asObj(session) || {};
 
@@ -165,7 +194,7 @@ export function resolveSessionRunOptions(args = {}) {
     eff = { ...sess, gateway };
   }
 
-  return resolveRunOptions({ session: eff, settings: st, config, soul });
+  return resolveRunOptions({ session: eff, settings: st, config, soul, logger });
 }
 
 /**

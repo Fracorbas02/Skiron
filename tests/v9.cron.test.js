@@ -247,6 +247,11 @@ function serverEnv() {
     TELEGRAM_BOT_TOKEN: TG_TOKEN,
     VIBECODEWEB_TELEGRAM_API_BASE: `http://127.0.0.1:${tgPort}`,
     VIBECODEWEB_GATEWAY_POLL_SEC: '1',
+    // fix(S3) — résidu S1d : le gate de livraison ne dépend plus de `enabled` (pairing actif par
+    // défaut + chat 424242 non approuvé → livraison bloquée). Ces tests vérifient la LIVRAISON
+    // elle-même, pas le gate : pairing désactivé ici (les tests de gate vivent dans
+    // tests/fix-S1.test.js / tests/v9.pairing.test.js / tests/fix-S3.test.js).
+    VIBECODEWEB_PAIRING: '0',
   };
 }
 

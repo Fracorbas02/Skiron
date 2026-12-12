@@ -105,12 +105,16 @@
  *     Slack : « D… »/« d… » = DM, insensible à la casse des deux côtés (/^d/i).
  *   - S1d — gate de LIVRAISON : sendToPlatform (export B2) et ctx.gatewaySend (§24, utilisé par la
  *     livraison cron §24 legacy) re-vérifient le gate AVANT tout sendReply (isRoomAllowed H2 +
- *     isApproved si pairing actif sur la plateforme + userGateDenies si userId pertinent) : si
+ *     isApproved si pairing actif + userGateDenies si userId pertinent) : si
  *     refus → AUCUN envoi, audité « gateway.message.dropped / delivery-gate » (clé platform:chatId,
  *     jamais de contenu). La livraison cron v9 (delivery gateway) passe par sendToPlatform donc est
- *     couverte. « Pairing actif » pour une plateforme = !VIBECODEWEB_PAIRING=0 + gateApplies + plateforme
- *     live en entrée (enabled : poll/webhook actifs) — plateforme désactivée = aucun entrant traité,
- *     la livraison relève alors de la config admin explicite (comme POST /api/gateway/:platform/send).
+ *     couverte. « Pairing actif » = !VIBECODEWEB_PAIRING=0 + gateApplies — le gate de LIVRAISON ne
+ *     dépend PAS de enabled (résidu relecteur verify-S1d finding 1 : chat révoqué/non approuvé +
+ *     plateforme désactivée → livraison quand même REFUSÉE, fail-closed) ; `enabled` ne garde son
+ *     rôle que pour le gate ENTRANT (poll off / webhook 404 B5). Si rt.deliverySend est absent,
+ *     sendToPlatform retombe en fail-closed (aucun envoi, audité « delivery-gate-missing »).
+ *   - F3 (audit §1 S3 / §5 F3) — les sessions créées par ensureRoom ont approvalPolicy = null (non
+ *     figé) : la policy est résolue au run (resolveRunOptions : platformApprovals[gateway] > défaut).
  *   - S1d — TOCTOU commandes : handleCommand re-vérifie gateDeniesAtDrain juste avant CHAQUE reply()
  *     → révocation/allowlist entre le check initial et l'envoi = aucune réponse envoyée (audité).
  */
@@ -170,15 +174,23 @@ const WA_WEBHOOK_RL_MAX = 30; // M8 — 30 requêtes/min/IP sur le webhook Whats
 // process, il n'y a qu'un seul runtime actif.
 let gatewayRuntime = null;
 
+// Hook de test (pattern __test des autres features) : permet de simuler un runtime SANS
+// deliverySend pour couvrir le fallback fail-closed de sendToPlatform (S1d résidu).
+export const __test = {
+  setGatewayRuntime: (rt) => { gatewayRuntime = rt; },
+};
+
 /**
  * Envoi d'un texte vers une room d'une plateforme (telegram|discord|slack|whatsapp) — logique
  * interne de la gateway rendue publique pour les autres blocs (B3 : livraison cron → gateway).
  * - platform inconnue → 404 ; plateforme non configurée (token absent) → 503 ;
  *   chatId invalide pour la plateforme → 400 ; text vide ou > maxLen (défaut platform.textMax) → 400.
  * - S1d — GATE DE LIVRAISON : avant tout sendReply, le gate est re-vérifié via rt.deliverySend
- *   (isRoomAllowed H2 + isApproved si pairing actif sur la plateforme + userGateDenies si
- *   opts.userId pertinent) : si refus → AUCUN envoi, audité « gateway.message.dropped /
- *   delivery-gate » (clé platform:chatId, jamais de contenu) → false.
+ *   (isRoomAllowed H2 + isApproved si pairing actif + userGateDenies si opts.userId pertinent) :
+ *   si refus → AUCUN envoi, audité « gateway.message.dropped / delivery-gate » (clé platform:chatId,
+ *   jamais de contenu) → false. Le gate de livraison dépend de l'état du PAIRING, pas du live
+ *   (enabled) de la plateforme (résidu S1d relecteur). Si rt.deliverySend est absent →
+ *   FALLBACK FAIL-CLOSED : aucun envoi, audité « delivery-gate-missing » → false.
  * - succès → true ; refus du gate ou échec réseau de l'envoi → false (jamais de throw réseau,
  *   jamais de secret loggué).
  */
@@ -198,10 +210,17 @@ export async function sendToPlatform(ctx, platform, chatId, text, opts = {}) {
     // S1d — re-check du gate de livraison avant tout sendReply (voir rt.deliverySend dans register) :
     // si le gate refuse (room hors allowlist H2, chat non approuvé avec pairing actif, user hors
     // allowlist si opts.userId) → aucun envoi, audité « delivery-gate », retour false.
-    const send = typeof rt.deliverySend === 'function'
-      ? rt.deliverySend
-      : (p, r, tx) => p.sendReply(r, tx).then(() => true).catch(() => false);
-    return await send(pf, roomId, t, opts.userId);
+    // RÉSIDU S1d (relecteur verify-S1d finding 1) — FALLBACK FAIL-CLOSED : si rt.deliverySend est
+    // absent (runtime incomplet), on N'ENVOIE RIEN (jamais de sendReply sans gate) → audité
+    // « delivery-gate-missing », retour false.
+    if (typeof rt.deliverySend !== 'function') {
+      auditCall(c, pf.key, 'gateway.message.dropped', `${pf.key}:${roomId}`, 'delivery-gate-missing'); // jamais de contenu
+      if (c && c.logger && typeof c.logger.warn === 'function') {
+        try { c.logger.warn(`gateway ${pf.key}: livraison vers la room ${roomId} REFUSÉE — gate de livraison indisponible (deliverySend absent, fail-closed) — aucun envoi`); } catch { /* ignore */ }
+      }
+      return false;
+    }
+    return await rt.deliverySend(pf, roomId, t, opts.userId);
   } catch (e) {
     if (c && c.logger && typeof c.logger.warn === 'function') {
       try { c.logger.warn(`gateway ${pf.key}: sendToPlatform a échoué:`, String((e && e.message) || e).slice(0, 120)); } catch { /* ignore */ }
@@ -937,13 +956,14 @@ export function register(ctx) {
   }
 
   /* ---------- S1d — gate de LIVRAISON (sendToPlatform export B2 + ctx.gatewaySend §24 + cron B3) ---------- */
-  // « Pairing actif » pour une plateforme = barrière en vigueur SUR CETTE plateforme : pairing non
-  // désactivé (VIBECODEWEB_PAIRING!=0) + gateApplies + plateforme LIVE en entrée (enabled : poll
-  // actif / webhook ouvert). Plateforme désactivée → aucun entrant n'est traité (poll off, webhook
-  // 404 B5), la barrière ne s'y applique pas et la livraison sortante relève de la configuration
-  // admin explicite (comme POST /api/gateway/:platform/send).
+  // « Pairing actif » pour une plateforme = barrière en vigueur : pairing non désactivé
+  // (VIBECODEWEB_PAIRING!=0) + gateApplies. RÉSIDU S1d (relecteur verify-S1d finding 1) : le gate de
+  // LIVRAISON ne dépend PAS de pf.enabled — il dépend de l'état du pairing, pas du live. La
+  // condition `enabled` reste pour le gate ENTRANT (poll : `if (!enabled) return` ; webhook 404
+  // B5) : plateforme désactivée = aucun entrant traité, mais une livraison sortante vers un
+  // chat NON approuvé/révoqué reste REFUSÉE même plateforme off (fail-closed).
   function pairingActiveFor(pf) {
-    return !pairingDisabled && gateApplies(pairing.data, true) && store.data[pf.key].enabled === true;
+    return !pairingDisabled && gateApplies(pairing.data, true);
   }
   // Re-vérifie le gate AVANT toute livraison sortante (sendReply hors message entrant) :
   // isRoomAllowed (H2) + isApproved (si pairing actif sur la plateforme) + userGateDenies (si un
@@ -1007,7 +1027,10 @@ export function register(ctx) {
       projectId: null,
       promptId: null,
       mode: null,
-      approvalPolicy: eff.defaultApprovalPolicy,
+      // F3 (audit §1 S3 / §5 F3) — approvalPolicy NON FIGÉ à la création (null) : la résolution se
+      // fait au run via resolveRunOptions → platformApprovals[source] (source = gateway) > défaut.
+      // Le figer ici à eff.defaultApprovalPolicy rendait platformApprovals[source] inopérant.
+      approvalPolicy: null,
       kind: 'vibe',
       mistralAgentId: null,
       vibeSessionId: null,

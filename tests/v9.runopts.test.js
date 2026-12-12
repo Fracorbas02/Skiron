@@ -18,6 +18,7 @@ import {
   APPROVAL_POLICIES,
   SOUL_MAX_CHARS,
   V9_GLOBS_MAX_PER_SOURCE,
+  NATIVE_READONLY_TOOLS,
 } from '../src/core/runopts.js';
 import { createStore } from '../src/core/store.js';
 
@@ -27,7 +28,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 test('resolveRunOptions — défauts (source web, policy config, pas de toolsets ni SOUL)', () => {
   const r = resolveRunOptions({ session: {}, settings: {}, config: { defaultApproval: 'smart-approve' }, soul: '' });
-  assert.deepEqual(r, { source: 'web', approvalPolicy: 'smart-approve', toolGlobs: [], promptPrefix: '', profileHint: '' });
+  assert.deepEqual(r, { source: 'web', approvalPolicy: 'smart-approve', toolGlobs: [], promptPrefix: '', profileHint: '', toolsetFailClosed: false });
 });
 
 test('resolveRunOptions — matrice des sources', () => {
@@ -41,8 +42,8 @@ test('resolveRunOptions — matrice des sources', () => {
   assert.equal(resolveRunOptions({ session: { gateway: 'TELEGRAM' }, settings: {}, config: cfg, soul: '' }).source, 'web');
   assert.equal(resolveRunOptions({ session: { source: 'x'.repeat(40) }, settings: {}, config: cfg, soul: '' }).source, 'web');
   // entrées non objets → défauts sûrs
-  assert.deepEqual(resolveRunOptions({}), { source: 'web', approvalPolicy: 'smart-approve', toolGlobs: [], promptPrefix: '', profileHint: '' });
-  assert.deepEqual(resolveRunOptions(null), { source: 'web', approvalPolicy: 'smart-approve', toolGlobs: [], promptPrefix: '', profileHint: '' });
+  assert.deepEqual(resolveRunOptions({}), { source: 'web', approvalPolicy: 'smart-approve', toolGlobs: [], promptPrefix: '', profileHint: '', toolsetFailClosed: false });
+  assert.deepEqual(resolveRunOptions(null), { source: 'web', approvalPolicy: 'smart-approve', toolGlobs: [], promptPrefix: '', profileHint: '', toolsetFailClosed: false });
 });
 
 test('resolveRunOptions — approvalPolicy : session > platformApprovals[source] > config.defaultApproval', () => {
@@ -66,20 +67,49 @@ test('resolveRunOptions — approvalPolicy : session > platformApprovals[source]
   assert.ok(APPROVAL_POLICIES.includes('ask') && APPROVAL_POLICIES.includes('auto-approve'));
 });
 
-test('resolveRunOptions — toolGlobs par source (validation + plafond)', () => {
+test('resolveRunOptions — toolGlobs par source (validation + plafond + F4 NATIVE_READONLY_TOOLS)', () => {
   const settings = { v9: { platformToolsets: { telegram: ['fs_*', '*vcw_*', 'bad glob', 42, '', 'mcp__vibecodeweb-tools__*'], discord: ['*'] } } };
   const r = resolveRunOptions({ session: { gateway: 'telegram' }, settings, config: {}, soul: '' });
-  assert.deepEqual(r.toolGlobs, ['fs_*', '*vcw_*', 'mcp__vibecodeweb-tools__*']);
+  // F4 (6dffbe0) — plus de '*vcw_*' forcé : les natifs read-only explicites sont ajoutés à la place
+  assert.deepEqual(r.toolGlobs, ['fs_*', '*vcw_*', 'mcp__vibecodeweb-tools__*', ...NATIVE_READONLY_TOOLS]);
+  assert.equal(r.toolsetFailClosed, false);
   assert.deepEqual(resolveRunOptions({ session: {}, settings, config: {}, soul: '' }).toolGlobs, []);
-  // v9.2 — '*vcw_*' est TOUJOURS ajouté (les outils MCP du pont ne doivent jamais être verrouillés)
-  assert.deepEqual(resolveRunOptions({ session: { gateway: 'discord' }, settings, config: {}, soul: '' }).toolGlobs, ['*', '*vcw_*']);
-  // plafond à V9_GLOBS_MAX_PER_SOURCE (+1 constant pour le '*vcw_*' forcé)
+  // F4 — '*vcw_*' n'est plus forcé ; seuls les NATIVE_READONLY_TOOLS accompagnent le toolset
+  assert.deepEqual(resolveRunOptions({ session: { gateway: 'discord' }, settings, config: {}, soul: '' }).toolGlobs, ['*', ...NATIVE_READONLY_TOOLS]);
+  assert.ok(!resolveRunOptions({ session: { gateway: 'discord' }, settings, config: {}, soul: '' }).toolGlobs.includes('*vcw_*'));
+  // plafond à V9_GLOBS_MAX_PER_SOURCE (+ NATIVE_READONLY_TOOLS forcés)
   const many = { v9: { platformToolsets: { web: Array.from({ length: 100 }, (_, i) => `g${i}_*`) } } };
   const capped = resolveRunOptions({ session: {}, settings: many, config: {}, soul: '' }).toolGlobs;
-  assert.equal(capped.length, V9_GLOBS_MAX_PER_SOURCE + 1);
-  assert.ok(capped.includes('*vcw_*'), '*vcw_* conservé même au plafond');
+  assert.equal(capped.length, V9_GLOBS_MAX_PER_SOURCE + NATIVE_READONLY_TOOLS.length);
+  for (const t of NATIVE_READONLY_TOOLS) assert.ok(capped.includes(t), t + ' conservé même au plafond');
   // platformToolsets non objet → []
   assert.deepEqual(resolveRunOptions({ session: {}, settings: { v9: { platformToolsets: 'x' } }, config: {}, soul: '' }).toolGlobs, []);
+  // FAIL-CLOSED (relecteur S4 finding 4) : toolset défini pour la source mais tous les globs
+  // invalides → PAS de retour à « aucun --enabled-tools » (fail-open) mais liste RESTRICTIVE
+  // NATIVE_READONLY_TOOLS + flag + log (logger injecté)
+  const warns = [];
+  const fc = resolveRunOptions({
+    session: { gateway: 'telegram' },
+    settings: { v9: { platformToolsets: { telegram: ['!!!invalid'] } } },
+    config: {}, soul: '',
+    logger: { warn: (m) => warns.push(String(m)) },
+  });
+  assert.equal(fc.toolsetFailClosed, true, 'toolsetFailClosed levé');
+  assert.deepEqual(fc.toolGlobs, [...NATIVE_READONLY_TOOLS], '--enabled-tools restrictif (read-only) émis malgré le toolset invalide');
+  assert.equal(warns.length, 1, 'événement fail-closed loggué via le logger injecté');
+  assert.ok(/fail-closed/.test(warns[0]) && warns[0].includes('telegram'));
+  // variante : mélange invalide (tableau non vide filtré à zéro)
+  const fc2 = resolveRunOptions({ session: { gateway: 'telegram' }, settings: { v9: { platformToolsets: { telegram: ['bad glob', 42] } } }, config: {}, soul: '' });
+  assert.equal(fc2.toolsetFailClosed, true);
+  assert.deepEqual(fc2.toolGlobs, [...NATIVE_READONLY_TOOLS]);
+  // valeur non tableau (settings édités à la main) → fail-closed idem
+  const fc3 = resolveRunOptions({ session: { gateway: 'telegram' }, settings: { v9: { platformToolsets: { telegram: 'fs_*' } } }, config: {}, soul: '' });
+  assert.equal(fc3.toolsetFailClosed, true);
+  assert.deepEqual(fc3.toolGlobs, [...NATIVE_READONLY_TOOLS]);
+  // tableau vide explicite → PAS de fail-closed (pas de glob invalide ; comportement F4 conservé)
+  const empty = resolveRunOptions({ session: {}, settings: { v9: { platformToolsets: { web: [] } } }, config: {}, soul: '' });
+  assert.equal(empty.toolsetFailClosed, false);
+  assert.deepEqual(empty.toolGlobs, []);
 });
 
 test('resolveRunOptions — injection du SOUL (promptPrefix) et troncature à 8000 car.', () => {
@@ -118,7 +148,8 @@ test('resolveSessionRunOptions — settings via store, SOUL via readSoul, gatewa
   assert.deepEqual(calls, ['neo']);
   assert.equal(r.source, 'telegram');
   assert.equal(r.approvalPolicy, 'ask');
-  assert.deepEqual(r.toolGlobs, ['fs_*', '*vcw_*']); // v9.2 : '*vcw_*' toujours forcé
+  assert.deepEqual(r.toolGlobs, ['fs_*', ...NATIVE_READONLY_TOOLS]); // F4 : natifs read-only forcés, plus de '*vcw_*'
+  assert.equal(r.toolsetFailClosed, false);
   assert.equal(r.promptPrefix, '\n\n[SOUL]\nSOUL-DE-neo\n[/SOUL]\n');
   // la session persistée reste prioritaire sur l'option gateway
   const r2 = resolveSessionRunOptions({ config: {}, store, session: { gateway: 'discord', agent: '' }, gateway: 'telegram', readSoul });
@@ -399,7 +430,8 @@ test('intégration — session gateway:telegram : --approval-policy ask, --enabl
   // §48.5 — approvalPolicy résolue : session('') → platformApprovals.telegram('ask')
   assert.equal(argValue(args, '--approval-policy'), 'ask');
   // §48.5 — toolsets par source appliqués via --enabled-tools (stub annonce le flag dans --help)
-  assert.deepEqual(argAll(args, '--enabled-tools'), ['fs_*', '*vcw_*']);
+  // F4 — plus de '*vcw_*' forcé : les NATIVE_READONLY_TOOLS explicites sont passés à la place
+  assert.deepEqual(argAll(args, '--enabled-tools'), ['fs_*', '*vcw_*', ...NATIVE_READONLY_TOOLS]);
   // agent de la session passé tel quel
   assert.equal(argValue(args, '--agent'), 'neo');
   // §48.5 — prefix SOUL injecté dans le PREMIER -p uniquement
@@ -426,7 +458,7 @@ test('intégration — 2e message : --resume, PAS de prefix SOUL, policy de la s
   const args = spawnWithPrompt('deuxième message');
   assert.equal(argValue(args, '--resume'), 'fake-sess-1');
   assert.equal(argValue(args, '--approval-policy'), 'ask'); // la policy de la source s'applique à chaque run
-  assert.deepEqual(argAll(args, '--enabled-tools'), ['fs_*', '*vcw_*']);
+  assert.deepEqual(argAll(args, '--enabled-tools'), ['fs_*', '*vcw_*', ...NATIVE_READONLY_TOOLS]); // F4
   const p = argValue(args, '-p');
   assert.ok(!p.includes('[SOUL]'), 'pas de SOUL au 2e run (resume)');
   assert.ok(p.endsWith('deuxième message'));
@@ -572,7 +604,7 @@ test('intégration ACP — set_mode résolu, enabled_tools, prefix SOUL au 1er p
     assert.equal(setMode.modeId, 'ask'); // §48.5 — policy résolue (platformApprovals.telegram)
     const toolsOpt = reqs.find((r) => r.method === 'session/set_config_option' && r.configId === 'enabled_tools');
     assert.ok(toolsOpt, 'set_config_option enabled_tools reçu');
-    assert.deepEqual(toolsOpt.value, ['fs_*', '*vcw_*']); // toolsets par source
+    assert.deepEqual(toolsOpt.value, ['fs_*', '*vcw_*', ...NATIVE_READONLY_TOOLS]); // toolsets par source + F4 natifs read-only
     const prompts = reqs.filter((r) => r.method === 'session/prompt').map((r) => r.prompt[0].text);
     assert.equal(prompts.length, 1);
     assert.ok(prompts[0].startsWith('\n\n[SOUL]\n') && prompts[0].includes(SOUL_TEXT) && prompts[0].includes('salut acp') && prompts[0].includes('Profil VibeCodeWeb : « neo »'));
@@ -698,4 +730,73 @@ test('v9.2 — profileHint : le nom du profil de la session est injecté (agent 
   // agent invalide / absent → pas de hint
   assert.equal(resolveRunOptions({ session: { agent: '../evil' }, settings: {}, config: {}, soul: '' }).profileHint, '');
   assert.equal(resolveRunOptions({ session: {}, settings: {}, config: {}, soul: '' }).profileHint, '');
+});
+
+/* ================= F3 (audit §1 S3 / §5 F3) — sessions créées via les VRAIS chemins ================= */
+// ensureRoom (gateway) et ensureSession (cron) créent la session avec approvalPolicy NON figé
+// (null) → la policy résolue au run vient de platformApprovals[source] (source = gateway / 'cron').
+
+test('F3 — session créée via ensureRoom (POST /api/gateway/telegram/chats) : approvalPolicy null + spawn « --approval-policy ask » (platformApprovals.telegram)', async () => {
+  // vrai chemin de création de room → ensureRoom (pas de session fabriquée à la main)
+  const link = await api('POST', '/api/gateway/telegram/chats', { chatId: '555000777', label: 'room s3 f3' });
+  assert.equal(link.status, 201, link.text);
+  const sid = link.json.chat.sessionId;
+  assert.ok(sid);
+  // F3 : la session persistée a approvalPolicy null (non figé) et gateway 'telegram'
+  const g = await api('GET', `/api/sessions/${sid}`);
+  assert.equal(g.status, 200);
+  assert.equal(g.json.session.approvalPolicy, null, 'F3 : ensureRoom ne fige plus approvalPolicy (null)');
+  assert.equal(g.json.session.gateway, 'telegram');
+  // run sur cette session → la policy résolue = platformApprovals.telegram ('ask' seedé)
+  const send = await api('POST', `/api/sessions/${sid}/messages`, { text: 'salut room s3 f3' });
+  assert.equal(send.status, 202, send.text);
+  await waitRunDone(sid);
+  const args = spawnWithPrompt('salut room s3 f3');
+  assert.equal(argValue(args, '--approval-policy'), 'ask', 'F3 : platformApprovals.telegram appliqué au spawn (session créée via ensureRoom)');
+  assert.deepEqual(argAll(args, '--enabled-tools'), ['fs_*', '*vcw_*', ...NATIVE_READONLY_TOOLS]);
+  // le log serveur trace la source résolue
+  const slog = fs.readFileSync(serverLogFile, 'utf8');
+  assert.ok(slog.includes('source=telegram'));
+  assert.ok(slog.includes('policy=ask'));
+});
+
+test('F3 — session cron créée via ensureSession (POST /api/cron + /run) : source « cron », approvalPolicy null + spawn « --approval-policy ask » (platformApprovals.cron)', async () => {
+  // réglage platformApprovals.cron = 'ask' (la seed ne contient que telegram)
+  const put = await api('PUT', '/api/settings', {
+    v9: { platformApprovals: { telegram: 'ask', cron: 'ask' }, platformToolsets: { telegram: ['fs_*', '*vcw_*'] }, injectSoul: true },
+  });
+  assert.equal(put.status, 200);
+  assert.equal(put.json.v9.platformApprovals.cron, 'ask');
+  try {
+    // job cron (delivery session par défaut) → ensureSession crée la session dédiée au run
+    const job = await api('POST', '/api/cron', {
+      name: 's3-cron-f3', prompt: 'rappel s3 cron f3 {{now}}', schedule: { kind: 'interval', everySec: 3600 }, enabled: false,
+    });
+    assert.equal(job.status, 201, job.text);
+    const jid = job.json.job.id;
+    const run = await api('POST', `/api/cron/${jid}/run`, {});
+    assert.equal(run.status, 202, run.text);
+    const sid = run.json.sessionId;
+    assert.ok(sid);
+    // F3 : la session dédiée a source 'cron' (plus 'web') et approvalPolicy null (non figé)
+    const g = await api('GET', `/api/sessions/${sid}`);
+    assert.equal(g.status, 200);
+    assert.equal(g.json.session.source, 'cron', 'F3 : ensureSession pose source=cron');
+    assert.equal(g.json.session.approvalPolicy, null, 'F3 : ensureSession ne fige plus approvalPolicy (null)');
+    assert.equal(g.json.session.cronJobId, jid);
+    await waitRunDone(sid);
+    const args = spawnWithPrompt('rappel s3 cron f3');
+    assert.equal(argValue(args, '--approval-policy'), 'ask', 'F3 : platformApprovals.cron appliqué au spawn (session créée via ensureSession)');
+    // pas de toolset pour la source 'cron' → aucun --enabled-tools
+    assert.deepEqual(argAll(args, '--enabled-tools'), []);
+    const slog = fs.readFileSync(serverLogFile, 'utf8');
+    assert.ok(slog.includes('source=cron'), 'log serveur : source=cron');
+    assert.ok(slog.includes('policy=ask'));
+  } finally {
+    // restaure la seed v9 (telegram uniquement) pour ne pas polluer d'éventuels tests suivants
+    const restore = await api('PUT', '/api/settings', {
+      v9: { platformApprovals: { telegram: 'ask' }, platformToolsets: { telegram: ['fs_*', '*vcw_*'] }, injectSoul: true },
+    });
+    assert.equal(restore.status, 200);
+  }
 });
