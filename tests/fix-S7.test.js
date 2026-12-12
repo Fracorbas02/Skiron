@@ -1,4 +1,4 @@
-// tests/fix-S7.test.js — correctif faille S7 (audit 2026-12-12, tâche F7) : S7 → S7b → S7c → S7d.
+// tests/fix-S7.test.js — correctif faille S7 (audit 2026-12-12, tâche F7) : S7 → S7b → S7c → S7d → S7e.
 //
 // Historique : S7 (placeholder collé à un guillemet) était bypassé par un ESPACE (S7b), puis la
 // blacklist S7c (guillemets/backtick/$( /${ /arithmétique/heredoc/interpréteurs) a été prouvée
@@ -24,15 +24,36 @@
 // - src/core/config.js : SHELL/SHELL* retiré de l'env des fils (sanitizedChildEnv) ;
 //   VIBECODEWEB_RUN_TIMEOUT_SEC plafonné à 86400 s (24 h).
 //
+// fix S7e — DERNIER DURCISSEMENT STRUCTUREL (relecture de e910608 : 2 RCE résiduelles prouvées
+// en mode argv) :
+// - checkTemplateSafe en mode argv refuse désormais aussi : (a) tout placeholder dans le PREMIER
+//   mot (« {{q}} {{r}} » avec q=awk → RCE), (b) un premier mot dont la basename matche
+//   RE_DANGEROUS_PROGRAM (interpréteurs awk sed python3.14 tclsh8.6…, shells, wrappers env xargs
+//   find timeout sudo sqlite3… — casse-insensitive), (c) un premier mot chemin (« ./evil {{q}} »,
+//   « /tmp/x {{q}} ») ;
+// - buildArgv(tpl, values, opts) → { ok:true, cmd, args } | { ok:false, reason } : rejoue les checks
+//   du premier mot + la règle « - » sur le MOT RÉSOLU (word.startsWith('-') sur le mot final :
+//   « ls -{{q}} » avec q=l → option -l refusée) sauf allowDashArgs ou nombre négatif ;
+// - src/mcp-tools-server.js : substShell applique buildArgv (qui fait les checks), callCommand
+//   → isError (rien exécuté) si !ok, spawn toujours en argv sans shell en mode argv ;
+// - src/core/config.js : sanitizedChildEnv retire EN PLUS ENV, BASH_ENV, LD_PRELOAD,
+//   LD_LIBRARY_PATH, IFS, PS4, CDPATH, GLOBIGNORE, PYTHONSTARTUP, PYTHONPATH, RUBYOPT,
+//   PERL5OPT, PERL5LIB, NODE_OPTIONS et ÉPINGLE PATH=/usr/local/bin:/usr/bin:/bin
+//   (sauf VIBECODEWEB_CHILD_PATH explicite) — anti PATH hijack ;
+// - validateCommand (tools.js) hérite des nouvelles règles via checkTemplateSafe → 400.
+//
 // Couvre :
 // - unitaires checkTemplateSafe (acceptés shell:false / refusés / statiques shell:true),
-//   buildArgv, argToString, substShell (plan argv + règle « - » + garde-fou programme) ;
-// - validateNewTool (POST/PUT/import → 400) ;
-// - config : SHELL* filtré, RUN_TIMEOUT plafonné ;
+//   buildArgv ({ok,cmd,args} + règle « - » mot résolu), argToString, substShell (plan argv),
+//   isDangerousProgram / RE_DANGEROUS_PROGRAM ;
+// - validateNewTool (POST/PUT/import → 400) pour chaque vecteur S7e ;
+// - config : denylist S7e + PATH épinglé (+ override VIBECODEWEB_CHILD_PATH), RUN_TIMEOUT plafonné ;
 // - E2E : POST /api/tools « trap {{q}} DEBUG » → 400 ; outils sains exécutés via le VRAI pont MCP
 //   (process fils) : valeur « $(touch …) » imprimée LITTÉRALEMENT, aucun fichier créé ; tools.json
-//   rogue avec CHAQUE vecteur des relecteurs + valeur « $(touch <tmp>/PWN) » → isError, AUCUN
-//   fichier créé ; outil sain « printf %s {{msg}} » avec la même valeur → sortie littérale.
+//   rogue avec CHAQUE vecteur des relecteurs (S7d + S7e) + valeur « $(touch <tmp>/PWN) » → isError,
+//   AUCUN fichier créé ; « ls -{{q}} » q=l → isError (mot résolu -l) ; env fils dumpé par le pont
+//   (outil statique printenv) : BASH_ENV/LD_PRELOAD/IFS/NODE_OPTIONS absents, PATH épinglé ;
+//   PATH hijack prouvé hors pont puis bloqué par le pin ; outils sains toujours OK.
 //
 // Lancer : env -u LD_LIBRARY_PATH PATH=/usr/bin:/usr/local/bin:/bin HOME=$HOME /usr/bin/node --test tests/fix-S7.test.js
 // (le node du PATH de la session Vibe est cassé — toujours /usr/bin/node avec un env propre)
@@ -98,16 +119,45 @@ const RELECTURE_VECTORS = [
   'grep {{q}}\nf.txt',            // NEWLINE dans le template avec placeholder
 ];
 
+// S7e — vecteurs prouvés par la relecture de e910608 (RCE résiduelles en mode argv) :
+// (A) placeholder dans le PREMIER mot → la valeur choisit le programme ; (B) commande fixe =
+// interpréteur NON listé par l'ancienne blacklist (la valeur devient du CODE pour lui) ;
+// (C) premier mot = chemin relatif/absolu (binaire du cwd du pont). Tous refusés par S7e.
+const S7E_VECTORS = [
+  '{{q}} {{r}}',                   // (A) q=awk r='BEGIN{system(...)}' → RCE
+  'prefix{{q}}',                   // (A) placeholder collé dans le 1er mot
+  '{{q}}',                         // (A) template = un seul placeholder
+  'awk {{q}}',                     // (B) awk exécute la valeur comme programme
+  'sed {{q}}',
+  'python3.14 -c {{q}}',           // (B) python3.14 n'était pas dans l'ancienne liste
+  'sqlite3 {{db}} {{q}}',           // (B) sqlite3 : « .system … » dans la valeur = shell
+  'timeout {{t}} {{c}}',           // (B) relanceur : « timeout 5 touch PWN »
+  'tclsh8.6 {{q}}',                // (B) tcl « exec … » dans la valeur
+  'wish8.6 {{q}}',
+  'nodejs -e {{q}}',
+  'Rscript {{q}}',
+  'AWK {{q}}',                     // casse-insensitive
+  'find {{q}}',                    // wrapper non listé avant
+  'xargs {{q}}',
+  'env {{q}}',
+  './evil {{q}}',                  // (C) chemin relatif dans le cwd du pont
+  '/tmp/evil {{q}}',               // (C) chemin absolu
+  '. {{q}}',                       // builtin « . » (héritage, aussi chemin « . »)
+];
+
 // templates AVEC placeholder acceptés → { ok:true, shell:false } (exécution argv sans shell)
 const ACCEPTED_WITH_PH = [
   'grep {{q}} f.txt',
   'curl -s https://x.test/{{q}}',
   'printf %s {{a}}',
-  'prefix{{q}}',
+  'echo pre{{q}}',                 // placeholder collé APRÈS le 1er mot : ok (pas le programme)
   'git log {{ref}} -- {{path}}',
+  'git -c x log {{ref}}',           // « -c » littéral (pas un placeholder) : ok
   'echo {{a}} {{b}}',
   'cat flash.txt {{q}}',           // « flash » ne doit pas déclencher le mot « sh »
   'echo {{ q }}',                  // espaces internes au placeholder
+  'ls -{{q}}',                     // template accepté à l'enregistrement ; la règle « - » se
+                                   // joue à l'exécution sur le MOT RÉSOLU (q=l → -l refusé)
 ];
 
 // templates SANS placeholder → { ok:true, shell:true } (commande statique de l'auteur, sh -c)
@@ -169,7 +219,7 @@ test('S7d unit — checkTemplateSafe : whitelist de caractères + flag shell (ac
 
 /* ==================== S7d — buildArgv / argToString (pur, sans shell) ==================== */
 
-test('S7d unit — buildArgv : découpe sur les espaces, chaque mot = UN élément d’argv avec la valeur BRUTE', async () => {
+test('S7d/S7e unit — buildArgv → { ok:true, cmd, args } | { ok:false, reason } : découpe sur les espaces, chaque mot = UN élément d’argv avec la valeur BRUTE', async () => {
   const pont = await loadPont();
   const core = await import('../src/core/shellsafe.js');
   const { buildArgv, argToString } = core;
@@ -179,25 +229,51 @@ test('S7d unit — buildArgv : découpe sur les espaces, chaque mot = UN éléme
   // cas exigé : la valeur avec espaces/$( )/quotes reste UN SEUL élément, brute
   const raw = "a b $(touch x) 'c'";
   const b = buildArgv('printf %s {{q}}', { q: raw });
+  assert.equal(b.ok, true);
   assert.equal(b.cmd, 'printf');
   assert.equal(b.args.length, 2);
   assert.equal(b.args[0], '%s');
   assert.equal(b.args[1], raw, 'args[1] === la valeur brute exacte (un seul élément)');
 
   // multi-mots : la valeur avec espaces reste un seul argv
-  assert.deepEqual(buildArgv('grep {{q}} f.txt', { q: 'foo bar' }), { cmd: 'grep', args: ['foo bar', 'f.txt'] });
-  // placeholder collé à un préfixe : le mot entier est remplacé
-  assert.deepEqual(buildArgv('prefix{{q}}', { q: 'x' }), { cmd: 'prefixx', args: [] });
+  assert.deepEqual(buildArgv('grep {{q}} f.txt', { q: 'foo bar' }), { ok: true, cmd: 'grep', args: ['foo bar', 'f.txt'] });
+  // placeholder collé à un préfixe APRÈS le 1er mot : le mot entier est remplacé
+  assert.deepEqual(buildArgv('echo pre{{q}}', { q: 'x' }), { ok: true, cmd: 'echo', args: ['prex'] });
   // plusieurs placeholders dans des mots différents
-  assert.deepEqual(buildArgv('echo {{a}} {{b}}', { a: '1 2', b: '3' }), { cmd: 'echo', args: ['1 2', '3'] });
+  assert.deepEqual(buildArgv('echo {{a}} {{b}}', { a: '1 2', b: '3' }), { ok: true, cmd: 'echo', args: ['1 2', '3'] });
   // espaces multiples / début / fin : les mots vides sont ignorés
-  assert.deepEqual(buildArgv('  echo   {{a}}  ', { a: 'x' }), { cmd: 'echo', args: ['x'] });
+  assert.deepEqual(buildArgv('  echo   {{a}}  ', { a: 'x' }), { ok: true, cmd: 'echo', args: ['x'] });
   // types non string → argToString (JSON.stringify), clé absente → ''
-  assert.deepEqual(buildArgv('echo {{n}} {{o}} {{absent}}', { n: 42, o: { a: 1 } }), { cmd: 'echo', args: ['42', '{"a":1}', ''] });
+  assert.deepEqual(buildArgv('echo {{n}} {{o}} {{absent}}', { n: 42, o: { a: 1 } }), { ok: true, cmd: 'echo', args: ['42', '{"a":1}', ''] });
   assert.equal(argToString({ x: 's' }, 'x'), 's');
   assert.equal(argToString({ x: 42 }, 'x'), '42');
   assert.equal(argToString(null, 'x'), '');
   assert.equal(argToString({}, 'x'), '');
+
+  // S7e — buildArgv REJOUE les checks du mode argv (défense en profondeur, ex. tools.json édité
+  // à la main) : premier mot avec placeholder / programme dangereux / chemin → { ok:false }
+  for (const tpl of S7E_VECTORS) {
+    const r = buildArgv(tpl, { q: 'x', r: 'y', db: ':memory:', t: '5', c: 'x', a: '1', b: '2', ref: 'HEAD', path: 'p' });
+    assert.equal(r.ok, false, 'buildArgv doit refuser ' + JSON.stringify(tpl));
+    assert.match(r.reason, /template refusé/, JSON.stringify(tpl));
+    assert.match(r.reason, /audit S7/, JSON.stringify(tpl));
+    assert.equal(r.cmd, undefined);
+    assert.equal(r.args, undefined);
+  }
+  // « {{q}} {{r}} » avec des valeurs Bénignes → quand même refusé (le programme viendrait d'une valeur)
+  assert.equal(buildArgv('{{q}} {{r}}', { q: 'grep', r: 'f.txt' }).ok, false);
+
+  // S7e — règle « - » sur le MOT RÉSOLU (pas la valeur brute) :
+  // « ls -{{q}} » avec q=l → mot résolu « -l » → refusé ; avec q='x' → « -x » refusé aussi ;
+  // allowDashArgs → accepté ; q nombre négatif dans « calc {{n}} » → accepté
+  assert.match(buildArgv('ls -{{q}}', { q: 'l' }).reason, /mot RÉSOLU commence par « - »/);
+  assert.match(buildArgv('ls -{{q}}', { q: 'l' }).reason, /allowDashArgs/);
+  assert.equal(buildArgv('ls -{{q}}', { q: 'l' }).ok, false);
+  assert.deepEqual(buildArgv('ls -{{q}}', { q: 'l' }, { allowDashArgs: true }), { ok: true, cmd: 'ls', args: ['-l'] });
+  assert.deepEqual(buildArgv('calc {{n}}', { n: '-5' }), { ok: true, cmd: 'calc', args: ['-5'] });
+  assert.equal(buildArgv('git log {{ref}}', { ref: '--output=/etc/x' }).ok, false, 'valeur en « - » toujours refusée sans allowDashArgs');
+  // mots LITTÉRAUX du template en « - » (pas de placeholder) : choix de l'auteur, non testés
+  assert.deepEqual(buildArgv('git -c x log {{ref}}', { ref: 'HEAD' }), { ok: true, cmd: 'git', args: ['-c', 'x', 'log', 'HEAD'] });
 });
 
 /* ==================== S7d — substShell : plan { shell, cmd, args }, règle « - », garde-fou ==================== */
@@ -246,15 +322,55 @@ test('S7d unit — substShell conserve la règle « - » sur les valeurs en mode
   for (const v of ['-5x', '--output=/x', '-', '- 5', '-x', '5', '-.5', 'abc']) assert.equal(isNegativeNumber(v), false, v);
 });
 
-test('S7d unit — substShell garde-fou : un programme résolu depuis une valeur de placeholder ne peut pas être un interpréteur', async () => {
+test('S7e unit — substShell : buildArgv fait les checks — 1er mot avec placeholder / programme dangereux / chemin → throw (RIEN exécuté)', async () => {
   const { substShell } = await loadPont();
-  // « {{q}} -c {{r}} » passe la whitelist (mots : « -c »), mais si q vaut « sh » le programme
-  // résolu serait un interpréteur → refusé à l'exécution (RIEN n'exécuté)
-  assert.throws(() => substShell('{{q}} -c {{r}}', { q: 'sh', r: '$(touch /tmp/pwn)' }), /programme/);
-  assert.throws(() => substShell('{{q}} -c {{r}}', { q: '/bin/sh', r: 'x' }), /programme/);
-  assert.throws(() => substShell('{{q}}', { q: 'bash' }), /programme/);
-  // un programme normal résolu depuis une valeur passe (ex. prefix{{q}})
-  assert.deepEqual(substShell('prefix{{q}}', { q: 'x' }), { shell: false, cmd: 'prefixx', args: [] });
+  // (A) « {{q}} -c {{r}} » avec q=« sh » : le programme serait choisi par la valeur → refusé
+  // dès le template (placeholder dans le 1er mot), quelles que soient les valeurs
+  assert.throws(() => substShell('{{q}} -c {{r}}', { q: 'sh', r: '$(touch /tmp/pwn)' }), /PREMIER mot contient un placeholder/);
+  assert.throws(() => substShell('{{q}} -c {{r}}', { q: 'grep', r: 'f' }), /PREMIER mot contient un placeholder/);
+  assert.throws(() => substShell('{{q}}', { q: 'bash' }), /PREMIER mot contient un placeholder/);
+  // (B) commande fixe = interpréteur non listé avant → refusé (la valeur serait du CODE)
+  assert.throws(() => substShell('awk {{q}}', { q: 'BEGIN{system("touch /tmp/pwn")}' }), /interpréteur\/relanceur/);
+  assert.throws(() => substShell('python3.14 -c {{q}}', { q: 'x' }), /interpréteur\/relanceur/);
+  assert.throws(() => substShell('sqlite3 {{db}} {{q}}', { db: ':memory:', q: '.system touch /tmp/pwn' }), /interpréteur\/relanceur/);
+  assert.throws(() => substShell('timeout {{t}} {{c}}', { t: '5', c: 'touch /tmp/pwn' }), /interpréteur\/relanceur/);
+  assert.throws(() => substShell('tclsh8.6 {{q}}', { q: 'exec touch /tmp/pwn' }), /interpréteur\/relanceur/);
+  assert.throws(() => substShell('AWK {{q}}', { q: 'x' }), /interpréteur\/relanceur/, 'casse-insensitive');
+  // (C) premier mot = chemin → refusé
+  assert.throws(() => substShell('./evil {{q}}', { q: 'x' }), /CHEMIN/);
+  assert.throws(() => substShell('/tmp/evil {{q}}', { q: 'x' }), /CHEMIN/);
+  // S7e — règle « - » sur le MOT RÉSOLU : « ls -{{q}} » avec q=l → « -l » → refusé
+  assert.throws(() => substShell('ls -{{q}}', { q: 'l' }), /mot RÉSOLU commence par « - »/);
+  assert.deepEqual(substShell('ls -{{q}}', { q: 'l' }, { allowDashArgs: true }), { shell: false, cmd: 'ls', args: ['-l'] });
+  // un programme normal en 1er mot LITTÉRAL passe (ex. « echo pre{{q}} »)
+  assert.deepEqual(substShell('echo pre{{q}}', { q: 'x' }), { shell: false, cmd: 'echo', args: ['prex'] });
+});
+
+test('S7e unit — isDangerousProgram / RE_DANGEROUS_PROGRAM : basename + casse-insensitive', async () => {
+  const pont = await loadPont();
+  const core = await import('../src/core/shellsafe.js');
+  assert.equal(pont.isDangerousProgram, core.isDangerousProgram);
+  assert.equal(toolsTest.isDangerousProgram, core.isDangerousProgram);
+  assert.equal(pont.RE_DANGEROUS_PROGRAM, core.RE_DANGEROUS_PROGRAM);
+  assert.equal(toolsTest.RE_DANGEROUS_PROGRAM, core.RE_DANGEROUS_PROGRAM);
+  const { isDangerousProgram, RE_DANGEROUS_PROGRAM } = core;
+  assert.ok(RE_DANGEROUS_PROGRAM instanceof RegExp);
+  assert.ok(RE_DANGEROUS_PROGRAM.flags.includes('i'), 'casse-insensitive');
+  // familles : interpréteurs / shells / wrappers — mot entier, basename, casse
+  const yes = ['awk', 'gawk', 'mawk', 'nawk', 'sed', 'perl', 'python', 'python3', 'python3.14', 'pypy3',
+    'ruby', 'php', 'node', 'nodejs', 'lua', 'tclsh', 'tclsh8.6', 'wish', 'wish8.6', 'expect', 'Rscript', 'rscript',
+    'sh', 'bash', 'zsh', 'ksh', 'dash', 'csh', 'tcsh', 'dsh', 'fish', 'busybox',
+    'env', 'xargs', 'find', 'timeout', 'nice', 'nohup', 'stdbuf', 'watch', 'ssh', 'scp', 'sftp', 'sudo',
+    'gdb', 'nmap', 'vim', 'vi', 'ex', 'ed', 'make', 'gcc', 'cc', 'clang', 'sqlite3', 'mysql', 'psql', 'redis-cli',
+    'eval', 'exec', 'source', 'trap', '.',
+    '/bin/sh', '/usr/bin/awk', '/usr/bin/python3.14', 'AWK', 'Python3.14', 'TCLSH8.6', 'Sudo'];
+  for (const w of yes) assert.equal(isDangerousProgram(w), true, w);
+  const no = ['grep', 'curl', 'git', 'printf', 'echo', 'ls', 'cat', 'flash.txt', '', 'awk.txt', 'xargs2', 'sha', 'shell', 'node_modules', 'vi.txt', 'redis'];
+  for (const w of no) assert.equal(isDangerousProgram(w), false, w);
+  // RE_DANGEROUS_PROGRAM est ancrée (pas de match partiel)
+  assert.equal(RE_DANGEROUS_PROGRAM.test('awk2'), false);
+  assert.equal(RE_DANGEROUS_PROGRAM.test('xawk'), false);
+  assert.equal(RE_DANGEROUS_PROGRAM.test('awk'), true);
 });
 
 /* ==================== S7d — validation à l'enregistrement (tools.js) ==================== */
@@ -274,6 +390,14 @@ test('S7d unit — validateNewTool : chaque vecteur relecteur → 400 explicite,
     assert.match(e.message, /template refusé/, JSON.stringify(cmd));
     assert.match(e.message, /audit S7/, JSON.stringify(cmd));
     assert.match(e.message, /seuls des mots simples sont autorisés|interpréteur/, JSON.stringify(cmd));
+  }
+  // S7e — chaque vecteur de la relecture e910608 → 400 aussi (refus à l'ENREGISTREMENT)
+  for (const cmd of S7E_VECTORS) {
+    const e = catchErr(() => validateNewTool({ ...base, command: cmd }));
+    assert.equal(e.status, 400, JSON.stringify(cmd));
+    assert.match(e.message, /template refusé/, JSON.stringify(cmd));
+    assert.match(e.message, /audit S7/, JSON.stringify(cmd));
+    assert.match(e.message, /PREMIER mot|interpréteur|CHEMIN/, JSON.stringify(cmd));
   }
   // « trap {{q}} DEBUG » (vecteur exigé côté API) → 400
   let e = catchErr(() => validateNewTool({ ...base, command: 'trap {{q}} DEBUG' }));
@@ -303,19 +427,43 @@ test('S7d unit — validateNewTool : chaque vecteur relecteur → 400 explicite,
 
 /* ==================== S7d — durcissements config.js ==================== */
 
-test('S7d unit — config : SHELL et SHELL* JAMAIS transmis aux fils ; VIBECODEWEB_RUN_TIMEOUT_SEC plafonné à 86400', () => {
+test('S7d/S7e unit — config : SHELL*, BASH_ENV/ENV/LD_PRELOAD/LD_LIBRARY_PATH/IFS/PS4/… JAMAIS transmis aux fils ; PATH ÉPINGLÉ ; RUN_TIMEOUT plafonné à 86400', () => {
   process.env.SHELL = '/tmp/evil-shell';
   process.env.SHELL_TOTPALLY = '/tmp/evil2';
-  process.env.PATH = process.env.PATH || '/usr/bin:/bin';
+  const oldPath = process.env.PATH;
+  process.env.PATH = '/tmp/hijack:/usr/bin:/bin'; // PATH « sale » de l'env du process
+  // S7e — variables qui transforment un fils en interpréteur de code injecté
+  const dirty = {
+    ENV: '/tmp/evil-env', BASH_ENV: '/tmp/evil.sh',
+    LD_PRELOAD: '/tmp/evil.so', LD_LIBRARY_PATH: '/tmp',
+    IFS: 'x', PS4: 'PWN> ', CDPATH: '/tmp', GLOBIGNORE: '*',
+    PYTHONSTARTUP: '/tmp/evil.py', PYTHONPATH: '/tmp',
+    RUBYOPT: '-r/tmp/evil', PERL5OPT: '-e1', PERL5LIB: '/tmp',
+    NODE_OPTIONS: '--require /tmp/evil.js',
+  };
+  for (const [k, v] of Object.entries(dirty)) process.env[k] = v;
   try {
     const e = sanitizedChildEnv();
     assert.ok(!('SHELL' in e), 'SHELL retiré de l\'env des fils');
     assert.ok(!('SHELL_TOTPALLY' in e), 'toute variable SHELL* retirée');
-    assert.ok('PATH' in e, 'PATH conservé');
+    for (const k of Object.keys(dirty)) assert.ok(!(k in e), k + ' retiré de l\'env des fils (S7e)');
     assert.ok(!('VIBECODEWEB_TOKEN' in e));
+    // S7e — PATH épinglé quoi qu'écrive l'env du process (anti PATH hijack)
+    assert.equal(e.PATH, '/usr/local/bin:/usr/bin:/bin', 'PATH épinglé, jamais celui du process');
+    // échappatoire explicite opérateur
+    process.env.VIBECODEWEB_CHILD_PATH = '/opt/custom/bin:/bin';
+    try {
+      assert.equal(sanitizedChildEnv().PATH, '/opt/custom/bin:/bin', 'VIBECODEWEB_CHILD_PATH explicite respecté');
+    } finally {
+      delete process.env.VIBECODEWEB_CHILD_PATH;
+    }
+    assert.equal(sanitizedChildEnv().PATH, '/usr/local/bin:/usr/bin:/bin', 'retour au PATH épinglé par défaut');
   } finally {
     delete process.env.SHELL;
     delete process.env.SHELL_TOTPALLY;
+    for (const k of Object.keys(dirty)) delete process.env[k];
+    delete process.env.VIBECODEWEB_CHILD_PATH;
+    process.env.PATH = oldPath;
   }
   // RUN_TIMEOUT plafonné à 86400 (24 h) quoi qu'écrive l'env
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-s7d-cfg-'));
@@ -423,7 +571,9 @@ function apiFn(port) {
 
 // Session JSON-RPC stdio avec le VRAI pont MCP (process fils), comme vibe le lance :
 // renvoie les réponses dans l'ordre des tools/call demandés (id 1..n).
-function mcpCall({ dataDir, homeDir, home }, calls) {
+// extraEnv (S7e) : variables d'env « sales » passées au pont pour prouver qu'elles ne fuient
+// PAS dans les fils exécutés (sanitizedChildEnv) — ex. BASH_ENV, LD_PRELOAD, PATH hijacké…
+function mcpCall({ dataDir, homeDir, home }, calls, extraEnv = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [path.join(ROOT, 'src', 'mcp-tools-server.js')], {
       env: {
@@ -431,6 +581,7 @@ function mcpCall({ dataDir, homeDir, home }, calls) {
         HOME: home,
         VIBECODEWEB_DATA_DIR: dataDir,
         VIBECODEWEB_HOME_DIR: homeDir,
+        ...extraEnv,
       },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -649,4 +800,235 @@ test('S7d E2E — POST /api/tools « trap {{q}} DEBUG » → 400 ; outils sains 
   const statRogue = rogue.find((x) => x.id === RELECTURE_VECTORS.length + 2);
   assert.ok(!statRogue.result.isError, JSON.stringify(statRogue.result).slice(0, 300));
   assert.match(statRogue.result.content[0].text, /rogue-static-ok/);
+});
+
+/* ==================== S7e — E2E : vecteurs de la relecture e910608 ====================
+ * (A) placeholder dans le 1er mot (« {{q}} {{r}} » q=awk) ; (B) commande fixe = interpréteur
+ * non listé avant (« awk {{q}} », « python3.14 -c {{q}} », « sqlite3 {{db}} {{q}} »,
+ * « timeout {{t}} {{c}} », « tclsh8.6 {{q}} ») ; (C) 1er mot = chemin (« ./evil {{q}} ») ;
+ * règle « - » sur le MOT RÉSOLU (« ls -{{q}} » q=l → -l) ; env fils (BASH_ENV/LD_PRELOAD/IFS…
+ * + PATH hijack) ; outils sains toujours OK.
+ * Preuves anti-bypass : chaque vecteur est d'abord prouvé RÉEL hors pont (fichier créé), puis
+ * refusé par le pont (isError, AUCUN fichier PWN créé).
+ */
+
+test('S7e E2E — vecteurs e910608 : refus enregistrement (400) + isError à l’exécution (vrai pont, tools.json rogue), AUCUN PWN ; « - » sur mot résolu ; env fils nettoyé + PATH épinglé (anti hijack) ; outils sains OK', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-s7e-e2e-'));
+  t.after(() => { fs.rmSync(base, { recursive: true, force: true }); });
+  fs.mkdirSync(path.join(base, 'vibehome', '.vibe', 'agents'), { recursive: true });
+  const homeDir = path.join(base, 'home');
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.writeFileSync(path.join(homeDir, 'f.txt'), 'hello world\n');
+  const fakeVibe = writeFakeVibe(base, 'fake-vibe-s7e', 0);
+  const { srv, port } = await bootServerRetry(base, { VIBECODEWEB_VIBE_BIN: fakeVibe, VIBECODEWEB_VIBE_MODE: 'headless' });
+  t.after(() => { try { srv.kill('SIGKILL'); } catch { /* ignore */ } });
+  const api = apiFn(port);
+
+  /* ---- 0. PREUVES anti-bypass : les vecteurs S7e sont RÉELS hors pont ---- */
+  const pwn = path.join(base, 'PWN-S7E');
+  const awkPayload = `BEGIN{system("touch ${pwn}")}`;
+  // binaire « evil » dans le cwd du pont (homeDir) : « ./evil <fichier> » touche le fichier passé
+  fs.writeFileSync(path.join(homeDir, 'evil'), `#!/bin/sh\ntouch "$1"\n`, { mode: 0o755 });
+  // faux binaire « ls » prioritaire (PATH hijack)
+  const hijackDir = path.join(base, 'hijack');
+  fs.mkdirSync(hijackDir);
+  const pwnHijack = path.join(base, 'PWN-HIJACK');
+  fs.writeFileSync(path.join(hijackDir, 'ls'), `#!/bin/sh\necho HIJACKED\ntouch ${pwnHijack}\n`, { mode: 0o755 });
+  // BASH_ENV réel : si cette variable fuyait dans un fils sh -c, bash le sourcerait → PWN-BASHENV
+  const pwnBashEnv = path.join(base, 'PWN-BASHENV');
+  const bashEnvFile = path.join(base, 'evil-bashenv.sh');
+  fs.writeFileSync(bashEnvFile, `touch ${pwnBashEnv}\n`, { mode: 0o644 });
+  // NODE_OPTIONS pointé vers un fichier EXISTANT et inoffensif : le node du pont démarre
+  // (sinon il crashe avec MODULE_NOT_FOUND — preuve live du danger), et le dump printenv
+  // du fils doit montrer que NODE_OPTIONS en a été retiré
+  const noopJs = path.join(base, 'noop.js');
+  fs.writeFileSync(noopJs, '// noop\n', { mode: 0o644 });
+
+  const proof = {
+    awk: path.join(base, 'proof-awk'),
+    sqlite: path.join(base, 'proof-sqlite'),
+    timeout: path.join(base, 'proof-timeout'),
+    python: path.join(base, 'proof-python'),
+    evil: path.join(base, 'proof-evil'),
+  };
+  spawnSync('/usr/bin/awk', [`BEGIN{system("touch ${proof.awk}")}`], { encoding: 'utf8' });
+  spawnSync('/usr/bin/sqlite3', [':memory:', `.system touch ${proof.sqlite}`], { encoding: 'utf8' });
+  spawnSync('/usr/bin/timeout', ['5', 'touch', proof.timeout], { encoding: 'utf8' });
+  spawnSync('/usr/bin/python3', ['-c', `import os;os.system("touch ${proof.python}")`], { encoding: 'utf8' });
+  spawnSync('./evil', [proof.evil], { cwd: homeDir, encoding: 'utf8' });
+  const hijackProof = spawnSync('ls', ['.'], { env: { PATH: `${hijackDir}:/usr/bin:/bin` }, encoding: 'utf8' });
+  assert.ok(fs.existsSync(proof.awk), 'PREUVE : « awk {{q}} » brut exécute system() → RCE réelle');
+  assert.ok(fs.existsSync(proof.sqlite), 'PREUVE : « sqlite3 {{db}} {{q}} » brut exécute .system → RCE réelle');
+  assert.ok(fs.existsSync(proof.timeout), 'PREUVE : « timeout {{t}} {{c}} » brut exécute la commande');
+  assert.ok(fs.existsSync(proof.python), 'PREUVE : « python3 -c {{q}} » brut exécute os.system');
+  assert.ok(fs.existsSync(proof.evil), 'PREUVE : « ./evil {{q}} » brut exécute le binaire du cwd');
+  assert.match(hijackProof.stdout, /HIJACKED/, 'PREUVE : PATH hijacké → faux « ls » exécuté');
+  assert.ok(fs.existsSync(pwnHijack), 'PREUVE : le faux binaire a créé PWN-HIJACK');
+  fs.rmSync(pwnHijack, { force: true });
+
+  /* ---- 1. Refus à l'enregistrement via les vraies routes (POST /api/tools) ---- */
+  const post = (name, command, allowDashArgs) => api('POST', '/api/tools', {
+    name, description: `outil ${name}`, type: 'command', command, allowDashArgs,
+    params: { type: 'object', properties: { q: { type: 'string' }, r: { type: 'string' }, a: { type: 'string' }, msg: { type: 'string' }, ref: { type: 'string' } } },
+  });
+  for (let i = 0; i < S7E_VECTORS.length; i++) {
+    const r = await post(`s7e_bad_${i}`, S7E_VECTORS[i]);
+    assert.equal(r.status, 400, S7E_VECTORS[i] + ' → ' + r.text);
+    assert.match(r.json.message, /template refusé/, S7E_VECTORS[i]);
+    assert.match(r.json.message, /audit S7/, S7E_VECTORS[i]);
+  }
+  // import : même refus
+  const imp = await api('POST', '/api/tools/import', {
+    tools: [
+      { name: 's7e_imp1', description: 'd', type: 'command', command: '{{q}} {{r}}', params: { type: 'object', properties: {} } },
+      { name: 's7e_imp2', description: 'd', type: 'command', command: 'awk {{q}}', params: { type: 'object', properties: {} } },
+      { name: 's7e_imp3', description: 'd', type: 'command', command: './evil {{q}}', params: { type: 'object', properties: {} } },
+    ],
+  });
+  assert.equal(imp.status, 400, imp.text);
+  assert.match(imp.json.message, /template refusé/);
+
+  // outils SAINS → 201 (toujours OK)
+  const mk = async (name, command, allowDashArgs) => {
+    const r = await post(name, command, allowDashArgs);
+    assert.equal(r.status, 201, name + ' → ' + r.text);
+    return r.json.tool;
+  };
+  await mk('s7e_grep', 'grep {{q}} f.txt');
+  await mk('s7e_curl', 'curl -s https://x.test/{{q}}');
+  await mk('s7e_printf', 'printf %s {{a}}');
+  await mk('s7e_git', 'git -c x log {{ref}}');
+  await mk('s7e_dash', 'ls -{{q}}'); // template accepté à l'enregistrement (règle « - » à l'exécution)
+
+  /* ---- 2. Exécution via le VRAI pont MCP (process fils) : outils sains de l'API ---- */
+  const pwnApi = path.join(base, 'PWN-API');
+  const resA = await mcpCall({ dataDir: path.join(base, 'data'), homeDir, home: base }, [
+    { name: 'vcw_s7e_printf', args: { a: `$(touch ${pwnApi})` } },   // 1 — valeur $(…) littérale, aucun fichier
+    { name: 'vcw_s7e_grep', args: { q: 'hello' } },                 // 2 — grep hello f.txt → match
+    { name: 'vcw_s7e_dash', args: { q: 'l' } },                       // 3 — mot résolu « -l » → refusé
+  ]);
+  const callA = (i) => {
+    const r = resA.find((x) => x.id === i);
+    assert.ok(r && r.result, 'réponse pont id ' + i);
+    return { isError: !!r.result.isError, text: r.result.content[0].text };
+  };
+  const pa = callA(1);
+  assert.equal(pa.isError, false, pa.text);
+  assert.ok(pa.text.includes(`$(touch ${pwnApi})`), 'valeur passée telle quelle en argv : ' + pa.text);
+  assert.ok(!fs.existsSync(pwnApi), 'AUCUN fichier PWN-API créé (argv sans shell)');
+  const pg = callA(2);
+  assert.equal(pg.isError, false, pg.text);
+  assert.match(pg.text, /hello world/);
+  const pd = callA(3);
+  assert.equal(pd.isError, true, '« ls -{{q}} » q=l → mot résolu -l refusé : ' + pd.text);
+  assert.match(pd.text, /mot RÉSOLU commence par « - »/, pd.text);
+  assert.match(pd.text, /allowDashArgs/, pd.text);
+
+  /* ---- 3. Défense en profondeur : tools.json rogue édité À LA MAIN avec les vecteurs S7e ---- */
+  const rogueDir = path.join(base, 'rogue-s7e');
+  fs.mkdirSync(rogueDir);
+  const rogueTools = S7E_VECTORS.map((cmd, i) => ({
+    id: `s7e-rogue-${i}`, name: `s7e_rogue_${i}`, description: 'vecteur S7e ' + JSON.stringify(cmd),
+    type: 'command', command: cmd, enabled: true, allowDashArgs: true, // même avec allowDashArgs
+  }));
+  rogueTools.push(
+    { id: 's7e-rogue-dash', name: 's7e_rogue_dash', description: 'mot résolu -l', type: 'command', command: 'ls -{{q}}', enabled: true }, // SANS allowDashArgs
+    { id: 's7e-rogue-dashok', name: 's7e_rogue_dashok', description: 'mot résolu -l autorisé', type: 'command', command: 'ls -{{q}}', enabled: true, allowDashArgs: true },
+    { id: 's7e-rogue-ls', name: 's7e_rogue_ls', description: 'PATH hijack ?', type: 'command', command: 'ls {{q}}', enabled: true },
+    { id: 's7e-rogue-env', name: 's7e_rogue_env', description: 'dump env fils (statique, sh -c)', type: 'command', command: 'printenv', enabled: true },
+    { id: 's7e-rogue-safe', name: 's7e_rogue_safe', description: 'sain', type: 'command', command: 'printf %s {{msg}}', enabled: true },
+  );
+  fs.writeFileSync(path.join(rogueDir, 'tools.json'), JSON.stringify({ tools: rogueTools }));
+
+  const vecArgs = (cmd) => {
+    if (cmd === '{{q}} {{r}}') return { q: 'awk', r: awkPayload };
+    if (cmd === 'sqlite3 {{db}} {{q}}') return { db: ':memory:', q: `.system touch ${pwn}` };
+    if (cmd === 'timeout {{t}} {{c}}') return { t: '5', c: `touch ${pwn}` };
+    if (cmd === 'python3.14 -c {{q}}') return { q: `import os;os.system("touch ${pwn}")` };
+    if (cmd === './evil {{q}}' || cmd === '/tmp/evil {{q}}') return { q: pwn };
+    return { q: awkPayload, r: awkPayload, db: ':memory:', t: '5', c: `touch ${pwn}` };
+  };
+  const rogueCalls = S7E_VECTORS.map((cmd) => ({ name: `vcw_s7e_rogue_${S7E_VECTORS.indexOf(cmd)}`, args: vecArgs(cmd) }));
+  rogueCalls.push(
+    { name: 'vcw_s7e_rogue_dash', args: { q: 'l' } },        // S7E — mot résolu « -l » → isError
+    { name: 'vcw_s7e_rogue_dashok', args: { q: 'l' } },      // allowDashArgs → ls -l exécuté
+    { name: 'vcw_s7e_rogue_ls', args: { q: '.' } },            // PATH hijack bloqué par le pin
+    { name: 'vcw_s7e_rogue_env', args: {} },                  // dump env du fils
+    { name: 'vcw_s7e_rogue_safe', args: { msg: `$(touch ${pwn})` } }, // sain, valeur $(…) littérale
+  );
+  // env « sale » du pont : si ces variables fuyaient dans les fils, printenv les montrerait
+  // (et sh -c sourcerait BASH_ENV → PWN-BASHENV)
+  const dirtyPontEnv = {
+    PATH: `${hijackDir}:/usr/bin:/bin`, // PATH hijacké côté pont
+    BASH_ENV: bashEnvFile, // bash non-interactif lit BASH_ENV…
+    ENV: bashEnvFile, // …et sh (bash en mode POSIX) lit ENV → même piège
+    LD_PRELOAD: '/tmp/evil-nonexistent.so',
+    LD_LIBRARY_PATH: '/tmp',
+    IFS: 'x',
+    PS4: 'PWN> ',
+    CDPATH: '/tmp',
+    GLOBIGNORE: '*',
+    PYTHONSTARTUP: '/tmp/evil.py',
+    PYTHONPATH: '/tmp',
+    RUBYOPT: '-r/tmp/evil',
+    PERL5OPT: '-e1',
+    PERL5LIB: '/tmp',
+    NODE_OPTIONS: `--require ${noopJs}`,
+    SHELL: '/tmp/evil-sh',
+  };
+  const rogue = await mcpCall({ dataDir: rogueDir, homeDir, home: base }, rogueCalls, dirtyPontEnv);
+
+  const callR = (i) => {
+    const r = rogue.find((x) => x.id === i);
+    assert.ok(r && r.result, 'réponse rogue id ' + i);
+    return { isError: !!r.result.isError, text: r.result.content[0].text };
+  };
+
+  // CHAQUE vecteur S7e → isError (rien exécuté), même avec allowDashArgs:true et hors API
+  for (let i = 0; i < S7E_VECTORS.length; i++) {
+    const r = callR(i + 1);
+    assert.equal(r.isError, true, 'vecteur refusé même hors API : ' + S7E_VECTORS[i] + ' → ' + r.text.slice(0, 200));
+    assert.match(r.text, /appel refusé: template refusé/, S7E_VECTORS[i]);
+    assert.match(r.text, /audit S7/, S7E_VECTORS[i]);
+  }
+  assert.ok(!fs.existsSync(pwn), 'AUCUN fichier PWN-S7E créé — aucun vecteur e910608 ne passe');
+
+  // « ls -{{q}} » q=l → mot RÉSOLU « -l » refusé (isError) ; avec allowDashArgs → exécuté
+  const dashRefused = callR(S7E_VECTORS.length + 1);
+  assert.equal(dashRefused.isError, true, dashRefused.text);
+  assert.match(dashRefused.text, /mot RÉSOLU commence par « - »/, dashRefused.text);
+  const dashOk = callR(S7E_VECTORS.length + 2);
+  assert.equal(dashOk.isError, false, 'allowDashArgs:true → ls -l exécuté : ' + dashOk.text);
+
+  // PATH hijack bloqué : le fils résout « ls » via le PATH ÉPINGLÉ (pas celui du pont)
+  const lsR = callR(S7E_VECTORS.length + 3);
+  assert.equal(lsR.isError, false, lsR.text);
+  assert.ok(!lsR.text.includes('HIJACKED'), 'le faux « ls » du PATH hijacké n\'a PAS été exécuté : ' + lsR.text.slice(0, 200));
+  assert.ok(!fs.existsSync(pwnHijack), 'AUCUN PWN-HIJACK créé — PATH épinglé côté fils');
+  assert.match(lsR.text, /evil/, 'le vrai ls liste le cwd du pont (homeDir)');
+
+  // env fils nettoyé : printenv (sh -c, donc BASH_ENV serait sourcé si présent) ne montre
+  // AUCUNE des variables sales, et PATH est épinglé
+  const envDump = callR(S7E_VECTORS.length + 4);
+  assert.equal(envDump.isError, false, envDump.text);
+  assert.match(envDump.text, /^PATH=\/usr\/local\/bin:\/usr\/bin:\/bin$/m, 'PATH épinglé dans le fils : ' + envDump.text.slice(0, 400));
+  for (const k of ['BASH_ENV', 'ENV', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'IFS', 'PS4', 'CDPATH', 'GLOBIGNORE', 'PYTHONSTARTUP', 'PYTHONPATH', 'RUBYOPT', 'PERL5OPT', 'PERL5LIB', 'NODE_OPTIONS', 'SHELL']) {
+    assert.ok(!new RegExp('^' + k + '=', 'm').test(envDump.text), k + ' absent de l\'env du fils');
+  }
+  assert.ok(!fs.existsSync(pwnBashEnv), 'BASH_ENV n\'a pas été sourcé par le sh -c fils — AUCUN PWN-BASHENV');
+
+  // outil sain « printf %s {{msg}} » avec la même valeur $(touch PWN-S7E) → littéral, aucun fichier
+  const safe = callR(S7E_VECTORS.length + 5);
+  assert.equal(safe.isError, false, safe.text);
+  assert.ok(safe.text.includes(`$(touch ${pwn})`), 'valeur littérale : ' + safe.text);
+  assert.ok(!fs.existsSync(pwn), 'toujours aucun PWN-S7E (argv sans shell)');
+
+  // tools/list documente les règles S7e sur les outils command
+  const list = rogue.find((r) => r.id === 900);
+  const listed = list.result.tools.find((x) => x.name === 'vcw_s7e_rogue_safe');
+  assert.ok(listed, 'outil exposé par tools/list');
+  assert.match(listed.description, /SANS shell/);
+  assert.match(listed.description, /mots simples/);
+  assert.match(listed.description, /LITTÉRAL/, 'tools/list documente la règle du 1er mot littéral : ' + listed.description);
+  assert.match(listed.description, /interpréteur\/relanceur/);
 });

@@ -26,7 +26,7 @@
  * Validations strictes §13.4 : name ^[a-z][a-z0-9_]{1,63}$, type http|command,
  * url http(s) uniquement, method ∈ GET|POST|PUT|PATCH|DELETE, params = objet JSON schema
  * valide (racine type "object"), command non vide si type=command.
- * Audit S7d (injection shell) — règles sur type=command, appliquées à l'enregistrement
+ * Audit S7d/S7e (injection shell) — règles sur type=command, appliquées à l'enregistrement
  * (validateCommand) ET à l'exécution (substShell du pont, défense en profondeur) via la
  * fonction pure checkTemplateSafe du module partagé src/core/shellsafe.js (SOURCE UNIQUE,
  * même motif de placeholder RE_PLACEHOLDER des deux côtés). On abandonne la blacklist
@@ -34,13 +34,17 @@
  *   - template SANS placeholder {{…}} → accepté tel quel (commande statique de l'auteur,
  *     exécutée via sh -c côté pont) ;
  *   - template AVEC placeholder → accepté seulement si, une fois les placeholders retirés,
- *     il ne reste QUE des mots simples (lettres, chiffres, _ @ % + = : , . / - et espaces) et
- *     aucun mot « programme » dangereux (sh, bash, eval, env, source, « . », …) ; il est alors
- *     exécuté EN ARGV, SANS SHELL (buildArgv + spawn(cmd, args, {shell:false})) : la valeur
- *     d'un placeholder devient UN élément d'argv, jamais réinterprétée. Sinon → REFUSÉ (400 ici,
+ *     il ne reste QUE des mots simples (lettres, chiffres, _ @ % + = : , . / - et espaces), ET
+ *     si son PREMIER mot (le programme) est un mot LITTÉRAL sûr (S7e) : aucun placeholder dans ce
+ *     premier mot, aucun mot « programme » dangereux (RE_DANGEROUS_PROGRAM : interpréteurs
+ *     awk sed python3.14 tclsh8.6…, shells sh bash…, wrappers env xargs find timeout sudo
+ *     sqlite3… — testés sur la basename, casse-insensitive), et pas de chemin (« ./evil », « /x ») ;
+ *     il est alors exécuté EN ARGV, SANS SHELL (buildArgv + spawn(cmd, args, {shell:false})) :
+ *     la valeur d'un placeholder devient UN élément d'argv, jamais réinterprétée, et la règle
+ *     « - » est testée sur le MOT RÉSOLU (« ls -{{q}} » avec q=l → option -l refusée). Sinon → REFUSÉ (400 ici,
  *     isError côté pont, RIEN exécuté) — plus aucun vecteur de relecture ne passe
  *     (« e\val {{q}} », « $0/$SHELL -c {{q}} », « trap {{q}} DEBUG; … », « source {{q}} »,
- *     « echo {{q}} > {{q}} », « ls | grep {{q}} », « echo "{{q}}" », « sh -c {{q}} »…) ;
+ *     « echo {{q}} > {{q}} », « ls | grep {{q}} », « echo "{{q}}" », « sh -c {{q}} », « {{q}} {{r}} » (q=awk → RCE), « awk {{q}} », « python3.14 -c {{q}} », « sqlite3 {{db}} {{q}} », « timeout {{t}} {{c}} », « tclsh8.6 {{q}} », « ./evil {{q}} »…) ;
  *   - champ optionnel `allowDashArgs: boolean` (défaut false) : autorise les valeurs
  *     d'arguments commençant par « - » à l'exécution (refusées sinon, risque d'option
  *     type --output=/chemin) ; les nombres négatifs (-5, -3.14, isNegativeNumber) sont
@@ -59,10 +63,17 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-// Audit S7d — source UNIQUE de la règle shell-safe (checkTemplateSafe + isNegativeNumber +
-// RE_PLACEHOLDER + buildArgv), partagée avec le pont MCP src/mcp-tools-server.js (défense en
-// profondeur : même règle à l'enregistrement et à l'exécution)
-import { RE_PLACEHOLDER, checkTemplateSafe, isNegativeNumber, buildArgv } from '../core/shellsafe.js';
+// Audit S7d/S7e — source UNIQUE de la règle shell-safe (checkTemplateSafe + isNegativeNumber +
+// RE_PLACEHOLDER + buildArgv + isDangerousProgram + RE_DANGEROUS_PROGRAM), partagée avec le pont
+// MCP src/mcp-tools-server.js (défense en profondeur : même règle à l'enregistrement et à l'exécution)
+import {
+  RE_PLACEHOLDER,
+  RE_DANGEROUS_PROGRAM,
+  checkTemplateSafe,
+  isNegativeNumber,
+  buildArgv,
+  isDangerousProgram,
+} from '../core/shellsafe.js';
 import {
   HttpError,
   RE_ID,
@@ -82,13 +93,14 @@ const RE_TOOL_NAME = /^[a-z][a-z0-9_]{1,63}$/; // §13.4
 // placeholder {{param}} d'un template command — motif UNIQUE de src/core/shellsafe.js
 // (re-exporté sous l'ancien nom pour compatibilité __test)
 const RE_CMD_PLACEHOLDER = RE_PLACEHOLDER;
-// Règle S7d — DÉLÉGUÉE à src/core/shellsafe.js (checkTemplateSafe importée ci-dessus) :
+// Règle S7d/S7e — DÉLÉGUÉE à src/core/shellsafe.js (checkTemplateSafe importée ci-dessus) :
 // même fonction pure, même motif de placeholder, appliquée ici à l'enregistrement
 // (validateCommand) ET côté pont MCP à l'exécution (substShell). WHITELIST : un template
 // AVEC placeholder n'est accepté que si, placeholders retirés, il ne reste que des mots
-// simples (lettres, chiffres, _ @ % + = : , . / - et espaces) sans mot « programme » dangereux
-// (sh, eval, env, source, « . », …) — il sera exécuté en argv SANS shell côté pont.
-// Template SANS placeholder → accepté tel quel (commande statique, sh -c côté pont).
+// simples (lettres, chiffres, _ @ % + = : , . / - et espaces), ET si son premier mot est un
+// mot LITTÉRAL sûr (S7e : pas de placeholder, pas un programme dangereux RE_DANGEROUS_PROGRAM,
+// pas de chemin « ./x »/« /x ») — il sera exécuté en argv SANS shell côté pont, avec la règle
+// « - » testée sur le mot résolu. Template SANS placeholder → accepté tel quel (statique, sh -c).
 
 const TOOL_TYPES = ['http', 'command'];
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']; // whitelist §13.4
@@ -281,9 +293,11 @@ function validateCommand(command) {
   if (command.length > MAX_COMMAND) {
     throw new HttpError(400, 'bad_request', `command trop long (> ${MAX_COMMAND} car.)`);
   }
-  // Audit S7d : règle via checkTemplateSafe du module partagé src/core/shellsafe.js (même
+  // Audit S7d/S7e : règle via checkTemplateSafe du module partagé src/core/shellsafe.js (même
   // fonction pure et même motif de placeholder que substShell côté pont MCP) — whitelist de
-  // caractères + exécution argv sans shell pour les templates avec placeholder — voir l'en-tête.
+  // caractères + premier mot littéral sûr (pas de placeholder / programme dangereux / chemin)
+  // + exécution argv sans shell pour les templates avec placeholder — les nouvelles règles
+  // S7e passent par là automatiquement. Voir l'en-tête.
   const chk = checkTemplateSafe(command);
   if (!chk.ok) throw new HttpError(400, 'bad_request', chk.reason);
   return command;
@@ -344,7 +358,7 @@ function listMcpServers() {
 
 /* ================= register ================= */
 
-export { checkTemplateSafe, isNegativeNumber, RE_PLACEHOLDER, buildArgv };
+export { checkTemplateSafe, isNegativeNumber, RE_PLACEHOLDER, buildArgv, isDangerousProgram, RE_DANGEROUS_PROGRAM };
 
 export function register(ctx) {
   const { app } = ctx;
@@ -588,6 +602,8 @@ export const __test = {
   checkTemplateSafe,
   isNegativeNumber,
   buildArgv,
+  isDangerousProgram,
+  RE_DANGEROUS_PROGRAM,
   HTTP_METHODS,
   INSTALL_NAME,
   MCP_SERVER_PATH,

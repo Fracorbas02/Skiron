@@ -10,6 +10,10 @@ export const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.
 // Env assaini pour les processus enfants (vibe, pont MCP, commandes d'install) :
 // les secrets ne doivent JAMAIS fuiter dans un process spawned (lisibles via
 // /proc/<pid>/environ — CWE-526) : token web + clés API Mistral.
+// S7e — de plus : les variables qui transforment un fils en interpréteur de code injecté
+// (BASH_ENV, ENV, LD_PRELOAD, LD_LIBRARY_PATH, IFS, PS4, NODE_OPTIONS, PYTHONPATH, …) sont
+// TOUJOURS retirées, et le PATH des fils est ÉPINGLÉ (CHILD_PATH_DEFAULT, sauf
+// VIBECODEWEB_CHILD_PATH explicite) pour bloquer le PATH hijack (faux binaire prioritaire).
 // Le CLI vibe s'authentifie via sa propre config (~/.vibe/config.toml) ;
 // VIBECODEWEB_DATA_DIR / VIBECODEWEB_HOME_DIR sont conservés (le pont MCP en a besoin).
 
@@ -25,6 +29,19 @@ const ENV_DENYLIST = new Set([
   'WHATSAPP_VERIFY_TOKEN', // secret du handshake webhook Meta
   'WHATSAPP_WEBHOOK_SECRET', // secret dans le path du webhook
   'VIBECODEWEB_WHATSAPP_APP_SECRET', // App Secret Meta (HMAC X-Hub-Signature-256, lu par gateway.js) — jamais dans l'env des fils
+  // S7e — variables qui transforment un process fils en interpréteur de code injecté ou
+  // hijackent sa résolution de binaires/librairies : TOUJOURS retirées (elles gagnent sur
+  // toute allowlist, y compris NODE_*) — un fils qui en hériterait exécuterait du code de
+  // l'attaquant (LD_PRELOAD=/tmp/evil.so, BASH_ENV=/tmp/evil.sh exécuté par sh/bash à chaque
+  // démarrage, NODE_OPTIONS=--require /tmp/evil.js, IFS/PS4 qui reparamètrent le shell…)
+  'ENV', 'BASH_ENV', // lus et exécutés par sh/bash à chaque démarrage
+  'LD_PRELOAD', 'LD_LIBRARY_PATH', // hijack du dynamic linker (faux .so / faux lib)
+  'IFS', 'PS4', // reparamètrent le parsing du shell fils
+  'CDPATH', 'GLOBIGNORE',
+  'PYTHONSTARTUP', 'PYTHONPATH', // code/imports python injectés
+  'RUBYOPT', // options ruby (-r…)
+  'PERL5OPT', 'PERL5LIB', // options/lib perl (-e…)
+  'NODE_OPTIONS', // options node (--require/--import de code arbitraire)
 ]);
 
 // M4 — filtre générique : TOUTE variable d'env dont le NOM matche ce motif est retirée
@@ -37,6 +54,14 @@ const RE_ENV_NAME_SENSITIVE = /TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVA
 // « $SHELL -c … » de l'audit S7 réinterpréter cette valeur comme un binaire à exécuter.
 const RE_ENV_NAME_SHELL = /^SHELL/;
 
+// S7e — PATH ÉPINGLÉ pour tous les process fils : /usr/local/bin:/usr/bin:/bin. Un PATH hérité
+// du process (ou d'un .env) peut contenir un répertoire prioritaire avec un FAUX binaire
+// (« ls », « sh », « awk »…) → PATH hijack prouvé par la relecture de e910608. Exception
+// explicite et documentée : VIBECODEWEB_CHILD_PATH défini par l'opérateur (ex. quand le binaire
+// vibe est installé hors de ces répertoires, ex. ~/.local/bin — sinon passer un chemin absolu
+// via VIBECODEWEB_VIBE_BIN).
+export const CHILD_PATH_DEFAULT = '/usr/local/bin:/usr/bin:/bin';
+
 // M4 — allowlist explicite des noms "sûrs" conservés même s'ils matchent le filtre.
 // CWE-526 — le filtre « nom sensible » gagne TOUJOURS sur l'allowlist VIBECODEWEB_* :
 // une variable nommée VIBECODEWEB_*_KEY/TOKEN/SECRET/… ne doit jamais partir vers un fils
@@ -44,7 +69,9 @@ const RE_ENV_NAME_SHELL = /^SHELL/;
 function envNameAllowed(k) {
   if (k === 'PATH' || k === 'HOME' || k === 'LANG' || k === 'TERM' || k === 'VIBE_HOME') return true;
   if (/^LC_[A-Z0-9_]+$/i.test(k)) return true; // LC_ALL, LC_CTYPE, …
-  if (/^NODE_[A-Z0-9_]*$/i.test(k)) return true; // NODE_OPTIONS, NODE_PATH, …
+  // NB : NODE_OPTIONS est dans la denylist S7e (toujours retiré) ; NODE_PATH et autres NODE_*
+  // non sensibles restent autorisés ici
+  if (/^NODE_[A-Z0-9_]*$/i.test(k) && !ENV_DENYLIST.has(k)) return true; // NODE_PATH, …
   if (/^VIBECODEWEB_[A-Z0-9_]*$/i.test(k) && !RE_ENV_NAME_SENSITIVE.test(k)) return true; // VIBECODEWEB_* non sensibles (sauf denylist explicite ci-dessus)
   return false;
 }
@@ -60,6 +87,10 @@ export function sanitizedChildEnv() {
     if (envNameAllowed(k)) continue;
     delete e[k];
   }
+  // S7e — PATH épinglé pour les fils (après les filtres : la valeur héritée est toujours
+  // remplacée) — un PATH contenant un faux binaire prioritaire est un vecteur prouvé
+  // (PATH hijack). VIBECODEWEB_CHILD_PATH est l'échappatoire explicite de l'opérateur.
+  e.PATH = process.env.VIBECODEWEB_CHILD_PATH || CHILD_PATH_DEFAULT;
   return e;
 }
 
