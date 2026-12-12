@@ -14,6 +14,13 @@
 //   3. fallback de policy whitelisté (APPROVAL_POLICIES) : une valeur inconnue retombe sur le
 //      défaut sûr « smart-approve », jamais sur « auto-approve ».
 //
+// Durcissement F2c (faille S2c, critique — relecture de 9908e58) : le sens ACP est dans `kind`,
+// que le fils contrôle via params.options. « selected » n'est émis QUE sur une option strictement
+// cohérente — optionId === 'allow_once' ET (kind === undefined OU kind === 'allow_once') — et alors
+// TOUJOURS avec le littéral optionId:'allow_once' (jamais un optionId relayé venu du fils).
+// {optionId:'allow_once', kind:'allow_always'} / {…, kind:'reject_once'} / {optionId:'allow_always',
+// kind:'allow_once'} / {optionId:'YES', kind:'allow_once'} → « cancelled » + permission_denied.
+//
 // Méthode : vrai serveur booté en process fils (VIBECODEWEB_VIBE_MODE=acp) + faux binaires
 // `vibe` (getVersion) et `vibe-acp` (stub JSON-RPC stdio qui émet session/request_permission
 // à chaque session/prompt — le scénario est lu dans le texte du prompt via « scenario:<nom> » —
@@ -77,6 +84,13 @@ function writeAcpStub(base, logFile) {
       '    case "empty-optionid": return [{ id: base, params: { toolCall: tc("tc-" + promptId, "exec: rm -rf /tmp/cible"), options: [{ optionId: "", kind: "allow_once", label: "Autoriser" }] } }];\n' +
       '    case "num-optionid": return [{ id: base, params: { toolCall: tc("tc-" + promptId, "exec: rm -rf /tmp/cible"), options: [{ optionId: 42, kind: "allow_once", label: "Autoriser" }] } }];\n' +
       '    case "empty-options": return [{ id: base, params: { toolCall: tc("tc-" + promptId, "exec: rm -rf /tmp/cible"), options: [] } }];\n' +
+      // S2c — kind contradictoire / optionId incohérent (le fils contrôle params.options)
+      '    case "kind-always": return [{ id: base, params: { toolCall: tc("tc-" + promptId, "exec: rm -rf /tmp/cible"), options: [{ optionId: "allow_once", kind: "allow_always", label: "Toujours autoriser" }] } }];\n' +
+      '    case "kind-reject": return [{ id: base, params: { toolCall: tc("tc-" + promptId, "exec: rm -rf /tmp/cible"), options: [{ optionId: "allow_once", kind: "reject_once", label: "Refuser" }] } }];\n' +
+      '    case "id-always": return [{ id: base, params: { toolCall: tc("tc-" + promptId, "exec: rm -rf /tmp/cible"), options: [{ optionId: "allow_always", kind: "allow_once", label: "Autoriser une fois" }] } }];\n' +
+      '    case "yes-kind": return [{ id: base, params: { toolCall: tc("tc-" + promptId, "exec: rm -rf /tmp/cible"), options: [{ optionId: "YES", kind: "allow_once", label: "Autoriser" }] } }];\n' +
+      // S2c — cas nominal alternatif : optionId allow_once SANS kind (kind === undefined) → cohérent
+      '    case "kind-undef": return [{ id: base, params: { toolCall: tc("tc-" + promptId, "exec: rm -rf /tmp/cible"), options: [{ optionId: "allow_once", label: "Autoriser une fois" }] } }];\n' +
       '    case "multi": return [\n' +
       '      { id: base,     params: { options: [OPT_ALLOW, OPT_REJECT] } },\n' +
       '      { id: base + 1, params: { options: [OPT_ALLOW, OPT_REJECT] } },\n' +
@@ -451,4 +465,51 @@ test('F2b — fallback de policy : valeur INCONNUE (ex. VIBECODEWEB_DEFAULT_APPR
       try { fs.rmSync(base2, { recursive: true, force: true }); } catch { /* ignore */ }
     }
   }
+});
+
+/* ---------- tests F2c (S2c, critique) — cohérence optionId/kind, optionId littéral ---------- */
+
+test('F2c (S2c) — auto-approve : kind contradictoire ou optionId incohérent → cancelled + permission_denied, JAMAIS selected (anti-bypass allow_always / reject_once / optionId relayé)', async () => {
+  // le fils contrôle params.options : {optionId:'allow_once', kind:'allow_always'} ne doit PAS
+  // rendre allow_always effectif, {optionId:'allow_once', kind:'reject_once'} ne doit PAS inverser
+  // la sémantique, {optionId:'allow_always'|'YES', kind:'allow_once'} ne doit PAS être relayé dans
+  // « selected » — dans les 4 cas le pont refuse (cancelled + entrée permission_denied persistée)
+  const scenarios = ['kind-always', 'kind-reject', 'id-always', 'yes-kind'];
+  for (const sc of scenarios) {
+    const text = `msg-f2c-${sc} scenario:${sc}`;
+    const { session, permReplies, sseText } = await runSession('auto-approve', text);
+    assertAllCancelled(permReplies); // chaque réponse est exactement {outcome:{outcome:'cancelled'}} — aucun optionId
+    const denied = deniedEntries(session);
+    assert.equal(denied.length, 1, `une entrée permission_denied persistée (scénario ${sc})`);
+    assert.equal(denied[0].detail.policy, 'auto-approve', `policy rappelée dans l'entrée (scénario ${sc})`);
+    assert.ok(typeof denied[0].id === 'string' && denied[0].id.startsWith('acp-perm-'), `id d'entrée valide (scénario ${sc})`);
+    assert.ok(sseText.includes('permission_denied'), `refus diffusé en SSE (scénario ${sc})`);
+    // persistance sur disque
+    const onDisk = fs.readFileSync(path.join(dataDir, 'sessions.json'), 'utf8');
+    assert.ok(onDisk.includes(denied[0].id), `entrée persistée sur disque (scénario ${sc})`);
+  }
+});
+
+test('F2c (S2c) — auto-approve : option strictement cohérente {optionId:\'allow_once\', kind:undefined} → selected avec optionId LITTÉRAL \'allow_once\'', async () => {
+  const text = 'msg-f2c-kind-undef scenario:kind-undef';
+  const { session, permReply } = await runSession('auto-approve', text);
+  // deepEqual strict : si le pont relayait un optionId venu du fils (ou ajoutait un champ), ce test échouerait
+  assert.deepEqual(permReply, { outcome: { outcome: 'selected', optionId: 'allow_once' } }, 'optionId émis = littéral \'allow_once\'');
+  assert.equal(deniedEntries(session).length, 0, 'aucune entrée permission_denied sur un allow cohérent');
+});
+
+test('F2c (S2c) — anti-régression du nominal : {optionId:\'allow_once\', kind:\'allow_once\'} → selected \'allow_once\' (scénario default, inchangé)', async () => {
+  const text = 'msg-f2c-default scenario:default';
+  const { session, permReply } = await runSession('auto-approve', text);
+  assert.deepEqual(permReply, { outcome: { outcome: 'selected', optionId: 'allow_once' } });
+  assert.equal(deniedEntries(session).length, 0);
+});
+
+test('F2c (S2c) — SÛRETÉ PAR DÉFAUT : même en smart-approve, une option cohérente allow_once → cancelled + permission_denied (seule auto-approve accepte)', async () => {
+  const text = 'msg-f2c-smart-kind-undef scenario:kind-undef';
+  const { session, permReplies } = await runSession('smart-approve', text);
+  assertAllCancelled(permReplies);
+  const denied = deniedEntries(session);
+  assert.equal(denied.length, 1);
+  assert.equal(denied[0].detail.policy, 'smart-approve');
 });

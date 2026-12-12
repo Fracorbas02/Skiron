@@ -511,19 +511,27 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
     function handlePermission(msg) {
       const p = msg.params || {};
       const options = Array.isArray(p.options) ? p.options : [];
-      // F2b — option « allow » choisie : UNIQUEMENT un allow_once explicite (optionId ou kind),
-      // jamais un options[0] arbitraire ; son optionId doit être une string non vide.
-      const allow = options.find((o) => o && typeof o === 'object' && o.optionId === 'allow_once')
-        || options.find((o) => o && typeof o === 'object' && o.kind === 'allow_once');
-      const allowId = allow && typeof allow.optionId === 'string' && allow.optionId.length > 0 ? allow.optionId : null;
+      // F2b + S2c — option « allow » acceptée UNIQUEMENT si strictement cohérente :
+      // optionId === 'allow_once' ET (kind === undefined OU kind === 'allow_once').
+      // Le sens ACP est dans `kind`, que le fils contrôle via params.options : un
+      // {optionId:'allow_once', kind:'allow_always'} ne doit PAS passer pour un allow
+      // (sinon allow_always serait effectif), ni {optionId:'allow_once', kind:'reject_once'}
+      // (sémantique inversée), ni {optionId:'allow_always'|'YES'…, kind:'allow_once'}
+      // (l'ancien code relayait alors cet optionId dans « selected »). Jamais un options[0]
+      // arbitraire.
+      const allow = options.find((o) => o && typeof o === 'object'
+        && o.optionId === 'allow_once'
+        && (o.kind === undefined || o.kind === 'allow_once'));
       const policy = permissionPolicy();
-      // F2 (S2, critique) + F2b — SÛRETÉ PAR DÉFAUT : seule la policy EXPLICITE « auto-approve »
-      // accepte automatiquement, et UNIQUEMENT si l'option choisie a un optionId valide (string
-      // non vide) — on n'émet JAMAIS « selected » sans optionId. Sans approbateur humain (ask,
-      // smart-approve, accept-edits, valeur inconnue…), la demande est REFUSÉE (« cancelled »)
-      // et une entrée « permission_denied » est persistée + diffusée (SSE/UI) dans le transcript.
-      if (policy === 'auto-approve' && allowId) {
-        reply(msg.id, { outcome: { outcome: 'selected', optionId: allowId } });
+      // F2 (S2, critique) + F2b + S2c — SÛRETÉ PAR DÉFAUT : seule la policy EXPLICITE
+      // « auto-approve » accepte automatiquement, et UNIQUEMENT sur une option strictement
+      // cohérente — on émet alors TOUJOURS le LITTÉRAL optionId:'allow_once' (jamais un
+      // optionId relayé venu du fils). Sans approbateur humain (ask, smart-approve,
+      // accept-edits, valeur inconnue…) OU sans option cohérente, la demande est REFUSÉE
+      // (« cancelled ») et une entrée « permission_denied » est persistée + diffusée
+      // (SSE/UI) dans le transcript.
+      if (policy === 'auto-approve' && allow) {
+        reply(msg.id, { outcome: { outcome: 'selected', optionId: 'allow_once' } });
         return;
       }
       reply(msg.id, { outcome: { outcome: 'cancelled' } });
