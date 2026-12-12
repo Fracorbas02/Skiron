@@ -73,39 +73,49 @@ test('F6 (unit) — runContextEnv : web / gateway+room / cron / source explicite
       { mode: 0o600 }
     );
     const config = { dataDir };
+    // F15/B12 — runContextEnv pose aussi VCW_RUN_SESSION (id de la session, F15) et
+    // VCW_RUN_WORKDIR (workdir absolu de la session) quand la session les a — voir
+    // tests/fix-p3f15.test.js pour le détail.
     // session web avec profil
     assert.deepEqual(runContextEnv({ id: 's-web', profile: 'neo' }, config), {
       VCW_RUN_PROFILE: 'neo',
       VCW_RUN_SOURCE: 'web',
+      VCW_RUN_SESSION: 's-web',
     });
     // session web avec agent seul (agent non profil) → profil = agent
     assert.deepEqual(runContextEnv({ id: 's-web2', agent: 'neo' }, config), {
       VCW_RUN_PROFILE: 'neo',
       VCW_RUN_SOURCE: 'web',
+      VCW_RUN_SESSION: 's-web2',
     });
     // session gateway telegram mappée à la room 123 → source gateway:telegram:123 + VCW_RUN_CHAT
     assert.deepEqual(runContextEnv({ id: 's-tg', gateway: 'telegram', agent: 'neo' }, config), {
       VCW_RUN_PROFILE: 'neo',
       VCW_RUN_SOURCE: 'gateway:telegram:123',
       VCW_RUN_CHAT: '123',
+      VCW_RUN_SESSION: 's-tg',
     });
     // gateway sans room retrouvée → pas de chatId (le pont fail-closed alors)
-    assert.deepEqual(runContextEnv({ id: 's-x', gateway: 'discord' }, config), { VCW_RUN_SOURCE: 'gateway:discord' });
+    assert.deepEqual(runContextEnv({ id: 's-x', gateway: 'discord' }, config), { VCW_RUN_SOURCE: 'gateway:discord', VCW_RUN_SESSION: 's-x' });
     // cron → cron:<jobId>
-    assert.deepEqual(runContextEnv({ id: 's-c', cronJobId: 'job-1' }, config), { VCW_RUN_SOURCE: 'cron:job-1' });
+    assert.deepEqual(runContextEnv({ id: 's-c', cronJobId: 'job-1' }, config), { VCW_RUN_SOURCE: 'cron:job-1', VCW_RUN_SESSION: 's-c' });
     // renfort via opts (gateway.js passe opts.gateway) quand la session n'a pas le champ
     assert.deepEqual(runContextEnv({ id: 's-tg' }, config, { gateway: 'telegram' }), {
       VCW_RUN_SOURCE: 'gateway:telegram:123',
       VCW_RUN_CHAT: '123',
+      VCW_RUN_SESSION: 's-tg',
     });
-    assert.deepEqual(runContextEnv({ id: 's-c2' }, config, { cronJobId: 'job-9' }), { VCW_RUN_SOURCE: 'cron:job-9' });
+    assert.deepEqual(runContextEnv({ id: 's-c2' }, config, { cronJobId: 'job-9' }), { VCW_RUN_SOURCE: 'cron:job-9', VCW_RUN_SESSION: 's-c2' });
     // rien → web, pas de profil (VCW_RUN_SOURCE toujours posé = marqueur de contexte de run)
-    assert.deepEqual(runContextEnv({ id: 's-2' }, config), { VCW_RUN_SOURCE: 'web' });
+    assert.deepEqual(runContextEnv({ id: 's-2' }, config), { VCW_RUN_SOURCE: 'web', VCW_RUN_SESSION: 's-2' });
     // valeurs invalides nettoyées : contrôle retiré puis revalidé ('tel\negram' → 'telegram',
     // plateforme valide mais sans room pour s-3 → pas de chatId) ; profile '../etc' hors RE_ID → ignoré
-    assert.deepEqual(runContextEnv({ id: 's-3', gateway: 'tel\negram', profile: '../etc' }, config), { VCW_RUN_SOURCE: 'gateway:telegram' });
+    assert.deepEqual(runContextEnv({ id: 's-3', gateway: 'tel\negram', profile: '../etc' }, config), { VCW_RUN_SOURCE: 'gateway:telegram', VCW_RUN_SESSION: 's-3' });
     // gateway vraiment invalide (hors RE_RUN_PLATFORM) → repli web
-    assert.deepEqual(runContextEnv({ id: 's-4', gateway: 'Tel!!' }, config), { VCW_RUN_SOURCE: 'web' });
+    assert.deepEqual(runContextEnv({ id: 's-4', gateway: 'Tel!!' }, config), { VCW_RUN_SOURCE: 'web', VCW_RUN_SESSION: 's-4' });
+    // F15 — workdir absolu de la session → VCW_RUN_WORKDIR ; workdir relatif → omis
+    assert.deepEqual(runContextEnv({ id: 's-w', workdir: '/abs/projet' }, config), { VCW_RUN_SOURCE: 'web', VCW_RUN_SESSION: 's-w', VCW_RUN_WORKDIR: '/abs/projet' });
+    assert.deepEqual(runContextEnv({ id: 's-w2', workdir: 'relatif' }, config), { VCW_RUN_SOURCE: 'web', VCW_RUN_SESSION: 's-w2' });
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }

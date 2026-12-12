@@ -93,7 +93,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { sanitizedChildEnv } from './core/config.js';
-import { searchSessions, snippetAround, entryIndexText, foldText } from './core/search.js'; // P2.8 — recherche FTS5 (module pur, aucun import node:sqlite → aucun cycle avec le garde-fou boot) ; P2.res — entryIndexText/foldText pour le repli anti-fuite
+import { searchSessions, snippetAround, entryIndexText, foldText, entryText } from './core/search.js'; // P2.8 — recherche FTS5 (module pur, aucun import node:sqlite → aucun cycle avec le garde-fou boot) ; P2.res — entryIndexText/foldText pour le repli anti-fuite ; F15/B12 — entryText (gère text ET content) pour la réponse du sous-agent délégué
 import { isBlockedIp, safeLookup } from './core/netguard.js'; // SSRF VULN-01 (définitions déplacées dans core/netguard.js)
 import { withLockSync } from './core/lock.js'; // M9 — verrou cross-process partagé avec l'API web
 import { readDoc, writeDoc, RE_KIND, MEMORY_KINDS } from './core/memory.js'; // v9 §48.1 — mémoire/persona des profils
@@ -156,7 +156,12 @@ const MEM_CTX = { config: { homeDir: HOME_DIR } };
  * HÉRITÉES par ce pont MCP fils :
  *   - VCW_RUN_PROFILE : profil actif de la session du run (session.profile || session.agent) ;
  *   - VCW_RUN_SOURCE  : 'web' | 'gateway:<platform>[:<chatId>]' | 'cron:<jobId>' | autre source ;
- *   - VCW_RUN_CHAT    : roomId si la source est gateway.
+ *   - VCW_RUN_CHAT    : roomId si la source est gateway ;
+ *   - VCW_RUN_SESSION : id de la session du run (F15/B12 : parent_session_id de la session enfant
+ *                       créée par vcw_delegate) ;
+ *   - VCW_RUN_WORKDIR : workdir de la session du run (F15/B12 : cwd du sous-run délégué —
+ *                       lecture seule par défaut, ou worktree git via `vibe --worktree` si le
+ *                       workdir est un dépôt git).
  * Règles appliquées ici quand un contexte de run est présent (VCW_RUN_SOURCE défini) :
  *   - vcw_memory_write / vcw_soul_read / vcw_memory_read / vcw_profile_memory : le paramètre
  *     profile (name) est IGNORÉ et forcé à VCW_RUN_PROFILE ; une ÉCRITURE vers un autre profil →
@@ -181,9 +186,13 @@ const MEM_CTX = { config: { homeDir: HOME_DIR } };
  *     cron, système, équipe…) — l'empoisonnement persistant de skills (préchargées dans toutes
  *     les futures sessions) est réservé à la source web (admin) ;
  *   - vcw_delegate : en contexte de run, un agent différent de VCW_RUN_PROFILE est refusé
- *     explicitement (pas de sous-agent cross-profils depuis un chat/cron).
+ *     explicitement (pas de sous-agent cross-profils depuis un chat/cron) ; F15/B12 : le
+ *     sous-run travaille dans VCW_RUN_WORKDIR (workdir du parent), est enregistré comme
+ *     session enfant (source « delegate », parentSessionId = VCW_RUN_SESSION) dans state.db,
+ *     s'exécute HORS de la file sérialisée des messages (les autres outils répondent pendant),
+ *     et sa réponse est extraite via entryText (text ET content).
  * Sans contexte de run (VCW_RUN_SOURCE absent : pont lancé hors run, ex. tests en standalone)
- * → comportement historique inchangé. */
+ * → comportement historique inchangé (workdir temporaire pour vcw_delegate). */
 const RE_RUN_ID = /^[A-Za-z0-9_-]{1,64}$/; // même regex que RE_ID (redéfinie ici : évaluée au chargement)
 const RE_RUN_PLATFORM = /^[a-z][a-z0-9-]{0,19}$/; // même forme que RE_SOURCE de core/runopts.js
 
@@ -195,10 +204,28 @@ function cleanRunEnvVal(v, max) {
 const RUN_SOURCE_RAW = cleanRunEnvVal(process.env.VCW_RUN_SOURCE, 160);
 const RUN_PROFILE_RAW = cleanRunEnvVal(process.env.VCW_RUN_PROFILE, 64);
 const RUN_CHAT_RAW = cleanRunEnvVal(process.env.VCW_RUN_CHAT, 128);
+const RUN_SESSION_RAW = cleanRunEnvVal(process.env.VCW_RUN_SESSION, 64);
+const RUN_WORKDIR_RAW = cleanRunEnvVal(process.env.VCW_RUN_WORKDIR, 4096);
 // marqueur de contexte de run : posé par le serveur à CHAQUE spawn de vibe/vibe-acp
 const HAS_RUN_CTX = RUN_SOURCE_RAW !== '';
 // profil actif du run (validé ; valeur invalide → '' → écritures refusées, fail-closed)
 const RUN_PROFILE = RE_RUN_ID.test(RUN_PROFILE_RAW) ? RUN_PROFILE_RAW : '';
+// F15/B12 — id de la session parente du run (posée par runContextEnv, vibe-acp.js/vibe.js) :
+// sert de parent_session_id à la session enfant créée par vcw_delegate
+const RUN_SESSION = RE_RUN_ID.test(RUN_SESSION_RAW) ? RUN_SESSION_RAW : '';
+// F15/B12 — workdir de la session parente : cwd du sous-run vcw_delegate. Validation stricte :
+// chemin absolu, caractères de contrôle retirés (fait par cleanRunEnvVal), existant et
+// répertoire — sinon '' (repli sur le workdir temporaire historique). Le pont ne l'écrit
+// JAMAIS (lecture seule) : seuls les artefacts du sous-run vont dans le tmp (--output-dir).
+function resolveRunWorkdir(v) {
+  if (!v || !path.isAbsolute(v)) return '';
+  try {
+    const st = fs.statSync(v);
+    if (!st.isDirectory()) return '';
+  } catch { return ''; }
+  return path.resolve(v);
+}
+const RUN_WORKDIR = resolveRunWorkdir(RUN_WORKDIR_RAW);
 
 function runSource() {
   if (!HAS_RUN_CTX) return { active: false, kind: 'none' };
@@ -1057,70 +1084,160 @@ function nativeKanbanRead(args) {
   };
 }
 
-/* vcw_delegate : délègue une sous-tâche à un run vibe ISOLÉ (workdir temporaire, propre session) et
- * retourne sa réponse finale — façon Hermes « delegate ». spawn en args tableau (jamais de shell),
- * env assaini, timeout VIBECODEWEB_DELEGATE_TIMEOUT_SEC (défaut 300 s) puis SIGKILL, tmp nettoyé
- * en finally. La tâche n'est jamais logguée (longueur seulement). */
+/* vcw_delegate : délègue une sous-tâche à un run vibe ISOLÉ et retourne sa réponse finale —
+ * façon Hermes « delegate ». F15/B12 :
+ *   (a) workdir du PARENT : si VCW_RUN_WORKDIR est posé (contexte de run), le sous-run travaille
+ *       DANS le workdir du parent — `--workdir <parent>` (le pont n'y écrit JAMAIS : lecture
+ *       seule, les artefacts du sous-run vont dans le tmp via --output-dir), ou `vibe --worktree`
+ *       (worktree git isolé sous $VIBE_HOME/worktrees, checkout parent intact) quand le workdir
+ *       est un dépôt git ; hors contexte de run → workdir temporaire historique `vcw-delegate-*` ;
+ *   (b) la réponse finale est extraite via entryText (gère `text` ET `content`, string ou blocs) ;
+ *   (c) l'exécution sort de la file sérialisée du pont (main() : ASYNC_NATIVE_TOOLS) — les autres
+ *       outils répondent pendant la délégation (jusqu'à 300 s) ;
+ *   (d) le sous-run est enregistré comme SESSION ENFANT dans state.db (source « delegate »,
+ *       parentSessionId = VCW_RUN_SESSION) avec son transcript → visible dans l'UI.
+ * spawn en args tableau (jamais de shell), env assaini (+ VCW_RUN_SESSION / VCW_RUN_WORKDIR posés
+ * pour le fils, afin que le pont MCP du sous-run hérite du même contexte de run), timeout
+ * VIBECODEWEB_DELEGATE_TIMEOUT_SEC (défaut 300 s) puis SIGKILL, tmp nettoyé en finally.
+ * La tâche n'est jamais logguée (longueur seulement). */
 const DELEGATE_APPROVALS = ['ask', 'accept-edits', 'smart-approve', 'auto-approve'];
 
-function nativeDelegate(args) {
-  return new Promise((resolve) => {
-    const task = String((args && args.task) || '').trim();
-    if (!task || task.length > 20_000) {
-      resolve({ isError: true, text: 'task requis (1..20000 car.)' });
-      return;
-    }
-    const agent = String((args && args.agent) || '').trim();
-    if (agent && !RE_ID.test(agent)) {
-      resolve({ isError: true, text: 'agent invalide (^[A-Za-z0-9_-]{1,64}$)' });
-      return;
-    }
-    // F6 (S6b) — en contexte de run, la délégation est scopée à l'agent/profil actif du run :
-    // un agent différent de VCW_RUN_PROFILE est refusé explicitement (pas de sous-agent
-    // cross-profils depuis un chat/cron/système/équipe)
-    if (HAS_RUN_CTX && agent && agent !== RUN_PROFILE) {
-      resolve({
-        isError: true,
-        text: `délégation vers l'agent « ${agent} » refusée : en contexte de run (source « ${RUN_SOURCE_RAW} »), seul l'agent actif du run (« ${RUN_PROFILE || 'aucun'} ») est autorisé — F6/S6`,
-      });
-      return;
-    }
-    const model = String((args && args.model) || '').trim();
-    if (model && model.length > 100) {
-      resolve({ isError: true, text: 'model invalide (> 100 car.)' });
-      return;
-    }
-    let maxTurns = Number.parseInt(String((args && args.maxTurns) || ''), 10);
-    if (!Number.isInteger(maxTurns) || maxTurns < 1) maxTurns = 25;
-    if (maxTurns > 100) maxTurns = 100;
-    const approval = String(process.env.VIBECODEWEB_DELEGATE_APPROVAL || 'smart-approve');
-    if (!DELEGATE_APPROVALS.includes(approval)) {
-      resolve({ isError: true, text: `VIBECODEWEB_DELEGATE_APPROVAL invalide (${DELEGATE_APPROVALS.join('|')})` });
-      return;
-    }
-    const timeoutSec = Number.parseInt(process.env.VIBECODEWEB_DELEGATE_TIMEOUT_SEC || '300', 10);
-    const timeoutMs = (Number.isInteger(timeoutSec) && timeoutSec >= 10 && timeoutSec <= 3600 ? timeoutSec : 300) * 1000;
+/* F15/B12(d) — enregistre la session enfant d'une délégation dans state.db (mode 'db' uniquement ;
+ * json-fallback / db-error → null : la délégation continue, juste sans session visible).
+ * Jamais bloquant : une erreur d'enregistrement ne tue pas la délégation. */
+function createDelegateSession({ agent, model, maxTurns }) {
+  if (SESSIONS_MODE !== 'db' || !STATE_DB) return null;
+  try {
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    const s = {
+      id,
+      // titre sans contenu de la tâche (jamais logguée) : « delegate · <agent|profil> »
+      title: ('delegate' + (agent || RUN_PROFILE ? ' · ' + (agent || RUN_PROFILE) : '')).slice(0, 120),
+      titleAuto: false,
+      kind: 'vibe',
+      profile: RUN_PROFILE || agent || null,
+      workdir: RUN_WORKDIR || null,
+      model: model || null,
+      agent: agent || '',
+      source: 'delegate', // colonne source : session « delegate » (visible en web, hors périmètre run)
+      createdAt: now,
+      updatedAt: now,
+      activeRunId: 'delegate-' + id,
+      vibeSessionId: null,
+      parentSessionId: RUN_SESSION || null, // pas de colonne dédiée → meta JSON
+      delegate: { parentSessionId: RUN_SESSION || null, agent: agent || null, model: model || null, maxTurns, workdir: RUN_WORKDIR || null, startedAt: now },
+    };
+    STATE_DB.prepare(SESSION_INSERT_SQL).run(...sessionInsertArgs(s));
+    return { id, startedAt: now };
+  } catch (e) {
+    log('vcw_delegate: session enfant non enregistrée:', String((e && e.message) || e).slice(0, 160));
+    return null;
+  }
+}
 
+/* F15/B12(d) — clôture la session enfant à la fin du sous-run : transcript dans entries +
+ * active_run_id remis à null. Tout ou rien (tx), jamais bloquant. */
+function finishDelegateSession(child, entries) {
+  if (!child || SESSIONS_MODE !== 'db' || !STATE_DB) return;
+  try {
+    STATE_DB.tx((tx) => {
+      const insE = tx.prepare('INSERT INTO entries (session_id, seq, entry_id, run_id, role, type, text, ts, data) VALUES (?,?,?,?,?,?,?,?,?)');
+      let seq = 1;
+      for (const e of entries.slice(-2000)) { // plafond anti-fuite mémoire
+        insE.run(
+          child.id,
+          seq++,
+          e && e.id != null ? String(e.id) : randomUUID(), // entry_id NOT NULL (migration v2)
+          e && e.runId != null ? String(e.runId) : null,
+          e && e.role != null ? String(e.role) : null,
+          e && e.type != null ? String(e.type) : null,
+          entryText(e) || null,
+          e && e.ts != null ? e.ts : Date.now(),
+          JSON.stringify(e)
+        );
+      }
+      tx.prepare('UPDATE sessions SET active_run_id = NULL, updated_at = ? WHERE id = ?').run(new Date().toISOString(), child.id);
+    });
+  } catch (e) {
+    log('vcw_delegate: clôture de la session enfant échouée:', String((e && e.message) || e).slice(0, 160));
+  }
+}
+
+async function nativeDelegate(args) {
+  const task = String((args && args.task) || '').trim();
+  if (!task || task.length > 20_000) {
+    return { isError: true, text: 'task requis (1..20000 car.)' };
+  }
+  const agent = String((args && args.agent) || '').trim();
+  if (agent && !RE_ID.test(agent)) {
+    return { isError: true, text: 'agent invalide (^[A-Za-z0-9_-]{1,64}$)' };
+  }
+  // F6 (S6b) — en contexte de run, la délégation est scopée à l'agent/profil actif du run :
+  // un agent différent de VCW_RUN_PROFILE est refusé explicitement (pas de sous-agent
+  // cross-profils depuis un chat/cron/système/équipe)
+  if (HAS_RUN_CTX && agent && agent !== RUN_PROFILE) {
+    return {
+      isError: true,
+      text: `délégation vers l'agent « ${agent} » refusée : en contexte de run (source « ${RUN_SOURCE_RAW} »), seul l'agent actif du run (« ${RUN_PROFILE || 'aucun'} ») est autorisé — F6/S6`,
+    };
+  }
+  const model = String((args && args.model) || '').trim();
+  if (model && model.length > 100) {
+    return { isError: true, text: 'model invalide (> 100 car.)' };
+  }
+  let maxTurns = Number.parseInt(String((args && args.maxTurns) || ''), 10);
+  if (!Number.isInteger(maxTurns) || maxTurns < 1) maxTurns = 25;
+  if (maxTurns > 100) maxTurns = 100;
+  const approval = String(process.env.VIBECODEWEB_DELEGATE_APPROVAL || 'smart-approve');
+  if (!DELEGATE_APPROVALS.includes(approval)) {
+    return { isError: true, text: `VIBECODEWEB_DELEGATE_APPROVAL invalide (${DELEGATE_APPROVALS.join('|')})` };
+  }
+  const timeoutSec = Number.parseInt(process.env.VIBECODEWEB_DELEGATE_TIMEOUT_SEC || '300', 10);
+  const timeoutMs = (Number.isInteger(timeoutSec) && timeoutSec >= 10 && timeoutSec <= 3600 ? timeoutSec : 300) * 1000;
+
+  // F15/B12(d) — session enfant « delegate » dans state.db (si le pont est en mode db)
+  await initSessionsStore();
+  const child = createDelegateSession({ agent, model, maxTurns });
+
+  return new Promise((resolve) => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-delegate-'));
     const vibeBin = process.env.VIBECODEWEB_VIBE_BIN || 'vibe';
-    const runArgs = [
-      '--workdir', tmp,
+    // F15/B12(a) — workdir du parent si contexte de run, sinon tmp historique. Si le workdir
+    // parent est un dépôt git → `vibe --worktree` (worktree isolé ; le checkout parent est
+    // lu mais jamais modifié par le sous-run).
+    const useParent = RUN_WORKDIR !== '';
+    const isGitRepo = useParent && fs.existsSync(path.join(RUN_WORKDIR, '.git'));
+    const runArgs = [];
+    if (useParent && isGitRepo) runArgs.push('--worktree');
+    else runArgs.push('--workdir', useParent ? RUN_WORKDIR : tmp);
+    runArgs.push(
       '-p', task,
       '--output', 'streaming',
       '--max-turns', String(maxTurns),
       '--approval-policy', approval,
-      '--output-dir', path.join(tmp, 'runs'),
-    ];
+      '--output-dir', path.join(tmp, 'runs') // artefacts du sous-run dans le tmp, JAMAIS dans le workdir parent
+    );
     if (model) runArgs.push('--model', model);
     if (agent) runArgs.push('--agent', agent);
+
+    // env fils : assaini + contexte du run transmis au sous-run (son pont MCP hérite du même
+    // scoping F6) + VCW_RUN_SESSION = session enfant (délégations imbriquées) + VCW_RUN_WORKDIR
+    const childEnv = sanitizedChildEnv();
+    if (child) childEnv.VCW_RUN_SESSION = child.id;
+    if (useParent) childEnv.VCW_RUN_WORKDIR = RUN_WORKDIR;
 
     const cleanup = () => {
       try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore */ }
     };
 
-    let child;
+    let proc;
     try {
-      child = spawn(vibeBin, runArgs, { env: sanitizedChildEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+      proc = spawn(vibeBin, runArgs, {
+        env: childEnv,
+        ...(useParent ? { cwd: RUN_WORKDIR } : {}), // --worktree : vibe détecte le dépôt depuis le cwd
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
     } catch (e) {
       cleanup();
       resolve({ isError: true, text: 'spawn vibe impossible: ' + String(e.message).slice(0, 120) });
@@ -1129,48 +1246,77 @@ function nativeDelegate(args) {
     let pending = '';
     let stderrBuf = '';
     const entries = [];
-    child.stdout.on('data', (d) => {
+    let lastVibeSid = '';
+    proc.stdout.on('data', (d) => {
       pending += d.toString('utf8');
       let i;
       while ((i = pending.indexOf('\n')) >= 0) {
         const line = pending.slice(0, i).trim();
         pending = pending.slice(i + 1);
         if (!line) continue;
-        try { entries.push(JSON.parse(line)); } catch { /* ligne non JSON ignorée */ }
-      }
-    });
-    child.stderr.on('data', (d) => { if (stderrBuf.length < 8000) stderrBuf += d.toString('utf8'); });
-    const killer = setTimeout(() => {
-      try { child.kill('SIGKILL'); } catch { /* ignore */ }
-    }, timeoutMs);
-    if (typeof killer.unref === 'function') killer.unref();
-    child.on('error', (e) => {
-      clearTimeout(killer);
-      cleanup();
-      resolve({ isError: true, text: 'spawn vibe a échoué: ' + String(e.message).slice(0, 120) });
-    });
-    child.on('close', (code) => {
-      clearTimeout(killer);
-      if (pending.trim()) {
-        try { entries.push(JSON.parse(pending.trim())); } catch { /* ignore */ }
-      }
-      let last = '';
-      for (let i = entries.length - 1; i >= 0; i--) {
-        const e = entries[i];
-        if (e && e.role === 'assistant' && typeof e.text === 'string' && e.text.trim()) {
-          last = e.text;
-          break;
+        let e;
+        try { e = JSON.parse(line); } catch { /* ligne non JSON ignorée */ continue; }
+        entries.push(e);
+        // F15/B12(d) — vibeSessionId du sous-run retenu sur la session enfant (id validé, jamais un chemin)
+        if (child && e && typeof e.sessionId === 'string' && RE_RUN_ID.test(e.sessionId) && e.sessionId !== lastVibeSid) {
+          lastVibeSid = e.sessionId;
+          try {
+            STATE_DB.prepare('UPDATE sessions SET vibe_session_id = ?, updated_at = ? WHERE id = ?')
+              .run(e.sessionId, new Date().toISOString(), child.id);
+          } catch { /* ignore */ }
         }
       }
+    });
+    proc.stderr.on('data', (d) => { if (stderrBuf.length < 8000) stderrBuf += d.toString('utf8'); });
+    const killer = setTimeout(() => {
+      try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+    }, timeoutMs);
+    if (typeof killer.unref === 'function') killer.unref();
+    let done = false; // error + close peuvent tous deux suivre un spawn manqué
+    const finish = (fn) => {
+      if (done) return;
+      done = true;
+      clearTimeout(killer);
+      finishDelegateSession(child, entries); // F15/B12(d) — transcript de la session enfant
       cleanup();
-      if (code === 0 || code === 3) {
-        resolve({ text: last ? last.slice(0, MAX_TEXT) : '(sous-agent terminé sans réponse textuelle)' });
-      } else {
-        resolve({
-          isError: true,
-          text: `sous-agent terminé en erreur (exit ${code})${stderrBuf ? ' — ' + stderrBuf.slice(0, 300) : ''}`,
-        });
+      fn();
+    };
+    proc.on('error', (e) => {
+      finish(() => resolve({ isError: true, text: 'spawn vibe a échoué: ' + String(e.message).slice(0, 120) }));
+    });
+    proc.on('close', (code) => {
+      if (pending.trim()) { // dernière ligne sans \n final : à parser AVANT la clôture de session
+        try { entries.push(JSON.parse(pending.trim())); } catch { /* ignore */ }
       }
+      finish(() => {
+        // F15/B12(b) — dernière réponse assistant via entryText (gère text ET content)
+        let last = '';
+        for (let i = entries.length - 1; i >= 0; i--) {
+          const e = entries[i];
+          if (e && e.role === 'assistant') {
+            const t = entryText(e);
+            if (t.trim()) { last = t; break; }
+          }
+        }
+        if (!last) { // repli : dernière entrée textuelle non user (format sans role)
+          for (let i = entries.length - 1; i >= 0; i--) {
+            const e = entries[i];
+            if (e && e.role !== 'user' && e.role !== 'system') {
+              const t = entryText(e);
+              if (t.trim()) { last = t; break; }
+            }
+          }
+        }
+        const suffix = child ? `\n\n(session enfant « delegate » : ${child.id})` : '';
+        if (code === 0 || code === 3) {
+          resolve({ text: (last ? last.slice(0, MAX_TEXT) : '(sous-agent terminé sans réponse textuelle)') + suffix });
+        } else {
+          resolve({
+            isError: true,
+            text: `sous-agent terminé en erreur (exit ${code})${stderrBuf ? ' — ' + stderrBuf.slice(0, 300) : ''}${suffix}`,
+          });
+        }
+      });
     });
   });
 }
@@ -1523,7 +1669,7 @@ const NATIVE_TOOLS = [
   },
   {
     name: 'vcw_delegate',
-    description: 'Délègue une sous-tâche à un sous-agent vibe isolé (workdir temporaire, session indépendante, façon Hermes « delegate ») et retourne sa réponse finale. À utiliser pour paralléliser ou isoler une tâche. En contexte de run, agent doit être le profil actif du run (F6/S6).',
+    description: 'Délègue une sous-tâche à un sous-agent vibe (façon Hermes « delegate ») et retourne sa réponse finale. Le sous-agent travaille dans le workdir de la session courante (VCW_RUN_WORKDIR ; worktree git isolé via `vibe --worktree` si le workdir est un dépôt git), la délégation est enregistrée comme session enfant « delegate » visible dans l’UI (parent_session_id), et elle s’exécute en parallèle des autres outils (non bloquante). En contexte de run, agent doit être le profil actif du run (F6/S6).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1991,12 +2137,35 @@ async function main() {
   const rl = readline.createInterface({ input: process.stdin, terminal: false });
   // sérialise le traitement (tools/call est async) pour garder stdout NDJSON propre
   let queue = Promise.resolve();
+  // F15/B12(c) — les appels natifs ASYNC longs (vcw_delegate : jusqu'à 300 s) sortent de la
+  // file sérialisée : pendant une délégation, les autres tools/call continuent de répondre
+  // immédiatement. Chaque réponse reste UN seul write stdout d'une ligne JSON complète →
+  // le canal NDJSON reste propre (les write sont sérialisés dans l'ordre d'appel).
+  const ASYNC_NATIVE_TOOLS = new Set(['vcw_delegate']);
+  const inflight = new Set(); // promesses des appels async en vol (aussi drainées à la fermeture)
+  const isAsyncNativeCall = (line) => {
+    let msg;
+    try { msg = JSON.parse(line); } catch { return false; }
+    return Boolean(
+      msg && msg.method === 'tools/call' &&
+        msg.params && typeof msg.params.name === 'string' && ASYNC_NATIVE_TOOLS.has(msg.params.name)
+    );
+  };
   rl.on('line', (line) => {
+    if (isAsyncNativeCall(line)) {
+      const p = handleLine(line)
+        .catch((e) => log('erreur appel async', String((e && e.message) || e).slice(0, 200)))
+        .finally(() => { inflight.delete(p); });
+      inflight.add(p); // HORS de la file : pas de queue.then(...)
+      return;
+    }
     queue = queue.then(() => handleLine(line)).catch((e) => log('erreur boucle', String((e && e.message) || e).slice(0, 200)));
   });
-  // stdin fermé → on draine la file de traitement (tools/call async en vol) puis on quitte
+  // stdin fermé → on draine la file de traitement ET les appels async en vol, puis on quitte
   rl.on('close', () => {
-    queue.then(() => { closeSessionsStore(); process.exit(0); }).catch(() => { closeSessionsStore(); process.exit(0); });
+    Promise.all([queue, ...inflight])
+      .then(() => { closeSessionsStore(); process.exit(0); })
+      .catch(() => { closeSessionsStore(); process.exit(0); });
   });
 
   log(`démarré (pid ${process.pid}) toolsFile=${TOOLS_FILE} homeDir=${HOME_DIR} sessionsMode=${SESSIONS_MODE}`);

@@ -314,7 +314,9 @@ export function scanSubagents(parentSessionId, { withEntries = false, maxEntries
  * Au spawn de vibe-acp (et du pont headless, src/core/vibe.js), le serveur pose :
  *   - VCW_RUN_PROFILE : profil actif de la session du run (session.profile || session.agent) ;
  *   - VCW_RUN_SOURCE  : 'web' | 'gateway:<platform>[:<chatId>]' | 'cron:<jobId>' | <source> ;
- *   - VCW_RUN_CHAT    : roomId si la source est gateway.
+ *   - VCW_RUN_CHAT    : roomId si la source est gateway ;
+ *   - VCW_RUN_SESSION : id de la session du run (pour les sessions enfants, ex. vcw_delegate — F15) ;
+ *   - VCW_RUN_WORKDIR : workdir de la session du run (cwd du sous-run délégué — F15/B12).
  * Le process vibe les hérite, et le pont MCP stdio qu'il spawn (src/mcp-tools-server.js) s'en sert
  * pour n'autoriser que le profil de la session courante (mémoire/SOUL) et restreindre
  * vcw_sessions_search/read aux sessions de la même source/room (web = accès complet). */
@@ -347,7 +349,8 @@ function roomOfSession(dataDir, sessionId) {
  * @param {object} config  config serveur (champ lu : dataDir)
  * @param {object} opts    opts du startRun (gateway / cronJobId passés par gateway.js / cron.js
  *                         servent de renfort quand la session n'a pas les champs)
- * @returns {object} ex. { VCW_RUN_PROFILE: 'neo', VCW_RUN_SOURCE: 'gateway:telegram:123', VCW_RUN_CHAT: '123' }
+ * @returns {object} ex. { VCW_RUN_PROFILE: 'neo', VCW_RUN_SOURCE: 'gateway:telegram:123', VCW_RUN_CHAT: '123',
+ *                          VCW_RUN_SESSION: '…', VCW_RUN_WORKDIR: '/abs/path' }
  *                   — VCW_RUN_SOURCE est TOUJOURS posé ('web' par défaut) : c'est le marqueur
  *                   "contexte de run" pour le pont (écritures mémoire scopées même en web).
  */
@@ -357,6 +360,13 @@ export function runContextEnv(session, config, opts = {}) {
   // profil actif de la session (profil lié, sinon agent) — validé, jamais un chemin
   const profile = cleanRunEnvVal(sess.profile || sess.agent || '', 64);
   if (profile && RE_ID.test(profile)) env.VCW_RUN_PROFILE = profile;
+  // F15/B12 — id de la session du run (sessions enfants « delegate » : parent_session_id) — id validé
+  const sessId = cleanRunEnvVal(sess.id != null ? String(sess.id) : '', 64);
+  if (sessId && RE_ID.test(sessId)) env.VCW_RUN_SESSION = sessId;
+  // F15/B12 — workdir de la session (cwd du sous-run vcw_delegate) : chemin ABSOLU uniquement,
+  // caractères de contrôle retirés, jamais résolu ici (le pont revalide l'existence)
+  const wd = cleanRunEnvVal(typeof sess.workdir === 'string' ? sess.workdir : '', 4096);
+  if (wd && path.isAbsolute(wd)) env.VCW_RUN_WORKDIR = wd;
   const gw = cleanRunEnvVal(
     typeof sess.gateway === 'string' && sess.gateway ? sess.gateway : typeof opts.gateway === 'string' ? opts.gateway : '',
     20
@@ -640,9 +650,9 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
     let stderrBuf = '';
     let child;
     try {
-      // F6 (S6) — env de contexte du run posée au spawn (héritée par le pont MCP fils du process
-      // vibe-acp) : VCW_RUN_PROFILE / VCW_RUN_SOURCE / VCW_RUN_CHAT — après sanitizedChildEnv()
-      // pour que ces valeurs explicites priment
+      // F6 (S6) + F15 (B12) — env de contexte du run posée au spawn (héritée par le pont MCP fils
+      // du process vibe-acp) : VCW_RUN_PROFILE / VCW_RUN_SOURCE / VCW_RUN_CHAT / VCW_RUN_SESSION /
+      // VCW_RUN_WORKDIR — après sanitizedChildEnv() pour que ces valeurs explicites priment
       child = spawn(config.acpBin, [], {
         cwd: workdirReal,
         env: { ...sanitizedChildEnv(), ...runContextEnv(session, config, opts) },
