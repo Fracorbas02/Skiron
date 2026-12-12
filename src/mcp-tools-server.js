@@ -21,6 +21,12 @@
  *     - type command → substitution shell-safe (valeur entre single quotes, '
  *                      échappé en '\'' ) puis spawn('sh', ['-c', cmd]), cwd = homeDir
  *                      (VIBECODEWEB_HOME_DIR ou ~/.vibecodeweb), timeout 30 s.
+ *                      Durcissement audit S7 : substShell REFUSE (isError) —
+ *                      - un placeholder {{param}} collé à un guillemet dans le template
+ *                        (grep "{{q}}" f casserait le quoting '…' → "'$(cmd)'" exécuté),
+ *                        même si le template vient d'un tools.json édité à la main ;
+ *                      - une valeur d'argument commençant par « - » (risque d'option,
+ *                        ex. --output=/chemin) SAUF si l'outil déclare allowDashArgs:true.
  *   - Réponse tools/call : { result: { content: [{ type:'text', text }], isError? } },
  *     texte tronqué à 20000 car. ; isError:true en cas d'erreur (outil inconnu,
  *     URL invalide, réseau, timeout, exit != 0, HTTP >= 400).
@@ -1009,12 +1015,37 @@ function substPlain(template, args) {
 
 // Substitution shell-safe pour sh -c : chaque valeur entre single quotes,
 // ' échappé en '\''  →  'a'\''b'  (impossible de sortir du quoting).
-function substShell(template, args) {
-  return String(template).replace(RE_PLACEHOLDER, (m, key) => {
-    const v = argToString(args, key).replace(/'/g, `'\\''`);
+// Durcissement audit S7 (lève une Error, traduite en isError par callCommand) :
+// - opts.allowDashArgs !== true → toute valeur commençant par « - » est refusée
+//   (sinon l'argument est pris pour une option : git log {{ref}} + --output=/chemin) ;
+// - un placeholder collé à un guillemet (" ou ') dans le template est refusé :
+//   le '…' automatique serait absorbé par ce guillemet et la valeur plus protégée
+//   (grep "{{q}}" f → grep "'$(cmd)'" f → $(cmd) exécuté).
+function substShell(template, args, opts) {
+  const allowDashArgs = !!(opts && opts.allowDashArgs);
+  const tpl = String(template);
+  for (const m of tpl.matchAll(RE_PLACEHOLDER)) {
+    const before = tpl[m.index - 1] || '';
+    const after = tpl[m.index + m[0].length] || '';
+    if (before === '"' || before === "'" || after === '"' || after === "'") {
+      throw new Error(
+        `template refusé (audit S7) : le placeholder {{${m[1]}}} ne doit pas toucher de guillemet (…${before}{{${m[1]}}}${after}…) — la valeur est placée automatiquement entre '…', un guillemet autour casserait ce quoting (injection shell)`
+      );
+    }
+  }
+  return tpl.replace(RE_PLACEHOLDER, (m, key) => {
+    const raw = argToString(args, key);
+    if (!allowDashArgs && raw.startsWith('-')) {
+      throw new Error(
+        `valeur de « ${key} » refusée (audit S7) : elle commence par « - » (risque d'option, ex. --output=…) et l'outil n'a pas déclaré allowDashArgs: true`
+      );
+    }
+    const v = raw.replace(/'/g, `'\\''`);
     return `'${v}'`;
   });
 }
+
+export { substShell };
 
 const trunc = (s) => (s.length > MAX_TEXT ? s.slice(0, MAX_TEXT) + `\n…[tronqué à ${MAX_TEXT} car.]` : s);
 
@@ -1111,7 +1142,15 @@ function callHttp(tool, args) {
 
 function callCommand(tool, args) {
   return new Promise((resolve) => {
-    const cmd = substShell(tool.command, args);
+    let cmd;
+    try {
+      // audit S7 : substShell peut refuser l'appel (valeur en « - » sans allowDashArgs,
+      // ou placeholder collé à un guillemet dans le template) → isError, RIEN n'est exécuté
+      cmd = substShell(tool.command, args, { allowDashArgs: tool.allowDashArgs === true });
+    } catch (e) {
+      resolve({ isError: true, text: trunc(`appel refusé: ${String((e && e.message) || e).slice(0, 300)}`) });
+      return;
+    }
     let child;
     try {
       child = spawn('sh', ['-c', cmd], {
@@ -1297,15 +1336,34 @@ async function handleLine(line) {
   await handleMessage(msg);
 }
 
-const rl = readline.createInterface({ input: process.stdin, terminal: false });
-// sérialise le traitement (tools/call est async) pour garder stdout NDJSON propre
-let queue = Promise.resolve();
-rl.on('line', (line) => {
-  queue = queue.then(() => handleLine(line)).catch((e) => log('erreur boucle', String((e && e.message) || e).slice(0, 200)));
-});
-// stdin fermé → on draine la file de traitement (tools/call async en vol) puis on quitte
-rl.on('close', () => {
-  queue.then(() => process.exit(0)).catch(() => process.exit(0));
-});
+// Démarrage du serveur MCP uniquement quand le fichier est exécuté directement
+// (spawn par vibe ou par les tests) — permet aussi de l'importer dans un test
+// unitaire (substShell) sans ouvrir le canal stdio.
+function main() {
+  const rl = readline.createInterface({ input: process.stdin, terminal: false });
+  // sérialise le traitement (tools/call est async) pour garder stdout NDJSON propre
+  let queue = Promise.resolve();
+  rl.on('line', (line) => {
+    queue = queue.then(() => handleLine(line)).catch((e) => log('erreur boucle', String((e && e.message) || e).slice(0, 200)));
+  });
+  // stdin fermé → on draine la file de traitement (tools/call async en vol) puis on quitte
+  rl.on('close', () => {
+    queue.then(() => process.exit(0)).catch(() => process.exit(0));
+  });
 
-log(`démarré (pid ${process.pid}) toolsFile=${TOOLS_FILE} homeDir=${HOME_DIR}`);
+  log(`démarré (pid ${process.pid}) toolsFile=${TOOLS_FILE} homeDir=${HOME_DIR}`);
+}
+
+function isMainModule() {
+  try {
+    const a1 = process.argv[1] ? path.resolve(process.argv[1]) : '';
+    if (!a1) return false;
+    const self = fileURLToPath(import.meta.url);
+    if (a1 === self) return true;
+    return fs.existsSync(a1) && fs.realpathSync(a1) === fs.realpathSync(self);
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) main();

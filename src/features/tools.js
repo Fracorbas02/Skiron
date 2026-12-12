@@ -7,7 +7,9 @@
  * Persistance : data/tools.json (mode 0600, écriture atomique tmp + rename).
  * Tool = { id, name ^[a-z][a-z0-9_]{1,63}$, description, type:'http'|'command',
  *          params (JSON schema objet), http?:{method,url,headers?,body?},
- *          command?: string (template {{param}}), enabled, createdAt, updatedAt }
+ *          command?: string (template {{param}}), allowDashArgs?: boolean (défaut false,
+ *          type=command : autorise les valeurs d'arguments commençant par « - »),
+ *          enabled, createdAt, updatedAt }
  *
  * Routes (auth + X-Requested-With sur les mutantes via le kit wrap de mcp.js) :
  *   - GET    /api/tools            → { tools:[Tool] }
@@ -24,6 +26,13 @@
  * Validations strictes §13.4 : name ^[a-z][a-z0-9_]{1,63}$, type http|command,
  * url http(s) uniquement, method ∈ GET|POST|PUT|PATCH|DELETE, params = objet JSON schema
  * valide (racine type "object"), command non vide si type=command.
+ * Audit S7 (injection shell) — deux règles supplémentaires sur type=command :
+ *   - le template `command` ne doit contenir AUCUN placeholder {{param}} collé à un
+ *     guillemet (" ou ') : la valeur est placée automatiquement entre '…' par le pont,
+ *     un guillemet autour casserait ce quoting (ex. grep "{{q}}" f → "'$(cmd)'" exécuté) ;
+ *   - champ optionnel `allowDashArgs: boolean` (défaut false) : autorise les valeurs
+ *     d'arguments commençant par « - » à l'exécution (refusées sinon, risque d'option
+ *     type --output=/chemin).
  *
  * Sécurité : audit de chaque mutation ; JAMAIS de secret loggué — les headers HTTP
  * peuvent contenir des clés (Authorization, etc.) : ils ne sont écrits dans aucun log
@@ -54,6 +63,8 @@ import {
 /* ================= Constantes ================= */
 
 const RE_TOOL_NAME = /^[a-z][a-z0-9_]{1,63}$/; // §13.4
+// placeholder {{param}} d'un template command (même motif que RE_PLACEHOLDER du pont MCP)
+const RE_CMD_PLACEHOLDER = /\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g;
 const TOOL_TYPES = ['http', 'command'];
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']; // whitelist §13.4
 const RE_HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/; // token HTTP (RFC 9110)
@@ -245,6 +256,23 @@ function validateCommand(command) {
   if (command.length > MAX_COMMAND) {
     throw new HttpError(400, 'bad_request', `command trop long (> ${MAX_COMMAND} car.)`);
   }
+  // Audit S7 — injection shell : à l'exécution, chaque valeur est placée entre '…'
+  // par substShell (pont MCP). Si le template colle un guillemet (" ou ') contre le
+  // placeholder, ce quoting est absorbé/cassé et la valeur n'est plus protégée
+  // (ex. grep "{{q}}" f → grep "'$(cmd)'" f → $(cmd) exécuté). Refusé à l'enregistrement.
+  RE_CMD_PLACEHOLDER.lastIndex = 0;
+  let m;
+  while ((m = RE_CMD_PLACEHOLDER.exec(command)) !== null) {
+    const before = command[m.index - 1] || '';
+    const after = command[m.index + m[0].length] || '';
+    if (before === '"' || before === "'" || after === '"' || after === "'") {
+      throw new HttpError(
+        400,
+        'bad_request',
+        `command interdit (audit S7) : le placeholder {{${m[1]}}} ne doit pas toucher de guillemet (…${before}{{${m[1]}}}${after}…) — la valeur est placée automatiquement entre '…' à l'exécution ; un guillemet autour casserait ce quoting (injection shell). Ex. accepté : grep {{q}} fichier`
+      );
+    }
+  }
   return command;
 }
 
@@ -265,12 +293,18 @@ function validateNewTool(body) {
   if (typeof body.type !== 'string' || !TOOL_TYPES.includes(body.type)) {
     throw new HttpError(400, 'bad_request', `type invalide (attendu ${TOOL_TYPES.join('|')})`);
   }
+  // Audit S7 — allowDashArgs : booléen optionnel, réservé aux outils type=command
+  // (autorise à l'exécution les valeurs d'arguments commençant par « - » ; refusées sinon)
+  if (body.allowDashArgs !== undefined && typeof body.allowDashArgs !== 'boolean') {
+    throw new HttpError(400, 'bad_request', 'allowDashArgs doit être un booléen (réservé aux outils type=command, audit S7)');
+  }
   const tool = {
     name: body.name,
     description: body.description.trim(),
     type: body.type,
     params: validateParamsSchema(body.params),
     enabled: body.enabled !== undefined ? body.enabled : true,
+    allowDashArgs: body.allowDashArgs === true,
   };
   if (typeof tool.enabled !== 'boolean') {
     throw new HttpError(400, 'bad_request', 'enabled doit être un booléen');
@@ -492,6 +526,7 @@ export function register(ctx) {
       type: body.type !== undefined ? body.type : existing.type,
       params: body.params !== undefined ? body.params : existing.params,
       enabled: body.enabled !== undefined ? body.enabled : existing.enabled,
+      allowDashArgs: body.allowDashArgs !== undefined ? body.allowDashArgs : existing.allowDashArgs,
       http: body.http !== undefined ? body.http : existing.http,
       command: body.command !== undefined ? body.command : existing.command,
     };
@@ -533,6 +568,7 @@ export function register(ctx) {
 
 export const __test = {
   RE_TOOL_NAME,
+  RE_CMD_PLACEHOLDER,
   HTTP_METHODS,
   INSTALL_NAME,
   MCP_SERVER_PATH,
