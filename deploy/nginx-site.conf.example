@@ -56,7 +56,10 @@ server {
 
     server_tokens off;
 
-    # Contrat §4 : corps JSON limité à 1 MiB (413 au-delà, aussi géré par l'app)
+    # Contrat §4 : corps limité à 1 MiB par défaut (413 au-delà, aussi géré par l'app).
+    # Les routes à gros payload (collage d'images, restore de backup, import de
+    # session, pièces jointes) ont chacune leur propre location avec un plafond
+    # dédié ci-dessous — ne PAS monter ce défaut.
     client_max_body_size 1m;
 
     access_log /var/log/nginx/vibecodeweb.access.log;
@@ -98,7 +101,50 @@ server {
         proxy_pass http://vibecodeweb_app;
     }
 
+    # --- Routes à gros corps : plafonds nginx alignés sur les maxBody du serveur
+    # (src/core/httpd.js + server.js / backup.js / teams.js). Le 413 nginx part
+    # AVANT que l'app ne lise le corps : garder ces plafonds au plus juste, et
+    # 1m partout ailleurs (protection DoS — faille S5 de l'audit : le corps est
+    # lu avant authentification côté app). Aucun proxy_set_header redéfini ici :
+    # ceux du niveau server sont hérités.
+
+    # POST /api/sessions/:id/messages — collage d'images : plafond serveur 84 Mio
+    # (8 images × 10 Mio encodés + marge JSON, MAX_BODY_MESSAGES) → 90m de marge.
+    location ~ ^/api/sessions/[^/]+/messages$ {
+        client_max_body_size 90m;
+        proxy_pass http://vibecodeweb_app;
+    }
+
+    # POST /api/backup/restore — bundle de backup : plafond serveur 64 Mio
+    # (backup.js) → 64m.
+    location = /api/backup/restore {
+        client_max_body_size 64m;
+        proxy_pass http://vibecodeweb_app;
+    }
+
+    # POST /api/sessions/import — import de session : plafond serveur 4 Mio
+    # (MAX_BODY_IMPORT) → 4m.
+    location = /api/sessions/import {
+        client_max_body_size 4m;
+        proxy_pass http://vibecodeweb_app;
+    }
+
+    # POST /api/sessions/:id/attachments — pièce jointe d'une session : plafond
+    # serveur 2 Mio (MAX_BODY_ATTACH) → 4m de marge.
+    location ~ ^/api/sessions/[^/]+/attachments$ {
+        client_max_body_size 4m;
+        proxy_pass http://vibecodeweb_app;
+    }
+
+    # POST /api/teams/:id/messages — message d'équipe AVEC pièces jointes
+    # (4 PJ × 400 000 car.) : plafond serveur 4 Mio (teams.js) → 4m.
+    location ~ ^/api/teams/[^/]+/messages$ {
+        client_max_body_size 4m;
+        proxy_pass http://vibecodeweb_app;
+    }
+
     # --- Tout le reste : UI statique + /api/* + SSE --------------------------
+    # Hérite du client_max_body_size 1m posé au niveau server (défaut, contrat §4).
     location / {
         proxy_pass http://vibecodeweb_app;
     }

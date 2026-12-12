@@ -336,8 +336,28 @@ curl -s https://VOTRE_DOMAINE/api/health       # → {"ok":true}
 avec `keepalive`), `proxy_set_header X-Forwarded-Proto $scheme` (indispensable pour le flag
 `Secure`), `proxy_http_version 1.1` + `proxy_buffering off` + `proxy_read_timeout 3600s` pour la
 SSE (`/api/sessions/:id/stream` **et** `/api/teams/:id/stream` — équipes v3 ; le buffering est
-désactivé au niveau serveur, donc toutes les routes SSE en bénéficient), `client_max_body_size 1m`
+désactivé au niveau serveur, donc toutes les routes SSE en bénéficient), des `location` dédiées
+pour les routes à gros corps (tableau ci-dessous), `client_max_body_size 1m` partout ailleurs
 (contrat §4), et `limit_req` 5 r/m sur `/api/login` → 429.
+
+**Plafonds de corps (`client_max_body_size`)** — chaque `location` dédiée est alignée sur le
+`maxBody` de la route côté serveur (`src/core/httpd.js`, `server.js`,
+`src/features/backup.js`, `src/features/teams.js`) :
+
+| Route | Plafond serveur (`maxBody`) | Plafond nginx |
+|---|---|---|
+| `POST /api/sessions/:id/messages` (collage d'images : 8 × 10 Mio encodés + marge JSON) | 84 Mio | `90m` |
+| `POST /api/backup/restore` (bundle de backup) | 64 Mio | `64m` |
+| `POST /api/sessions/import` (import de session) | 4 Mio | `4m` |
+| `POST /api/sessions/:id/attachments` (pièce jointe de session) | 2 Mio | `4m` |
+| `POST /api/teams/:id/messages` (message d'équipe avec pièces jointes) | 4 Mio | `4m` |
+| **toute autre route** | 1 Mio (défaut) | `1m` |
+
+> **Garder `client_max_body_size` à `1m` partout ailleurs** : c'est la protection DoS côté
+> proxy (faille **S5** de l'audit — `docs/AUDIT-2026-12-12.md` §2 : le corps est lu AVANT
+> l'authentification côté app, donc sans plafond nginx bas, un client non authentifié peut
+> faire bufferiser des dizaines de Mio en RAM par requête via les routes à plafond haut).
+> Ne monter un plafond que sur les routes du tableau, au plus juste.
 
 > Ne servir l'app qu'en HTTPS. Ne jamais désactiver TLS « provisoirement » : le token circule
 > à chaque requête.
