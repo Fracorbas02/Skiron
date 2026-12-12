@@ -54,6 +54,88 @@ export function entryRole(e) {
   return String(e.type || 'entry');
 }
 
+/* ==================== P2.4 — texte indexé d'une entry (FTS5, src/core/db.js) ==================== */
+
+// Rôle/type normalisé d'une entry, dans l'ensemble : user / assistant / reasoning / tool / effect /
+// plan (repli 'entry'). Couvre les 4 formats de transcripts :
+// - headless : lignes NDJSON de vibe (vibe.js handleLine), y compris les records
+//   { op:'append_entry', entry:{…} } et { type:'projection_delta', payload:{ delta:[{ entry }] } } ;
+// - ACP (vibe-acp.js pushEntry) : type user/assistant/reasoning/tool/plan/effect (+ role) ;
+// - import (export JSON) : objets arbitraires ;
+// - Mistral (src/features/mistral.js) : { type:'message', role, content:[…] } et reasoning.
+export function entryIndexRole(e) {
+  if (!e || typeof e !== 'object') return 'entry';
+  // record headless : l'entry utile est imbriquée
+  const src = (e.entry && typeof e.entry === 'object') ? e.entry : e;
+  const role = String(src.role || e.role || '').toLowerCase();
+  const type = String(src.type || e.type || '').toLowerCase();
+  const id = String(src.id || e.id || '');
+  if (role === 'user' || type === 'user' || id.startsWith('user')) return 'user';
+  if (type.includes('reason') || type.includes('think') || role === 'reasoning' || id.startsWith('reasoning')) return 'reasoning';
+  if (type.includes('tool') || role === 'tool' || id.startsWith('tool') || id.startsWith('acp-tool')) return 'tool';
+  if (type === 'plan' || id.startsWith('plan')) return 'plan';
+  if (type === 'effect' || id.startsWith('effect') || id.startsWith('acp-perm')) return 'effect';
+  if (role === 'assistant' || type === 'assistant' || type === 'message') return 'assistant';
+  return 'entry';
+}
+
+function shortStr(v, max) {
+  if (typeof v !== 'string') return '';
+  const s = v.trim();
+  if (!s) return '';
+  return s.length > max ? s.slice(0, max) + '…' : s;
+}
+
+const INDEX_TEXT_MAX = 100_000; // plafond de salubrité sur le texte principal
+const INDEX_TOOL_NAME_MAX = 200;
+const INDEX_TOOL_OUT_MAX = 400; // « sortie courte » des tool calls
+
+// Texte indexé d'une entry (colonne entries.text / entries_fts) : rôle normalisé en première
+// ligne, puis entryText (réutilisé : text / content string / blocs content), le reasoning dédié
+// (ACP), le nom de l'outil et sa sortie courte pour les tool calls, les étapes d'un plan et le
+// détail lisible d'un effect. L'entry brute reste dans entries.data (JSON) — rien n'est perdu.
+export function entryIndexText(e) {
+  if (!e || typeof e !== 'object') return '';
+  // projection_delta headless : indexe la concaténation des entries du delta
+  if (e.type === 'projection_delta' && e.payload && Array.isArray(e.payload.delta)) {
+    const inner = e.payload.delta
+      .map((d) => entryIndexText(d && d.entry))
+      .filter(Boolean)
+      .join('\n');
+    return inner ? entryIndexRole(e) + '\n' + inner : entryIndexRole(e);
+  }
+  const role = entryIndexRole(e);
+  const src = (e.entry && typeof e.entry === 'object') ? e.entry : e; // record headless
+  const parts = [role];
+  const push = (v, max) => { const s = shortStr(v, max); if (s) parts.push(s); };
+  push(entryText(src), INDEX_TEXT_MAX); // text / content (string ou blocs [{text|content}])
+  push(src.reasoning, INDEX_TEXT_MAX); // ACP : champ reasoning dédié (cumulé par run)
+  // tool calls : nom de l'outil + sortie courte (output / error), tronquées
+  push(src.name || src.toolName || src.tool || src.title, INDEX_TOOL_NAME_MAX);
+  push(src.output, INDEX_TOOL_OUT_MAX);
+  push(src.error, INDEX_TOOL_OUT_MAX);
+  // blocs content « tool_use » (Mistral) : le nom de l'outil n'est ni text ni content
+  if (Array.isArray(src.content)) {
+    for (const c of src.content) {
+      if (!c || typeof c !== 'object') continue;
+      if (String(c.type || '').includes('tool')) push(c.name || c.tool, INDEX_TOOL_NAME_MAX);
+    }
+  }
+  // plan (ACP) : libellés des étapes
+  if (Array.isArray(src.entries)) {
+    for (const p of src.entries) {
+      if (!p || typeof p !== 'object') continue;
+      push(p.content || p.text || p.title, INDEX_TOOL_NAME_MAX);
+    }
+  }
+  // effect (ACP) : message lisible du détail
+  if (src.detail && typeof src.detail === 'object') {
+    const d = src.detail.display && typeof src.detail.display === 'object' ? src.detail.display : src.detail;
+    push(d.message || d.settledMessage || d.verb, INDEX_TOOL_NAME_MAX);
+  }
+  return parts.join('\n');
+}
+
 // Export markdown d'une session (transcript lisible).
 export function sessionToMarkdown(s) {
   const lines = [];
