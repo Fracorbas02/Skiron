@@ -37,6 +37,17 @@
 // - Slots pending : les entrées by:"migration" sont EXCLUES du compteur MAX_PENDING_PER_PLATFORM
 //   (3 groupes migrés + 1 nouveau DM → la demande du DM est acceptée, pas max_pending).
 //
+// Correctif S1d (résidus du relecteur sur dbb0a72) :
+// - Gate de LIVRAISON : sendToPlatform (export B2) et ctx.gatewaySend (§24, livraison cron legacy)
+//   re-vérifient le gate AVANT tout sendReply (isRoomAllowed H2 + isApproved si pairing actif sur la
+//   plateforme live + userGateDenies si userId pertinent) → si refus : AUCUN envoi, audité
+//   « gateway.message.dropped / delivery-gate » (clé platform:chatId, jamais de contenu).
+//   La livraison cron v9 (delivery gateway) passe par sendToPlatform → couverte.
+// - TOCTOU commandes : handleCommand re-vérifie gateDeniesAtDrain juste avant chaque reply().
+// - Migration whatsapp : defaultIsPrivateChat('whatsapp', id) = true seulement si !id.includes('@')
+//   (« …@g.us » = groupe WhatsApp → jamais auto-approuvé).
+// - Migration : les chatId hors RE_ID (ex. « abc!! », « …@g.us ») sont ignorés à la migration.
+//
 // Méthode : tests unitaires purs de src/core/pairing.js + intégration (vrai serveur booté en process
 // fils, mock API Telegram + mock API Discord, faux binaire vibe — AUCUN vrai run vibe).
 // Sessions construites via les vrais chemins (polling gateway / route /test / approve).
@@ -1148,4 +1159,157 @@ test('S1b intégration — Discord : DM (type 1 via /users/@me/channels) → isP
   assert.ok(!h.dc.sent.some((m) => /pong\(/.test(String(m.content))), 'aucun run pour les chats non approuvés');
   const sessions = await h.api('GET', '/api/sessions');
   assert.ok(!sessions.json.sessions.some((s) => s.gateway === 'discord'), 'aucune session discord créée');
+});
+
+/* ================= S1d — whatsapp « …@g.us » + chatId hors RE_ID à la migration (unit) ================= */
+
+test('S1d (unit) — defaultIsPrivateChat whatsapp : « …@g.us » = groupe (jamais privé) ; migrateFromGateway IGNORE les chatId hors RE_ID (« abc!! », « …@g.us »)', () => {
+  // heuristique whatsapp : wa_id individuel = DM privé ; tout id contenant « @ » = groupe
+  assert.equal(pairingCore.defaultIsPrivateChat('whatsapp', '33612345678'), true);
+  assert.equal(pairingCore.defaultIsPrivateChat('whatsapp', '120363024@g.us'), false, 'S1d : « …@g.us » = groupe WhatsApp → JAMAIS privé');
+  assert.equal(pairingCore.defaultIsPrivateChat('whatsapp', 'abc@g.us'), false);
+  // migration : chatId exotiques ignorés (ni approved ni pending), le reste inchangé
+  const s = pairingCore.defaultPairingState();
+  const gw = {
+    telegram: { chats: {
+      'abc!!': { sessionId: 'x1', title: 'Exotique', isPrivate: true }, // hors RE_ID, même avec isPrivate:true forgé
+      '555': { sessionId: 'x2', isPrivate: true }, // DM cohérent → approved
+      '-100': { sessionId: 'x3' }, // groupe → pending
+    } },
+    whatsapp: { chats: {
+      '120363024@g.us': { sessionId: 'x4', isPrivate: true }, // hors RE_ID + groupe → ignoré
+      '33611223344': { sessionId: 'x5' }, // wa_id → approved
+    } },
+  };
+  const r = pairingCore.migrateFromGateway(s, gw, '2026-02-01T00:00:00.000Z');
+  assert.deepEqual(r, { approved: 2, pending: 1 }); // telegram:555 + whatsapp:33611223344 ; pending telegram:-100
+  assert.equal(s.approved['telegram:555'].by, 'migration');
+  assert.equal(s.approved['whatsapp:33611223344'].by, 'migration');
+  assert.ok(s.pending['telegram:-100']);
+  // S1d — exotiques : AUCUNE entrée (approved ni pending)
+  assert.equal(s.approved['telegram:abc!!'], undefined, 'chatId « abc!! » jamais approved');
+  assert.equal(s.pending['telegram:abc!!'], undefined, 'chatId « abc!! » ignoré à la migration (pas de pending)');
+  assert.equal(s.approved['whatsapp:120363024@g.us'], undefined, 'S1d : « …@g.us » JAMAIS auto-approuvé');
+  assert.equal(s.pending['whatsapp:120363024@g.us'], undefined, '« …@g.us » ignoré (hors RE_ID)');
+  assert.ok(!Object.keys(s.approved).some((k) => k.includes('!') || k.includes('@')));
+  assert.ok(!Object.keys(s.pending).some((k) => k.includes('!') || k.includes('@')));
+  // idempotent
+  assert.deepEqual(pairingCore.migrateFromGateway(s, gw), { approved: 0, pending: 0 });
+});
+
+/* ================= S1d — migration (intégration) : chatId exotiques ignorés au boot ================= */
+
+test('S1d intégration — migration au boot : « abc!! » (telegram) et « …@g.us » (whatsapp) IGNORÉS ; wa_id whatsapp → approved by "migration"', async (t) => {
+  const seedGateway = {
+    telegram: {
+      enabled: false, lastUpdateId: null, lastMessageId: null, lastTs: null,
+      chats: {
+        'abc!!': { sessionId: 's-exo', title: 'Exotique', createdAt: '2026-01-01T00:00:00.000Z', isPrivate: true }, // forgé
+        '515151': { sessionId: 's-dm', title: 'DM', createdAt: '2026-01-01T00:00:00.000Z', isPrivate: true },
+      },
+    },
+    whatsapp: {
+      enabled: false, lastUpdateId: null, lastMessageId: null, lastTs: null,
+      chats: {
+        '120363024@g.us': { sessionId: 's-grp', title: 'Groupe WA', createdAt: '2026-01-01T00:00:00.000Z', isPrivate: true }, // forgé
+        '33699887766': { sessionId: 's-wa', title: 'WA DM', createdAt: '2026-01-01T00:00:00.000Z' },
+      },
+    },
+  };
+  const h = await setupGw(t, {}, { seedGateway });
+  const g = await h.api('GET', '/api/pairing');
+  assert.ok(g.json.approved.some((a) => a.platform === 'telegram' && a.chatId === '515151' && a.by === 'migration'), 'DM telegram → approved by "migration"');
+  assert.ok(g.json.approved.some((a) => a.platform === 'whatsapp' && a.chatId === '33699887766' && a.by === 'migration'), 'wa_id whatsapp → approved by "migration"');
+  assert.ok(!g.json.approved.some((a) => a.chatId === 'abc!!' || a.chatId.includes('@g.us')), 'S1d : « abc!! » / « …@g.us » JAMAIS approved');
+  assert.ok(!g.json.pending.some((p) => p.chatId === 'abc!!' || p.chatId.includes('@g.us')), 'S1d : chatId exotiques ignorés à la migration (pas de pending)');
+  const raw = JSON.parse(fs.readFileSync(path.join(h.base, 'data', 'pairing.json'), 'utf8'));
+  assert.ok(!Object.keys(raw.approved).some((k) => k.includes('!') || k.includes('@')), 'pairing.json : aucune clé exotique en approved');
+  assert.ok(!Object.keys(raw.pending).some((k) => k.includes('!') || k.includes('@')), 'pairing.json : aucune clé exotique en pending');
+});
+
+/* ================= S1d — gate de livraison cron + commande après révocation (intégration) ================= */
+
+test('S1d intégration — livraison cron gatée : chat approuvé → sendMessage ; chat non approuvé/révoqué → AUCUN sendMessage + « delivery-gate » audité (delivery v9 ET deliver legacy) ; commande après révocation → aucune réponse', async (t) => {
+  const h = await setupGw(t, {});
+  await h.api('POST', '/api/gateway/telegram/toggle', { enabled: true }); // plateforme LIVE → pairing actif aussi sur la livraison
+
+  // --- chat approuvé → la livraison cron passe (sendMessage reçu côté mock Telegram) ---
+  const ap = await h.api('POST', '/api/pairing/approve', { platform: 'telegram', chatId: '717171' });
+  assert.equal(ap.status, 200);
+  const job1 = await h.api('POST', '/api/cron', {
+    name: 's1d-ok', prompt: 'rappel s1d ok', schedule: { kind: 'interval', everySec: 3600 },
+    delivery: { type: 'gateway', platform: 'telegram', chatId: '717171' }, enabled: false,
+  });
+  assert.equal(job1.status, 201);
+  const id1 = job1.json.job.id;
+  assert.equal((await h.api('POST', `/api/cron/${id1}/run`, {})).status, 202);
+  const done1 = await waitFor(async () => {
+    const r = await h.api('GET', `/api/cron/${id1}/executions`);
+    return r.json.executions.length >= 1 && r.json.executions[0].status === 'done';
+  });
+  assert.ok(done1, 'run cron terminé (done)');
+  const delivered = await waitFor(() => h.tg.pongs().some((m) => String(m.chat_id) === '717171' && /rappel s1d ok/.test(String(m.text))));
+  assert.ok(delivered, 'S1d : chat approuvé → la livraison cron EST envoyée (sendMessage reçu côté mock)');
+
+  // --- chat NON approuvé → AUCUNE livraison (delivery gateway v9, via sendToPlatform) ---
+  const job2 = await h.api('POST', '/api/cron', {
+    name: 's1d-ko', prompt: 'rappel s1d ko', schedule: { kind: 'interval', everySec: 3600 },
+    delivery: { type: 'gateway', platform: 'telegram', chatId: '717172' }, enabled: false,
+  });
+  assert.equal(job2.status, 201);
+  const id2 = job2.json.job.id;
+  await h.api('POST', `/api/cron/${id2}/run`, {});
+  const done2 = await waitFor(async () => {
+    const r = await h.api('GET', `/api/cron/${id2}/executions`);
+    return r.json.executions.length >= 1 && r.json.executions[0].status === 'done';
+  });
+  assert.ok(done2);
+  await sleep(800);
+  assert.ok(!h.tg.sent.some((m) => String(m.chat_id) === '717172'), 'S1d : chat non approuvé → AUCUN sendMessage de livraison cron (delivery-gate)');
+  let audit = fs.readFileSync(path.join(h.base, 'data', 'audit.log'), 'utf8');
+  assert.ok(audit.includes('delivery-gate'), 'drop audité « delivery-gate »');
+  assert.ok(audit.includes('telegram:717172'), 'audit = clé platform:chatId uniquement');
+  assert.ok(!audit.includes('rappel s1d ko'), 'jamais de contenu de message dans l\'audit');
+
+  // --- chemin legacy deliver (§24, via ctx.gatewaySend) → aussi gaté ---
+  const job3 = await h.api('POST', '/api/cron', {
+    name: 's1d-legacy', prompt: 'rappel s1d legacy', schedule: { kind: 'interval', everySec: 3600 },
+    deliver: { platform: 'telegram', roomId: '717173' }, enabled: false,
+  });
+  assert.equal(job3.status, 201);
+  const id3 = job3.json.job.id;
+  await h.api('POST', `/api/cron/${id3}/run`, {});
+  await waitFor(async () => {
+    const r = await h.api('GET', `/api/cron/${id3}/executions`);
+    return r.json.executions.length >= 1 && r.json.executions[0].status === 'done';
+  });
+  await sleep(800);
+  assert.ok(!h.tg.sent.some((m) => String(m.chat_id) === '717173'), 'S1d : deliver legacy vers chat non approuvé → AUCUN sendMessage (ctx.gatewaySend gaté)');
+
+  // --- révocation → la livraison vers le chat révoqué S'ARRÊTE ---
+  const pongsBefore = h.tg.pongs().filter((m) => String(m.chat_id) === '717171').length;
+  const del = await h.api('DELETE', '/api/pairing/approved/telegram/717171');
+  assert.equal(del.status, 200);
+  await h.api('POST', `/api/cron/${id1}/run`, {});
+  const done3 = await waitFor(async () => {
+    const r = await h.api('GET', `/api/cron/${id1}/executions`);
+    return r.json.executions.length >= 2 && r.json.executions[0].status === 'done';
+  });
+  assert.ok(done3);
+  await sleep(800);
+  const pongsAfter = h.tg.pongs().filter((m) => String(m.chat_id) === '717171').length;
+  assert.equal(pongsAfter, pongsBefore, 'S1d : chat RÉVOQUÉ → plus aucun sendMessage de livraison cron (delivery-gate)');
+  audit = fs.readFileSync(path.join(h.base, 'data', 'audit.log'), 'utf8');
+  assert.ok(audit.includes('telegram:717171') && audit.includes('delivery-gate'), 'révocation → drop audité « delivery-gate » pour telegram:717171');
+
+  // --- commande bot APRÈS révocation → aucune réponse de commande ---
+  const n0 = h.tg.sent.length;
+  const tc = await h.api('POST', '/api/gateway/telegram/test', { chatId: '717171', text: '/help' });
+  assert.equal(tc.status, 202);
+  assert.equal(tc.json.enqueued, false, 'chat révoqué → la commande n\'est pas enfilée (gate)');
+  await sleep(1500);
+  assert.ok(
+    !h.tg.sent.slice(n0).some((m) => String(m.chat_id) === '717171' && /commandes/.test(String(m.text))),
+    'S1d : commande bot après révocation → AUCUNE réponse de commande envoyée au chat révoqué'
+  );
 });

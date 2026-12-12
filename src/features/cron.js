@@ -35,6 +35,9 @@
  * Persistance : data/cron.json + data/cron-executions.json (0600, écriture atomique tmp + rename).
  * Livraison gateway v9 : sendToPlatform importé de ./gateway.js (contrat §48.2, fourni par B2) — tant que
  * l'export n'existe pas, repli sur ctx.gatewaySend exposé par gateway.js (§24).
+ * S1d — les DEUX chemins sont gatés côté gateway.js : avant tout sendReply, le gate est re-vérifié
+ * (isRoomAllowed + isApproved si pairing actif sur la plateforme + userGateDenies si pertinent) ;
+ * si refus (chat révoqué / non approuvé) → AUCUN envoi, audité « gateway.message.dropped / delivery-gate ».
  *
  * Sécurité : prompt jamais loggué (audit = id + nom du job uniquement) ; ids validés RE_ID ;
  * workdir validé contre allowedDirs (realpath + préfixe) ; tailles plafonnées. Zéro dépendance.

@@ -17,6 +17,10 @@
 //   contredit pas l'heuristique defaultIsPrivateChat (slack « D… »/« d… » insensible à la casse des
 //   deux côtés) — auto-approbation UNIQUEMENT si isPrivate===true ET heuristic===true (un id telegram
 //   négatif n'est JAMAIS auto-approuvé, même avec isPrivate:true persisté) ; sinon pending + warning.
+// - S1d — whatsapp : defaultIsPrivateChat('whatsapp', id) = true UNIQUEMENT si l'id ne contient pas
+//   « @ » (un id « …@g.us » = groupe WhatsApp → JAMAIS un chat privé, jamais auto-approuvé).
+// - S1d — migration : les chatId hors RE_ID (ex. « abc!! », « …@g.us ») sont IGNORÉS à la migration
+//   (ni approved ni pending — normalizePairingState les refuserait de toute façon).
 // - S1c — slots pending : les entrées pending marquées by:"migration" ne comptent PAS dans le
 //   plafond MAX_PENDING_PER_PLATFORM (un flood de groupes migrés n'empêche pas un DM légitime de
 //   créer sa demande).
@@ -369,7 +373,8 @@ export function revokeApproved(state, platform, chatId) {
  * stocke pas toujours isPrivate) :
  *   telegram : id négatif (-100…) = groupe/salon → PAS privé ; id positif = DM privé ;
  *   slack    : id en « D… » = DM ; « C… »/« G… » = salon/groupe ;
- *   whatsapp : toujours privé (wa_id = numéro individuel) ;
+ *   whatsapp : privé UNIQUEMENT si l'id ne contient pas « @ » (wa_id individuel) — un id
+ *              « …@g.us » = groupe WhatsApp → PAS privé (S1d : jamais d'auto-approbation) ;
  *   discord  : snowflake non prouvable depuis gateway.json → PAS privé (traité comme groupe :
  *              JAMAIS d'approbation automatique sans preuve de DM).
  */
@@ -381,7 +386,8 @@ export function defaultIsPrivateChat(platform, chatId) {
     case 'slack':
       return /^d/i.test(id);
     case 'whatsapp':
-      return true;
+      // S1d — « …@g.us » = groupe WhatsApp : JAMAIS un chat privé
+      return !id.includes('@');
     default:
       return false; // discord et inconnu : non prouvable → conservateur (pas d'auto-approve)
   }
@@ -400,6 +406,8 @@ export function defaultIsPrivateChat(platform, chatId) {
  * un id telegram négatif (-100…) ne doit JAMAIS être auto-approuvé, même avec isPrivate:true
  * persisté (champ corrompu/forgé) ; sans champ isPrivate (gateway.json legacy), l'heuristique
  * seule décide. Toute contradiction → pending + warning (fail-closed).
+ * S1d — les chatId hors RE_ID (^[A-Za-z0-9_-]{1,64}$, ex. « abc!! » ou « …@g.us ») sont IGNORÉS
+ * à la migration : ni approved ni pending (normalizePairingState les refuserait de toute façon).
  * Idempotente. Retourne { approved, pending } (nombres de chats migrés dans chaque bac).
  */
 export function migrateFromGateway(state, gatewayData, now = new Date().toISOString(), isPrivateChat = defaultIsPrivateChat) {
@@ -412,6 +420,9 @@ export function migrateFromGateway(state, gatewayData, now = new Date().toISOStr
       : null;
     if (!chats || typeof chats !== 'object' || Array.isArray(chats)) continue;
     for (const chatId of Object.keys(chats)) {
+      // S1d — chatId exotique (hors RE_ID ^[A-Za-z0-9_-]{1,64}$ : « abc!! », « …@g.us »…) → ignoré
+      // à la migration (ni approved ni pending)
+      if (!RE_ID.test(String(chatId))) continue;
       const key = pairingKey(p, chatId);
       if (state.approved[key]) continue;
       const m = chats[chatId];

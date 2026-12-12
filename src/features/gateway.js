@@ -103,6 +103,16 @@
  *     pas l'heuristique defaultIsPrivateChat (cross-check dans migrateFromGateway) ; les pending
  *     créés par la migration (by:"migration") ne comptent pas dans MAX_PENDING_PER_PLATFORM.
  *     Slack : « D… »/« d… » = DM, insensible à la casse des deux côtés (/^d/i).
+ *   - S1d — gate de LIVRAISON : sendToPlatform (export B2) et ctx.gatewaySend (§24, utilisé par la
+ *     livraison cron §24 legacy) re-vérifient le gate AVANT tout sendReply (isRoomAllowed H2 +
+ *     isApproved si pairing actif sur la plateforme + userGateDenies si userId pertinent) : si
+ *     refus → AUCUN envoi, audité « gateway.message.dropped / delivery-gate » (clé platform:chatId,
+ *     jamais de contenu). La livraison cron v9 (delivery gateway) passe par sendToPlatform donc est
+ *     couverte. « Pairing actif » pour une plateforme = !VIBECODEWEB_PAIRING=0 + gateApplies + plateforme
+ *     live en entrée (enabled : poll/webhook actifs) — plateforme désactivée = aucun entrant traité,
+ *     la livraison relève alors de la config admin explicite (comme POST /api/gateway/:platform/send).
+ *   - S1d — TOCTOU commandes : handleCommand re-vérifie gateDeniesAtDrain juste avant CHAQUE reply()
+ *     → révocation/allowlist entre le check initial et l'envoi = aucune réponse envoyée (audité).
  */
 
 import fs from 'node:fs';
@@ -165,7 +175,12 @@ let gatewayRuntime = null;
  * interne de la gateway rendue publique pour les autres blocs (B3 : livraison cron → gateway).
  * - platform inconnue → 404 ; plateforme non configurée (token absent) → 503 ;
  *   chatId invalide pour la plateforme → 400 ; text vide ou > maxLen (défaut platform.textMax) → 400.
- * - succès → true ; échec réseau de l'envoi → false (jamais de throw réseau, jamais de secret loggué).
+ * - S1d — GATE DE LIVRAISON : avant tout sendReply, le gate est re-vérifié via rt.deliverySend
+ *   (isRoomAllowed H2 + isApproved si pairing actif sur la plateforme + userGateDenies si
+ *   opts.userId pertinent) : si refus → AUCUN envoi, audité « gateway.message.dropped /
+ *   delivery-gate » (clé platform:chatId, jamais de contenu) → false.
+ * - succès → true ; refus du gate ou échec réseau de l'envoi → false (jamais de throw réseau,
+ *   jamais de secret loggué).
  */
 export async function sendToPlatform(ctx, platform, chatId, text, opts = {}) {
   const rt = gatewayRuntime;
@@ -180,8 +195,13 @@ export async function sendToPlatform(ctx, platform, chatId, text, opts = {}) {
   const maxLen = Number.isInteger(opts.maxLen) && opts.maxLen > 0 ? opts.maxLen : pf.textMax;
   if (!t.trim() || t.length > maxLen) throw new HttpError(400, 'bad_request', `text requis (1..${maxLen} car.)`);
   try {
-    await pf.sendReply(roomId, t);
-    return true;
+    // S1d — re-check du gate de livraison avant tout sendReply (voir rt.deliverySend dans register) :
+    // si le gate refuse (room hors allowlist H2, chat non approuvé avec pairing actif, user hors
+    // allowlist si opts.userId) → aucun envoi, audité « delivery-gate », retour false.
+    const send = typeof rt.deliverySend === 'function'
+      ? rt.deliverySend
+      : (p, r, tx) => p.sendReply(r, tx).then(() => true).catch(() => false);
+    return await send(pf, roomId, t, opts.userId);
   } catch (e) {
     if (c && c.logger && typeof c.logger.warn === 'function') {
       try { c.logger.warn(`gateway ${pf.key}: sendToPlatform a échoué:`, String((e && e.message) || e).slice(0, 120)); } catch { /* ignore */ }
@@ -916,6 +936,36 @@ export function register(ctx) {
     logger.warn(`gateway ${pf.key}: message(s) de la room ${roomId} jeté(s) après re-vérification du gate (${why || 'after-gate-recheck'}) — aucun run`);
   }
 
+  /* ---------- S1d — gate de LIVRAISON (sendToPlatform export B2 + ctx.gatewaySend §24 + cron B3) ---------- */
+  // « Pairing actif » pour une plateforme = barrière en vigueur SUR CETTE plateforme : pairing non
+  // désactivé (VIBECODEWEB_PAIRING!=0) + gateApplies + plateforme LIVE en entrée (enabled : poll
+  // actif / webhook ouvert). Plateforme désactivée → aucun entrant n'est traité (poll off, webhook
+  // 404 B5), la barrière ne s'y applique pas et la livraison sortante relève de la configuration
+  // admin explicite (comme POST /api/gateway/:platform/send).
+  function pairingActiveFor(pf) {
+    return !pairingDisabled && gateApplies(pairing.data, true) && store.data[pf.key].enabled === true;
+  }
+  // Re-vérifie le gate AVANT toute livraison sortante (sendReply hors message entrant) :
+  // isRoomAllowed (H2) + isApproved (si pairing actif sur la plateforme) + userGateDenies (si un
+  // userId est pertinent). Retourne null si la livraison est OK, sinon la raison du refus.
+  function deliveryGateDenies(pf, roomId, userId) {
+    if (!isRoomAllowed(pf, roomId)) return 'room-not-allowed';
+    if (pairingActiveFor(pf) && !isApproved(pairing.data, pf.key, roomId)) return 'not-approved';
+    if (userId !== undefined && userId !== null && userId !== '' && userGateDenies(pf, { userId })) return 'user-not-allowed';
+    return null;
+  }
+  // Envoi gardé : AUCUN sendReply ne part si le gate de livraison refuse — audité
+  // « gateway.message.dropped / delivery-gate » (clé platform:chatId, JAMAIS de contenu).
+  function deliverySend(pf, roomId, text, userId) {
+    const why = deliveryGateDenies(pf, roomId, userId);
+    if (why) {
+      auditCall(ctx, pf.key, 'gateway.message.dropped', `${pf.key}:${roomId}`, 'delivery-gate'); // jamais de contenu
+      logger.warn(`gateway ${pf.key}: livraison vers la room ${roomId} REFUSÉE par le gate (${why}) — aucun envoi (delivery-gate)`);
+      return Promise.resolve(false);
+    }
+    return pf.sendReply(roomId, text).then(() => true).catch(() => false);
+  }
+
   function roomForSession(sessionId) {
     for (const pf of Object.values(platforms)) {
       for (const [roomId, m] of Object.entries(store.data[pf.key].chats)) {
@@ -1060,12 +1110,21 @@ export function register(ctx) {
   }
 
   // Commandes du bot (façon Hermes gateway) : /help /new /stop /status — tout autre « /… » inconnu → aide
-  async function handleCommand(pf, roomId, label, text, isPrivate) {
+  async function handleCommand(pf, roomId, label, text, isPrivate, userId) {
     const cmd = (text.trim().split(/\s+/)[0] || '').toLowerCase();
     const chats = store.data[pf.key].chats;
     const mapping = chats[roomId];
     const session = mapping ? ctx.store.getSession(mapping.sessionId) : null;
-    const reply = (t) => pf.sendReply(roomId, t).catch(() => {});
+    // S1d — TOCTOU : le gate (gateDeniesAtDrain : isApproved(chat) + userGateDenies(user)) est
+    // RE-VÉRIFIÉ juste avant CHAQUE reply() — révocation / sortie de l'allowlist entre le check
+    // initial de handleIncoming et l'envoi → AUCUNE réponse envoyée (audité, file purgée)
+    const reply = (t) => {
+      if (gateDeniesAtDrain(pf, roomId, { text, userId, isPrivate })) {
+        dropQueueAfterGateRecheck(pf, roomId, 'after-gate-recheck');
+        return Promise.resolve();
+      }
+      return pf.sendReply(roomId, t).catch(() => {});
+    };
     switch (cmd) {
       case '/start':
       case '/help':
@@ -1255,7 +1314,8 @@ export function register(ctx) {
     const rawText = String(inc.text || '');
     if (rawText.trim().startsWith('/')) {
       // commande bot (pas de run) — détectée ici pour toutes les plateformes
-      await handleCommand(pf, inc.roomId, inc.label, rawText, inc.isPrivate);
+      // (userId transmis : le re-check du gate avant chaque reply() de handleCommand en a besoin, S1d)
+      await handleCommand(pf, inc.roomId, inc.label, rawText, inc.isPrivate, inc.userId);
       return;
     }
     ensureRoom(pf, inc.roomId, inc.label, undefined, inc.isPrivate);
@@ -1696,12 +1756,15 @@ export function register(ctx) {
   });
 
   // §24 — notification cross-feature : les jobs cron (champ deliver) envoient leur résultat à une room
+  // S1d — gate de livraison AVANT tout sendReply (isRoomAllowed + isApproved si pairing actif +
+  // userGateDenies si pertinent) : si refus → aucun envoi, audité « delivery-gate », false
   ctx.gatewaySend = (platform, roomId, text) => {
     const pf = platforms[String(platform || '')];
     if (!pf || !pf.configured || !pf.validateRoomId(String(roomId || ''))) return Promise.resolve(false);
-    return pf.sendReply(String(roomId), text).then(() => true).catch(() => false);
+    return deliverySend(pf, String(roomId), text, undefined);
   };
 
   // B2 §48.2 — runtime exposé à l'export de module sendToPlatform (B3 l'importe en lecture seule)
-  gatewayRuntime = { ctx, platforms, store, pairing };
+  // S1d — deliverySend/deliveryGateDenies exposés pour le re-check du gate de livraison
+  gatewayRuntime = { ctx, platforms, store, pairing, deliverySend, deliveryGateDenies };
 }
