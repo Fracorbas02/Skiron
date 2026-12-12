@@ -3,6 +3,11 @@
  *
  * Outils personnalisés (custom tools) exposés à vibe via un pont MCP stdio
  * (src/mcp-tools-server.js, installé dans ~/.vibe/config.toml par POST /api/tools/install).
+ * Exposés au LLM sous le préfixe « vcwx_<name> » (F4, audit S4 : le préfixe « vcw_ » est réservé
+ * aux outils natifs du pont, donc un glob '*vcw_*' ne laisse jamais passer un outil custom,
+ * notamment type=command) ; le stockage interne (data/tools.json) garde `name` inchangé et
+ * l'ancien nom « vcw_<name> » reste accepté en tools/call (alias déprécié, résolu vers
+ * « vcwx_<name> » par le pont).
  *
  * Persistance : data/tools.json (mode 0600, écriture atomique tmp + rename).
  * Tool = { id, name ^[a-z][a-z0-9_]{1,63}$, description, type:'http'|'command',
@@ -153,7 +158,7 @@ const INSTALL_NAME = 'vibecodeweb-tools';
  * vibe met en cache les tools/list de chaque serveur MCP sous
  * <vibeHome>/logs/mcp-descriptors/{unified,legacy}/… (TTL 24 h), avec une clé =
  * fingerprint de la CONFIG du serveur (pas du code). Conséquence : si
- * mcp-tools-server.js évolue (nouvel outil vcw_*), les sessions existantes
+ * mcp-tools-server.js évolue (nouvel outil vcwx_*), les sessions existantes
  * continuent de voir les vieux outils jusqu'à expiration du cache.
  * En purgeant ces entrées à chaque (ré)installation du pont, la prochaine
  * session vibe re-découvre les outils à jour. */
@@ -181,7 +186,7 @@ function purgeMcpDescriptorCache(ctx) {
     }
   }
   walk(root, 0);
-  if (purged && ctx.logger) ctx.logger.info(`tools: cache descripteurs MCP « ${INSTALL_NAME} » purgé (${purged} entrée(s)) — les nouveaux outils vcw_* seront découverts à la prochaine session`);
+  if (purged && ctx.logger) ctx.logger.info(`tools: cache descripteurs MCP « ${INSTALL_NAME} » purgé (${purged} entrée(s)) — les nouveaux outils (vcw_* natifs, vcwx_* perso) seront découverts à la prochaine session`);
   return purged;
 }
 
@@ -552,10 +557,10 @@ export function register(ctx) {
     const already = listMcpServers().find((s) => s.name === INSTALL_NAME);
     if (already) {
       // §40 — déjà installé : on purge quand même le cache de descripteurs vibe (TTL 24 h)
-      // pour que les outils vcw_* ajoutés depuis soient visibles à la prochaine session
+      // pour que les outils vcwx_* ajoutés depuis soient visibles à la prochaine session
       const purged = purgeMcpDescriptorCache(ctx);
       auditCall(ctx, ip, 'tools.install', INSTALL_NAME, `already_installed, cachePurged:${purged}`);
-      sendJson(res, 200, { ok: true, installed: false, alreadyInstalled: true, status: 'already_installed', cachePurged: purged, message: 'Le pont « vibecodeweb-tools » est déjà installé dans vibe ; le cache de descripteurs MCP est purgé (les nouveaux outils vcw_* apparaîtront à la prochaine session).', server: already });
+      sendJson(res, 200, { ok: true, installed: false, alreadyInstalled: true, status: 'already_installed', cachePurged: purged, message: 'Le pont « vibecodeweb-tools » est déjà installé dans vibe ; le cache de descripteurs MCP est purgé (les nouveaux outils vcw_* natifs / vcwx_* personnalisés apparaîtront à la prochaine session).', server: already });
       return;
     }
     // spawn args tableau uniquement (§5.9) : node <abs>/src/mcp-tools-server.js

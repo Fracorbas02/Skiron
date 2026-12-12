@@ -13,7 +13,8 @@
 // Contrat §48.5 :
 //   source          = session.gateway || session.source || 'web'
 //   approvalPolicy  = session.approvalPolicy || settings.v9.platformApprovals[source] || config.defaultApproval
-//   toolGlobs       = settings.v9.platformToolsets[source] || []
+//   toolGlobs       = settings.v9.platformToolsets[source] || [] (+ NATIVE_READONLY_TOOLS forcés
+//                     quand un toolset est défini pour la source — F4 : jamais '*vcw_*')
 //   promptPrefix    = (settings.v9.injectSoul !== false && soul non vide)
 //                     ? ("\n\n[SOUL]\n" + soul + "\n[/SOUL]\n").slice(0, 8000) : ''
 //                     → injecté sur le PREMIER message du run uniquement (même pattern que
@@ -34,6 +35,26 @@ export const SOUL_MAX_CHARS = 8000;
 // glob d'outils autorisé dans platformToolsets (noms d'outils vibe : file_system.bash,
 // mcp__serveur__outil, *vcw_*…) — pas d'espace, pas de /, pas de contrôle
 export const RE_TOOL_GLOB = /^[A-Za-z0-9_*?[\].:-]{1,128}$/;
+// F4 (audit S4, docs/AUDIT-2026-12-12.md §1 S4 / §5 F4) — liste EXPLICITE des outils natifs
+// du pont MCP « vibecodeweb-tools » en LECTURE seule, forcés quand un toolset est défini pour
+// une source. On ne force JAMAIS le glob '*vcw_*' : il laisserait passer les outils natifs en
+// écriture (vcw_skill_write, vcw_memory_write kind=soul, vcw_delegate, vcw_sessions_fork,
+// vcw_kanban_add/move/claim…) ET tous les outils personnalisés — exposés sous le préfixe
+// 'vcwx_<name>' depuis F4 (src/mcp-tools-server.js), dont les type=command exécutés sur le
+// serveur. Sans toolset pour la source, toolGlobs reste [] (aucun --enabled-tools au spawn :
+// tous les outils, dont vcw_*/vcwx_*, restent actifs — comportement par défaut inchangé).
+export const NATIVE_READONLY_TOOLS = [
+  'vcw_memory_read',
+  'vcw_soul_read',
+  'vcw_sessions_search',
+  'vcw_sessions_read',
+  'vcw_skills_list',
+  'vcw_skills_read',
+  'vcw_kanban_list',
+  'vcw_kanban_read',
+  'vcw_profiles_list',
+  'vcw_cron_list',
+];
 // plafonds anti-abus sur settings.v9 (écriture via store.saveSettings)
 export const V9_SOURCES_MAX = 16; // entrées max par sous-objet
 export const V9_GLOBS_MAX_PER_SOURCE = 32;
@@ -84,10 +105,17 @@ export function resolveRunOptions(args = {}) {
       .filter((g) => typeof g === 'string' && RE_TOOL_GLOB.test(g))
       .slice(0, V9_GLOBS_MAX_PER_SOURCE);
   }
-  // v9.2 — les toolsets sont une RESTRICTION posée par-dessus la liste de l'agent, jamais un
-  // remplacement brutal : on force toujours '*vcw_*' pour que les outils MCP du pont
-  // « vibecodeweb-tools » (mémoire, kanban, cron, skills…) restent disponibles en session.
-  if (toolGlobs.length && !toolGlobs.includes('*vcw_*')) toolGlobs.push('*vcw_*');
+  // F4 (audit S4) — les toolsets sont une RESTRICTION posée par-dessus la liste de l'agent,
+  // jamais un remplacement brutal : quand un toolset est défini pour la source, on force
+  // uniquement NATIVE_READONLY_TOOLS (outils natifs du pont en LECTURE seule), dédupliqués.
+  // JAMAIS le glob '*vcw_*' (voir la définition de NATIVE_READONLY_TOOLS ci-dessus).
+  // Sans toolset pour la source : toolGlobs reste [] → aucun --enabled-tools n'est passé au
+  // spawn → comportement par défaut inchangé (tous les outils, dont vcw_*/vcwx_*, actifs).
+  if (toolGlobs.length) {
+    for (const t of NATIVE_READONLY_TOOLS) {
+      if (!toolGlobs.includes(t)) toolGlobs.push(t);
+    }
+  }
 
   // promptPrefix : injection du SOUL (sauf injectSoul === false), tronqué à 8 000 car.
   let promptPrefix = '';

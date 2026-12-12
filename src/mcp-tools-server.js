@@ -13,8 +13,12 @@
  *   (défaut <racine du projet>/data/tools.json) — relu à chaque requête pour
  *   prendre en compte les modifications faites via l'API web sans redémarrer.
  * - Méthodes : initialize, ping, notifications/* (ignorées, sans réponse),
- *   tools/list (tools enabled, nom vcw_<name>, inputSchema = params),
- *   tools/call {name, arguments} → exécution avec substitution {{param}} :
+ *   tools/list (outils custom enabled exposés sous « vcwx_<name> » — F4 : le préfixe « vcw_ »
+ *   est réservé aux outils natifs, donc un glob '*vcw_*' ne matche plus les outils custom,
+ *   y compris type=command ; inputSchema = params ; les outils natifs restent en « vcw_<name> »),
+ *   tools/call {name, arguments} → exécution avec substitution {{param}} (un appel à l'ancien
+ *   nom « vcw_<name> » d'un outil custom existant est résolu vers « vcwx_<name> » — alias
+ *   déprécié, loggé sur stderr — migration douce F4) :
  *     - type http    → requête node http/https (url http(s) obligatoire, timeout 30 s,
  *                      body templatisé — JAMAIS les en-têtes : toute valeur de header
  *                      contenant « {{ » fait rejeter l'appel) ;
@@ -166,7 +170,9 @@ function loadTools() {
 const enabledTools = () => loadTools().filter((t) => t.enabled !== false);
 
 /* ================= Outils natifs vcw_* (mémoire / historique) =================
- * Exposés à vibe en plus des outils custom de tools.json. Toujours résolus côté serveur :
+ * Exposés à vibe en plus des outils custom de tools.json (qui, eux, sont exposés sous le
+ * préfixe « vcwx_<name> » — F4 — pour que le glob '*vcw_*' ne matche que les natifs ci-dessous).
+ * Toujours résolus côté serveur :
  * - vcw_sessions_search : recherche plein texte dans data/sessions.json (discussions passées)
  * - vcw_sessions_read   : lit une session par id ; vcw_sessions_fork : fork (copie le transcript)
  * - vcw_profile_memory  : lit la mémoire d'un profil (profiles/<nom>/memory/)
@@ -1353,10 +1359,14 @@ async function handleMessage(msg) {
         if (!hasId) return;
         const tools = [
           ...enabledTools().map((t) => ({
-            name: `vcw_${t.name}`,
-            // S7d/S7e — documente la règle d'exécution des commandes dans tools/list
+            // F4 (audit S4) — exposé sous « vcwx_<name> » : le glob '*vcw_*' ne matche plus les
+            // outils custom (notamment type=command, exécutés sur le serveur). Le préfixe
+            // « vcw_ » reste réservé aux outils natifs ci-dessous.
+            name: `vcwx_${t.name}`,
             description:
-              (typeof t.description === 'string' ? t.description : '') +
+              `[outil perso exposé sous « vcwx_${t.name} » — l'ancien nom « vcw_${t.name} » est déprécié mais fonctionne encore (alias)]` +
+              (typeof t.description === 'string' ? ` ${t.description}` : '') +
+              // S7d/S7e — documente la règle d'exécution des commandes dans tools/list
               (t.type === 'command' ? ` ${COMMAND_RULE_NOTE}` : ''),
             inputSchema:
               t.params && typeof t.params === 'object' && !Array.isArray(t.params)
@@ -1374,7 +1384,19 @@ async function handleMessage(msg) {
         const args = params && params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
           ? params.arguments
           : {};
-        const tool = enabledTools().find((t) => `vcw_${t.name}` === name);
+        // F4 (audit S4) — les outils custom sont exposés sous « vcwx_<name> » (préfixe « vcw_ »
+        // réservé aux natifs). Migration douce : un appel à l'ancien nom « vcw_<name> » où
+        // <name> est un outil custom existant est résolu vers « vcwx_<name> » et loggé déprécié.
+        let tool = enabledTools().find((t) => `vcwx_${t.name}` === name);
+        let aliasedFrom = '';
+        if (!tool && name.startsWith('vcw_')) {
+          const inner = name.slice(4);
+          const aliased = enabledTools().find((t) => t.name === inner);
+          if (aliased) {
+            tool = aliased;
+            aliasedFrom = name;
+          }
+        }
         if (!tool) {
           // outil natif vcw_* (mémoire / historique) ?
           const native = NATIVE_TOOLS.find((t) => t.name === name);
@@ -1402,7 +1424,7 @@ async function handleMessage(msg) {
           return;
         }
         //Jamais de log du détail (command/url peuvent contenir des secrets) : id + nom seulement
-        log(`tools/call ${name}`);
+        log(aliasedFrom ? `tools/call ${aliasedFrom} (alias déprécié → vcwx_${tool.name})` : `tools/call ${name}`);
         const r = await callTool(tool, args);
         send({
           jsonrpc: '2.0',

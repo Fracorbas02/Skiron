@@ -1,6 +1,6 @@
 ---
 name: vcw-tools
-description: Tous les outils MCP vcw_* exposés à l'agent par VibeCodeWeb (serveur MCP « vcw-tools » enregistré dans ~/.vibe/config.toml) — mémoire persistante, kanban, sessions, skills, cron, délégation — et quand les utiliser. Indispensable en mode ACP où le prompt harness ne les documente pas.
+description: Tous les outils MCP exposés à l'agent par VibeCodeWeb (serveur MCP « vcw-tools » enregistré dans ~/.vibe/config.toml) — natifs vcw_* (mémoire persistante, kanban, sessions, skills, cron, délégation) et personnalisés vcwx_* — et quand les utiliser. Indispensable en mode ACP où le prompt harness ne les documente pas.
 ---
 
 # Outils MCP vcw_* de VibeCodeWeb (vcw-tools)
@@ -8,6 +8,27 @@ description: Tous les outils MCP vcw_* exposés à l'agent par VibeCodeWeb (serv
 VibeCodeWeb enregistre un serveur MCP stdio (`src/mcp-tools-server.js`) dans la config vibe :
 ces outils sont donc disponibles dans **chaque session vibe**, y compris en ACP et pour les membres
 d'équipe. Ils lisent/écrivent directement `data/*.json` et `~/.vibecodeweb/` côté serveur.
+
+## Deux familles d'outils MCP
+
+- **Outils natifs `vcw_*`** (mémoire, sessions, kanban, skills, cron, délégation — listés ci-dessous) :
+  exposés sous `vcw_<nom>`, inchangé.
+- **Outils personnalisés `vcwx_*`** (créés dans Réglages → Outils, stockés dans `data/tools.json`) :
+  exposés sous **`vcwx_<nom>`** — préfixe `vcwx_`, pas `vcw_`. L'ancien nom `vcw_<nom>` fonctionne
+  encore (alias déprécié) mais ne doit plus être utilisé. Le préfixe `vcw_` est réservé aux natifs :
+  ainsi un glob `*vcw_*` ne laisse **jamais** passer un outil personnalisé, y compris ceux de type
+  `command` qui exécutent une commande sur le serveur.
+
+## Restriction d'outils par plateforme (toolsets)
+
+Quand un **toolset** est défini pour une source (Réglages v9, ex. `telegram: [read_file]`), seuls les
+globs du toolset + une liste explicite d'outils natifs **en lecture seule** sont passés à vibe :
+`vcw_memory_read`, `vcw_soul_read`, `vcw_sessions_search`, `vcw_sessions_read`, `vcw_skills_list`,
+`vcw_skills_read`, `vcw_kanban_list`, `vcw_kanban_read`, `vcw_profiles_list`, `vcw_cron_list`.
+Le glob `*vcw_*` n'est **jamais** forcé : les outils d'écriture (`vcw_memory_write`, `vcw_skill_write`,
+`vcw_delegate`, `vcw_sessions_fork`, `vcw_kanban_add/move/claim`…) et tous les outils personnalisés
+`vcwx_*` (dont les commandes shell) sont alors exclus de la session.
+Sans toolset pour la source, rien n'est filtré : tous les outils (`vcw_*` et `vcwx_*`) restent disponibles.
 
 ## Mémoire persistante (façon Hermes) — à utiliser SANS qu'on te le demande
 
@@ -84,4 +105,5 @@ continue de voir les anciens outils. Procédure :
 4. Vérifier : les outils doivent apparaître préfixés par le serveur, ex. `…_vcw_kanban_list`.
 
 Si un outil reste invisible après ça : vérifier que le TOML de l'agent contient le glob
-`"*vcw_*"` dans `enabled_tools` (allowlist glob — sans lui, les outils MCP sont filtrés).
+`"*vcw_*"` dans `enabled_tools` pour les outils natifs (allowlist glob — sans lui, les outils MCP
+sont filtrés), et `"*vcwx_*"` en plus pour les outils personnalisés.
