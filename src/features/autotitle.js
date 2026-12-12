@@ -103,7 +103,14 @@ export function register(ctx) {
   ctx.vibe.onRunFinished((session, state) => {
     try {
       if (!session || state !== 'done' || !session.titleAuto || running.has(session.id)) return;
-      const entries = session.entries || [];
+      // P2.10b — transcript lu VIA LE STORE (l'objet session du hook peut être meta-only en mode
+      // db, state.db = source unique) : getEntries(id) d'abord, repli sur session.entries (mode JSON)
+      const store = ctx.store;
+      let entries = [];
+      if (session.id != null && store && typeof store.getEntries === 'function') {
+        entries = store.getEntries(session.id);
+      }
+      if (!entries.length && Array.isArray(session.entries)) entries = session.entries;
       const firstUser = entries.find((e) => e && e.role === 'user' && (e.text || e.content));
       const firstAssistant = [...entries].reverse().find((e) => e && e.role === 'assistant' && (e.text || e.content));
       const excerpt = [firstUser, firstAssistant]
@@ -122,7 +129,10 @@ export function register(ctx) {
             session.title = title.slice(0, 80);
             session.titleAuto = false;
             session.updatedAt = new Date().toISOString();
-            ctx.store.saveSession(session);
+            // P2.10b — saveSession META-ONLY (sans la clé entries) : en mode db un resync complet
+            // écraserait les ajouts concurrents faits via appendEntry/upsertEntry
+            const { entries: _entries, ...meta } = session;
+            ctx.store.saveSession(meta);
             auditCall(ctx, 'autotitle', session.id, `len:${title.length}`); // jamais le titre dans l'audit
           }
         } finally {

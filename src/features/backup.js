@@ -3,15 +3,19 @@
  *
  * - GET  /api/backup/export   → pièce jointe JSON `vibecodeweb-backup-<date>.json` :
  *     { format:'vibecodeweb-backup', version:1, exportedAt, appVersion,
- *       data: { sessions, teams, projects, settings, tools, cron, kanban, gateway },  // data/*.json parsés
+ *       data: { sessions, teams, projects, settings, tools, cron, kanban, gateway, pairing },
+ *       // sessions = lu VIA LE STORE (state.db = source unique : listSessions + getSession avec
+ *       // entries) ; les autres = data/*.json parsés (pairing.json ajouté — audit B8)
  *       profiles: [{ name, files:{ 'profile.toml': '…', 'SOUL.md': '…', 'memory/MEMORY.md': '…', … } }],
  *       skills:   [{ name, scope, files:{ 'SKILL.md': '…' } }],       // ~/.vibe/skills + ~/.agents/skills
  *       vibeAgents: [{ name, content }] }                              // ~/.vibe/agents/*.toml
  *   AUCUN secret n'est exporté (les tokens restent dans l'env ; gateway.json ne contient que
  *   enabled/cursors/chats).
  * - POST /api/backup/restore  body = bundle → valide strictement, réécrit les fichiers data/*.json
- *   (atomique 0600), les profils (<homeDir>/profiles/<name>/…), les skills et les agents vibe
- *   (realpath + contrôle de préfixe), upsert le store en mémoire (sessions/teams/projects/settings)
+ *   (atomique 0600, SAUF sessions : plus aucun sessions.json écrit), les profils
+ *   (<homeDir>/profiles/<name>/…), les skills et les agents vibe (realpath + contrôle de préfixe),
+ *   upsert le store (sessions via insertSession/saveSession — UNE transaction en mode db avec
+ *   resync des entries, entries seules via upsertEntry ; teams/projects/settings en mémoire)
  *   → 200 { ok, restored:{…}, restartRequired:true } (les stores features cron/gateway/tools
  *   rechargeant au boot, un redémarrage est conseillé — documenté).
  *
@@ -51,7 +55,9 @@ const MAX = {
 const RE_SECRET_HDR = /authorization|api[-_]?key|token|secret|password|credential|cookie|proxy-authorization|auth/i;
 const MASKED = '••••••';
 const RE_SEGMENT = /^[A-Za-z0-9_.-]{1,80}$/;
-const DATA_FILES = ['sessions.json', 'teams.json', 'projects.json', 'settings.json', 'tools.json', 'cron.json', 'kanban.json', 'gateway.json'];
+// P2.10b — sessions.json retiré : en mode db les sessions+entries vivent dans state.db (source
+// unique, lu/écrit via le store) ; pairing.json ajouté au bundle (audit B8).
+const DATA_FILES = ['teams.json', 'projects.json', 'settings.json', 'tools.json', 'cron.json', 'kanban.json', 'gateway.json', 'pairing.json'];
 
 /* ================= helpers ================= */
 
@@ -202,6 +208,16 @@ function buildBundle(ctx) {
     const parsed = readJsonSafe(path.join(dir, f));
     if (parsed !== null) data[f.replace(/\.json$/, '')] = parsed;
   }
+  // P2.10b — sessions + entries VIA LE STORE (state.db = source unique en mode db : aucun
+  // sessions.json n'est plus lu) : listSessions() (métadonnées) puis getSession(id) pour
+  // recharger chaque transcript (entries) — le bundle garde le même format qu'avant.
+  const store = ctx.store;
+  if (store && typeof store.listSessions === 'function') {
+    data.sessions = store.listSessions().map((m) => {
+      if (!m || m.id == null) return m;
+      return (typeof store.getSession === 'function' ? store.getSession(m.id) : null) || m;
+    });
+  }
   // M9 — jamais de secret (headers d'outils) dans l'export
   if (data.tools !== undefined) data.tools = maskToolsSecrets(data.tools);
   let appVersion = '';
@@ -338,7 +354,7 @@ function validateBundle(b, ctx) {
       }
       out.data[key] = arr;
     }
-    for (const key of ['settings', 'tools', 'cron', 'kanban', 'gateway']) {
+    for (const key of ['settings', 'tools', 'cron', 'kanban', 'gateway', 'pairing']) { // P2.10b — pairing.json (audit B8) est un fichier data comme les autres
       if (b.data[key] === undefined) continue;
       if (typeof b.data[key] !== 'object' || !b.data[key] || Array.isArray(b.data[key])) {
         throw new HttpError(400, 'bad_request', `data.${key} doit être un objet`);
@@ -405,15 +421,34 @@ export function register(ctx) {
     const dir = dataDir(ctx);
     const restored = { dataFiles: 0, sessions: 0, teams: 0, projects: 0, profiles: 0, skills: 0, vibeAgents: 0 };
 
-    // fichiers data/*.json
-    const fileFor = { sessions: 'sessions.json', teams: 'teams.json', projects: 'projects.json', settings: 'settings.json', tools: 'tools.json', cron: 'cron.json', kanban: 'kanban.json', gateway: 'gateway.json' };
+    // fichiers data/*.json (P2.10b : sessions.json EXCLU — les sessions passent par le store,
+    // state.db = source unique en mode db ; pairing.json inclus — audit B8)
+    const fileFor = { teams: 'teams.json', projects: 'projects.json', settings: 'settings.json', tools: 'tools.json', cron: 'cron.json', kanban: 'kanban.json', gateway: 'gateway.json', pairing: 'pairing.json' };
     for (const [key, file] of Object.entries(fileFor)) {
       if (v.data[key] === undefined) continue;
       writeAtomic0600(path.join(dir, file), JSON.stringify(v.data[key], null, 2));
       restored.dataFiles++;
     }
-    // upsert en mémoire pour que l'UI voie immédiatement sessions/teams/projects/settings
-    if (v.data.sessions) for (const s of v.data.sessions) { ctx.store.saveSession(s); restored.sessions++; }
+    // P2.10b — sessions restaurées VIA LE STORE, jamais d'écriture de sessions.json :
+    // session inconnue → insertSession(s) (mode db : UNE transaction = upsert meta + resync
+    // complet des entries) ; session existante → saveSession meta-only (pas de resync qui viderait
+    // les entries courantes) puis upsertEntry par entry (dédup par entry.id, UNE tx chacune).
+    if (v.data.sessions) {
+      for (const s of v.data.sessions) {
+        const exists = typeof ctx.store.getSession === 'function' && !!ctx.store.getSession(s.id);
+        if (exists) {
+          const { entries, ...meta } = s && typeof s === 'object' && !Array.isArray(s) ? s : {};
+          ctx.store.saveSession(meta);
+          if (Array.isArray(entries) && typeof ctx.store.upsertEntry === 'function') {
+            for (const e of entries) ctx.store.upsertEntry(s.id, e);
+          }
+        } else {
+          ctx.store.insertSession(s); // mode db : UNE tx (meta + entries) ; mode JSON : persist sessions.json
+        }
+        restored.sessions++;
+      }
+    }
+    // upsert en mémoire pour que l'UI voie immédiatement teams/projects/settings
     if (v.data.teams) for (const t of v.data.teams) { ctx.store.saveTeam(t); restored.teams++; }
     if (v.data.projects) for (const p of v.data.projects) { ctx.store.saveProject(p); restored.projects++; }
     if (v.data.settings) ctx.store.saveSettings(v.data.settings);

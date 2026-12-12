@@ -583,7 +583,16 @@ function sessionMemoryHook(ctx) {
     let dir;
     try { dir = profileDir(ctx, name); } catch { return; }
     if (!dir) return;
-    const entries = Array.isArray(session.entries) ? session.entries : [];
+    // P2.10b — le transcript est lu VIA LE STORE (state.db = source unique) : l'objet session
+    // passé au hook peut être meta-only (sans `entries`) en mode db → lecture partielle bornée
+    // (lastEntries) d'abord, repli sur le transcript complet (getEntries) si rien trouvé.
+    const store = ctx.store;
+    let entries = [];
+    if (session && session.id != null && store && typeof store.getEntries === 'function') {
+      if (typeof store.lastEntries === 'function') entries = store.lastEntries(session.id, 200);
+      if (!entries.length) entries = store.getEntries(session.id);
+    }
+    if (!entries.length && session && Array.isArray(session.entries)) entries = session.entries;
     const lastUser = [...entries].reverse().find((e) => e && (e.role === 'user' || e.type === 'user'));
     const lastAssistant = [...entries].reverse().find((e) => e && (e.role === 'assistant' || e.type === 'assistant' || e.type === 'message'));
     const txt = (e) => String((e && (e.text || e.content)) || '').replace(/\s+/g, ' ').trim();

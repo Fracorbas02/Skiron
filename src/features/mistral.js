@@ -20,8 +20,9 @@
  * exposé dans ctx.mistral) : POST /api/sessions/:id/messages → POST {base}/v1/agents/completions
  * { agent_id, messages:[transcript], stream:true } → parse SSE chat-completions
  * (data: {choices:[{delta:{content, role}, tool_calls?}]} puis [DONE]) → entrées normalisées
- * {type:"message", role, content:[{type:"text",text}]} (+ reasoning si présent) poussées dans
- * session.entries et broadcastées sur le hub SSE de la session (§4.1), puis status done.
+ * {type:"message", role, content:[{type:"text",text}]} (+ reasoning si présent) persistées via
+ * store.upsertEntry (state.db = source unique, dédup par id) et broadcastées sur le hub SSE de la
+ * session (§4.1), puis status done.
  * Un seul run actif par session (409), stop = destroy de la requête → status stopped.
  *
  * Réutilise le kit de mcp.js (wrap, auditCall, sendJson, HttpError, RE_ID).
@@ -200,12 +201,23 @@ export function createMistralBridge({ config, store, logger, sse, audit }) {
   const isConfigured = () => Boolean(config.mistral && config.mistral.apiKey);
   const hasActiveRun = (session) => Boolean(session && session.activeRunId && runs.has(session.activeRunId));
 
+  // P2.10b — persiste une entry via le store (state.db = source unique) : upsertEntry = UNE
+  // transaction, dédup par entry.id (update in place, seq conservé) ; le cache d'identité du store
+  // reflète l'écriture (l'objet session canonique est mis à jour aussi).
   function pushEntry(session, runId, entry) {
     entry.id = entry.id || crypto.randomUUID();
     entry.sessionId = session.id;
     entry.turnId = runId;
-    session.entries.push(entry);
+    store.upsertEntry(session.id, entry, { runId });
+    if (Array.isArray(session.entries) && !session.entries.includes(entry)) session.entries.push(entry); // vue locale si hors cache
     if (sse) sse.broadcast(session.id, 'entry', entry);
+  }
+
+  // P2.10b — saveSession META-ONLY (sans la clé entries) : un resync complet écraserait les
+  // ajouts faits via upsertEntry pendant le run (les entries sont déjà persistées une à une).
+  function saveSessionMeta(session) {
+    const { entries, ...meta } = session && typeof session === 'object' && !Array.isArray(session) ? session : {};
+    store.saveSession(meta);
   }
 
   function finish(run, state, errMsg) {
@@ -214,7 +226,7 @@ export function createMistralBridge({ config, store, logger, sse, audit }) {
     if (session) {
       session.activeRunId = null;
       session.updatedAt = new Date().toISOString();
-      store.saveSession(session);
+      saveSessionMeta(session);
     }
     if (sse) {
       sse.broadcast(run.sessionId, 'status', { runId: run.runId, state, ...(errMsg ? { message: errMsg } : {}) });
@@ -253,17 +265,21 @@ export function createMistralBridge({ config, store, logger, sse, audit }) {
             sessionId: session.id,
             turnId: runId,
           };
-          session.entries.push(assistantEntry);
         }
         assistantEntry.content[0].text += text;
+        // P2.10b — chaque delta est persisté via upsertEntry (dédup par id, UNE tx) : un kill -9
+        // ne perd aucune ligne reçue (même contrat que le pont vibe headless/ACP)
+        store.upsertEntry(session.id, assistantEntry, { runId });
+        if (Array.isArray(session.entries) && !session.entries.includes(assistantEntry)) session.entries.push(assistantEntry);
         if (sse) sse.broadcast(session.id, 'entry', assistantEntry);
       };
       const appendReasoning = (text) => {
         if (!reasoningEntry) {
           reasoningEntry = { id: `reasoning-${runId}`, type: 'reasoning', role: 'assistant', text: '', sessionId: session.id, turnId: runId };
-          session.entries.push(reasoningEntry);
         }
         reasoningEntry.text += text;
+        store.upsertEntry(session.id, reasoningEntry, { runId }); // P2.10b — persisté via le store
+        if (Array.isArray(session.entries) && !session.entries.includes(reasoningEntry)) session.entries.push(reasoningEntry);
         if (sse) sse.broadcast(session.id, 'entry', reasoningEntry);
       };
       const dispatch = () => {
@@ -351,10 +367,11 @@ export function createMistralBridge({ config, store, logger, sse, audit }) {
     runs.set(runId, run);
     session.activeRunId = runId;
     session.updatedAt = new Date().toISOString();
-    store.saveSession(session);
+    saveSessionMeta(session); // P2.10b — meta-only (les entries sont persistées via upsertEntry)
 
-    // transcript depuis les entrées existantes + nouveau message user
-    const messages = buildTranscript(session);
+    // transcript depuis les entrées existantes (lu VIA LE STORE) + nouveau message user
+    const prevEntries = typeof store.getEntries === 'function' ? store.getEntries(session.id) : (session.entries || []);
+    const messages = buildTranscript({ ...session, entries: prevEntries });
     messages.push({ role: 'user', content: text });
 
     // entrée user normalisée, poussée + broadcastée

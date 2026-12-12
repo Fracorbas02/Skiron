@@ -53,7 +53,18 @@ export function register(ctx) {
       }
       days = n;
     }
-    const sessions = typeof store.listSessions === 'function' ? store.listSessions() : [];
+    const metas = typeof store.listSessions === 'function' ? store.listSessions() : [];
+    // P2.10b — listSessions() ne renvoie PAS les transcripts (mode db : state.db = source unique,
+    // la clé `entries` est absente des métadonnées) → on recharge les entrées de chaque session
+    // via store.getEntries(id) pour agréger runs/tokens depuis le transcript réel.
+    const sessions = metas.map((m) => {
+      if (!m || typeof m !== 'object') return m;
+      if (Array.isArray(m.entries)) return m; // déjà un transcript (mode JSON legacy)
+      if (m.id != null && typeof store.getEntries === 'function') {
+        return { ...m, entries: store.getEntries(m.id) };
+      }
+      return m;
+    });
     sendJson(res, 200, summarizeSessions(sessions, { days }));
   }));
 
