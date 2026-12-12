@@ -13,6 +13,15 @@
 // (secret de path + HMAC pour le webhook ; rate-limit login + X-Requested-With pour login).
 // S8 (audit §1) — req.rawBody = Buffer brut du corps, posé AVANT JSON.parse pour TOUTES les lectures
 // de corps : la vérification HMAC du webhook WhatsApp calcule sa signature sur ces octets exacts.
+//
+// S5b (résidu relecteur verify-S5 sur efae29f) — hook `preBody` optionnel à l'enregistrement d'une
+// route : opts.preBody(req, params, ip) → { ok:false, status, message[, code][, headers] } | null.
+// Dans handle(), AVANT parseJsonBody, pour toute route qui le déclare (routes PUBLIQUES ex. webhook
+// WhatsApp POST : secret de path + rate-limit M8 vérifiés sans lire le corps). Si preBody refuse,
+// le corps non lu est drainé (req.resume(), jamais bufferisé) et la réponse part immédiatement,
+// même si l'envoi du client n'est pas terminé (POST 1 Mio déclaré avec mauvais secret → 403 reçu
+// après 64 Ko envoyés). Le webhook WhatsApp POST est enregistré avec maxBody 256 KiB (413 au-delà,
+// appliqué APRÈS les checks preBody) ; /api/login (server.js) garde son plafond maxBody 16 KiB.
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -246,7 +255,11 @@ export function createApp({ publicDir, logger, trustProxy, auth } = {}) {
     // Le plafond n'est appliqué qu'APRÈS l'authentification (S5).
     const maxBody =
       Number.isFinite(merged.maxBody) && merged.maxBody > 0 ? Math.floor(merged.maxBody) : undefined;
-    routes.push({ method, pattern, regex, keys, handler, maxBody, public: Boolean(merged.public) });
+    // S5b — hook preBody optionnel (routes publiques, ex. webhook WhatsApp) : exécuté dans
+    // handle() AVANT parseJsonBody ; s'il retourne { ok:false, status, message[, code][, headers] },
+    // la réponse part SANS lire le corps (drain req.resume()).
+    const preBody = typeof merged.preBody === 'function' ? merged.preBody : null;
+    routes.push({ method, pattern, regex, keys, handler, maxBody, public: Boolean(merged.public), preBody });
   }
 
   const app = {
@@ -424,9 +437,41 @@ export function createApp({ publicDir, logger, trustProxy, auth } = {}) {
               return;
             }
           }
-          // le corps est lu APRÈS le match de route ET après l'auth (S5) : le plafond est
-          // celui de la route (r.maxBody, défaut MAX_BODY_BYTES = 1 MiB) et ne s'applique
-          // qu'une fois le client authentifié.
+          // S5b — hook preBody AVANT toute lecture du corps (routes publiques : ex. webhook
+          // WhatsApp POST, dont le secret de path + le rate-limit M8 sont vérifiés ici, sans
+          // lire le corps). Un verdict { ok:false, status, message } → le corps non lu est
+          // drainé (req.resume(), jamais bufferisé) et la réponse part IMMÉDIATEMENT, même
+          // si le client n'a pas fini d'envoyer (un POST de 1 Mio avec mauvais secret reçoit
+          // son 403 après quelques octets seulement).
+          if (typeof r.preBody === 'function') {
+            let verdict = null;
+            try {
+              verdict = r.preBody(req, params, ip);
+            } catch {
+              verdict = { ok: false, status: 403, code: 'forbidden', message: 'refus preBody' };
+            }
+            if (verdict && verdict.ok === false) {
+              req.resume(); // draine le corps non lu sans le bufferiser
+              if (logger && typeof logger.audit === 'function') {
+                logger.audit(
+                  ip,
+                  `${r.method} ${r.pattern}`,
+                  'preBody',
+                  String(verdict.code || verdict.status || 'refused')
+                );
+              }
+              httpError(
+                res,
+                Number.isInteger(verdict.status) ? verdict.status : 403,
+                typeof verdict.code === 'string' ? verdict.code : 'forbidden',
+                String(verdict.message || 'refusé'),
+                verdict.headers && typeof verdict.headers === 'object' ? verdict.headers : {}
+              );
+              return;
+            }
+          }
+          // le corps est lu APRÈS le match de route, après l'auth (S5) et après le hook preBody
+          // (S5b) : le plafond est celui de la route (r.maxBody, défaut MAX_BODY_BYTES = 1 MiB).
           const body = await parseJsonBody(req, r.maxBody || MAX_BODY_BYTES);
           try {
             await r.handler({ req, res, params, query, body, ip });

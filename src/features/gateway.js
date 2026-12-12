@@ -46,6 +46,13 @@
  *     vide → toutes les rooms sont acceptées + warning au démarrage « gateway ouverte à toutes les rooms ».
  *   - M8 (DoS) : file par room plafonnée à 5 (au-delà le plus ancien est jeté + warn) ; min 3 s entre deux runs
  *     d'une même room (drain différé par timer) ; webhook WhatsApp rate-limité par IP en mémoire (30 req/min → 429).
+ *   - S5b (résidu relecteur verify-S5) : le POST webhook est enregistré avec { public:true, maxBody:256 KiB,
+ *     preBody } — le hook preBody du core (httpd.js) exécute AVANT toute lecture du corps les checks qui
+ *     n'en ont pas besoin (rate-limit M8 429 → secret de path 403 → B5 404 → plateforme non configurée 503 →
+ *     app secret requis absent 403 fail-closed) : un POST avec mauvais secret de path reçoit son 403 sans
+ *     que son corps (jusqu'à 1 Mio annoncé) soit lu/bufferisé ; au-delà de 256 KiB → 413 après ces checks.
+ *   - N5 : un id de room WhatsApp en « …@g.us » est un GROUPE → isPrivate=false (les DM restent isPrivate=true) :
+ *     avec dmOnly, un groupe non approuvé est refusé SILENCIEUSEMENT (pas d'ack), un DM reçoit l'ack.
  *   - B5 : webhook WhatsApp → 404 si la plateforme est désactivée (gateway.json whatsapp.enabled === false).
  *   - M7 : si VIBECODEWEB_WHATSAPP_APP_SECRET est défini, le POST webhook exige un header
  *     X-Hub-Signature-256: sha256=<HMAC-SHA256(body)> valide (comparaison en temps constant). Le core
@@ -157,6 +164,8 @@ import {
 
 const RE_TG_CHAT_ID = /^-?\d{1,19}$/;
 const RE_DC_ROOM_ID = /^\d{1,20}$/; // snowflake Discord
+// N5 — room WhatsApp : wa_id E.164 sans « + » (5–20 chiffres), ou JID de GROUPE « <id>@g.us »
+const RE_WA_ROOM = /^\d{5,20}(@g\.us)?$/;
 const MAX_IN_TEXT = 20_000; // message entrant tronqué
 const TG_TEXT_MAX = 4096; // limite Telegram
 const DC_TEXT_MAX = 2000; // limite Discord
@@ -817,7 +826,7 @@ export function register(ctx) {
       key,
       configured,
       textMax: 4096,
-      validateRoomId: (id) => /^\d{5,20}$/.test(id), // wa_id = numéro E.164 sans « + »
+      validateRoomId: (id) => RE_WA_ROOM.test(id), // wa_id, ou JID de groupe « …@g.us » (N5)
       cursor: () => null,
       status: () => ({ configured, enabled: state().enabled, polling: false, webhook: configured, chats: Object.keys(state().chats).length }),
       async pollOnce() { /* WhatsApp ne se poll pas : messages entrants = webhook */ },
@@ -847,7 +856,7 @@ export function register(ctx) {
             for (const m of messages) {
               if (!m || typeof m.type !== 'string') continue;
               const roomId = String(m.from || '');
-              if (!/^\d{5,20}$/.test(roomId)) continue;
+              if (!RE_WA_ROOM.test(roomId)) continue; // N5 — accepte aussi les JID de groupe « …@g.us »
               // §29 — médias WhatsApp : image/document/audio/video → media id → download_url
               const attachments = [];
               if (m.type === 'image' || m.type === 'document' || m.type === 'audio' || m.type === 'video') {
@@ -872,8 +881,13 @@ export function register(ctx) {
               }
               if (!text && attachments.length === 0) continue;
               n++;
-              // B2 §48.2 — WhatsApp = toujours un chat privé (wa_id), userId = wa_id
-              await onIncoming({ roomId, text: text.slice(0, MAX_IN_TEXT), label: nameOf(roomId), attachments, isPrivate: true, userId: roomId });
+              // B2 §48.2 + N5 — WhatsApp : chat privé (DM) par défaut, MAIS un roomId en
+              // « …@g.us » est un GROUPE → isPrivate=false (sinon un groupe serait traité comme
+              // un DM : avec dmOnly il ne serait pas refusé silencieusement, et la migration ne
+              // l'auto-approuverait jamais — defaultIsPrivateChat refuse déjà tout id avec « @ »).
+              // userId = wa_id (ou le JID de groupe).
+              const isPrivate = !String(roomId).includes('@g.us');
+              await onIncoming({ roomId, text: text.slice(0, MAX_IN_TEXT), label: nameOf(roomId), attachments, isPrivate, userId: roomId });
             }
           }
         }
@@ -1635,7 +1649,12 @@ export function register(ctx) {
   /* ---------- Webhook WhatsApp (routes PUBLIQUES mais protégées : secret de path + verify token,
    * comparés en temps constant via HMAC-SHA256 ; Meta n'envoie ni cookie ni X-Requested-With) ----------
    * { public: true } (S5) : le core n'exige ni auth ni X-Requested-With AVANT le corps sur ces
-   * routes — la protection vient du secret de path (+ HMAC X-Hub-Signature-256 si app secret). */
+   * routes — la protection vient du secret de path (+ HMAC X-Hub-Signature-256 si app secret).
+   * S5b (résidu relecteur verify-S5) : le POST est enregistré avec { public:true, maxBody:256 KiB,
+   * preBody } — le hook preBody du core exécute waWebhookGate() AVANT toute lecture du corps
+   * (rate-limit M8 → 429, secret de path → 403, B5 → 404, non configuré → 503, app secret requis
+   * absent → 403) : aucune lecture de corps avant ces checks ; 413 au-delà de 256 KiB seulement
+   * APRÈS qu'ils ont passé. Le GET handshake reste public, sans corps, sans preBody. */
 
   const waVerifyToken = String(process.env.WHATSAPP_VERIFY_TOKEN || '');
   const waWebhookSecret = String(process.env.WHATSAPP_WEBHOOK_SECRET || '');
@@ -1680,6 +1699,51 @@ export function register(ctx) {
     return false;
   }
 
+  // S5b — plafond du corps du webhook WhatsApp : un payload Meta valide (quelques messages/PJ)
+  // tient largement en 256 KiB ; au-delà → 413, appliqué APRÈS les checks preBody (waWebhookGate).
+  const WA_WEBHOOK_MAX_BODY = 256 * 1024;
+
+  /* S5b — gate du webhook exécutée AVANT lecture du corps (tous ces checks n'ont pas besoin du
+   * body) : rate-limit M8 par IP (429) → secret de path (403, comparaison en temps constant) →
+   * B5 plateforme désactivée (404) → [POST seulement] plateforme non configurée (503) → app
+   * secret requis mais absent (403 fail-closed S1b). Retourne { ok:true } ou le verdict de refus
+   * { ok:false, status, code, message, headers } — consommé par le hook preBody du core (réponse
+   * sans lire le corps) ou, à défaut, par le handler lui-même. Audite la raison, jamais de secret.
+   * `post:true` ajoute les checks propres au POST (la handshake GET n'en a pas besoin). */
+  function waWebhookGate(params, ip, via, { post = false } = {}) {
+    const who = String(ip || '-');
+    const aud = (reason) => auditCall(ctx, who, 'gateway.webhook', `whatsapp:${via}`, reason);
+    // M8 — rate-limit par IP (30 req/min) → 429
+    if (waWebhookRateLimited(who)) {
+      aud('rate_limited');
+      return { ok: false, status: 429, code: 'rate_limited', message: `trop de requêtes (max ${WA_WEBHOOK_RL_MAX} req/min/IP)`, headers: { 'Retry-After': '60' } };
+    }
+    // secret de path → 403 (HMAC-SHA256 des deux côtés, temps constant)
+    if (!secretEq(String((params && params.secret) || ''), waWebhookSecret)) {
+      aud('forbidden');
+      return { ok: false, status: 403, code: 'forbidden', message: 'secret invalide' };
+    }
+    // B5 — plateforme whatsapp désactivée → le webhook n'existe pas (404)
+    if (!store.data.whatsapp.enabled) {
+      aud('disabled');
+      return { ok: false, status: 404, code: 'not_found', message: 'webhook whatsapp désactivé (plateforme off)' };
+    }
+    if (post) {
+      if (!platforms.whatsapp.configured) {
+        aud('not_configured');
+        return { ok: false, status: 503, code: 'not_configured', message: 'WHATSAPP_ACCESS_TOKEN / WHATSAPP_PHONE_NUMBER_ID non configurés' };
+      }
+      // S1b — fail-closed : allowlist utilisateurs whatsapp définie → VIBECODEWEB_WHATSAPP_APP_SECRET
+      // OBLIGATOIRE ; sans lui le webhook est refusé 403 (la connaissance seule du secret de path
+      // permettrait d'usurper m.from). Audit sans jamais logger le secret.
+      if (waAppSecretRequired && !waAppSecret) {
+        aud('missing_app_secret');
+        return { ok: false, status: 403, code: 'forbidden', message: 'VIBECODEWEB_WHATSAPP_APP_SECRET requis (allowlist utilisateurs whatsapp définie) — webhook refusé (fail-closed)' };
+      }
+    }
+    return { ok: true };
+  }
+
   /* M7 + S8 — vérification de X-Hub-Signature-256 (jamais de log du secret ni de la signature).
    * Le core (src/core/httpd.js, S8) pose req.rawBody = Buffer brut du corps AVANT JSON.parse :
    * le HMAC est calculé sur ces octets exacts — Meta échappe les caractères non ASCII (« é »)
@@ -1704,21 +1768,11 @@ export function register(ctx) {
 
   ctx.app.get('/api/gateway/whatsapp/webhook/:secret', async (c) => {
     const { res, params, query, ip } = c;
-    // M8 — rate-limit par IP (30 req/min) → 429
-    if (waWebhookRateLimited(ip)) {
-      auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:get', 'rate_limited');
-      sendJson(res, 429, { error: 'rate_limited', message: `trop de requêtes (max ${WA_WEBHOOK_RL_MAX} req/min/IP)` });
-      return;
-    }
-    if (!secretEq(params.secret, waWebhookSecret)) {
-      auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:get', 'forbidden');
-      sendJson(res, 403, { error: 'forbidden', message: 'secret invalide' });
-      return;
-    }
-    // B5 — plateforme whatsapp désactivée → le webhook n'existe pas (404)
-    if (!store.data.whatsapp.enabled) {
-      auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:get', 'disabled');
-      sendJson(res, 404, { error: 'not_found', message: 'webhook whatsapp désactivé (plateforme off)' });
+    // S5b — gate sans corps (le handshake GET n'en a pas) : rate-limit M8 → 429, secret de path
+    // → 403, B5 plateforme désactivée → 404 (via le même waWebhookGate que le preBody du POST)
+    const g = waWebhookGate(params, ip, 'get');
+    if (!g.ok) {
+      sendJson(res, g.status, { error: g.code, message: g.message }, g.headers || {});
       return;
     }
     if (query['hub.mode'] === 'subscribe' && secretEq(query['hub.verify_token'], waVerifyToken)) {
@@ -1733,37 +1787,21 @@ export function register(ctx) {
 
   ctx.app.post('/api/gateway/whatsapp/webhook/:secret', async (c) => {
     const { res, params, body, req, ip } = c;
-    // M8 — rate-limit par IP (map mémoire, 30 req/min) → 429
-    if (waWebhookRateLimited(ip)) {
-      auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:post', 'rate_limited');
-      sendJson(res, 429, { error: 'rate_limited', message: `trop de requêtes (max ${WA_WEBHOOK_RL_MAX} req/min/IP)` });
-      return;
-    }
-    if (!secretEq(params.secret, waWebhookSecret)) {
-      auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:post', 'forbidden');
-      sendJson(res, 403, { error: 'forbidden', message: 'secret invalide' });
-      return;
-    }
-    // B5 — plateforme whatsapp désactivée → 404 (aucun traitement, même avec le bon secret de path)
-    if (!store.data.whatsapp.enabled) {
-      auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:post', 'disabled');
-      sendJson(res, 404, { error: 'not_found', message: 'webhook whatsapp désactivé (plateforme off)' });
-      return;
+    // S5b — gate (rate-limit M8 + secret de path + B5 + config + app secret requis) : quand la
+    // requête passe par le core, le hook preBody ci-dessous l'a DÉJÀ exécutée AVANT la lecture
+    // du corps et posé req.waWebhookGateOk (pas de double comptage du rate-limit) ; on ne la
+    // rejoue ici que si le handler est appelé directement (hors core, ex. test unitaire).
+    if (!req.waWebhookGateOk) {
+      const g = waWebhookGate(params, ip, 'post', { post: true });
+      if (!g.ok) {
+        sendJson(res, g.status, { error: g.code, message: g.message }, g.headers || {});
+        return;
+      }
     }
     const pf = platforms.whatsapp;
-    if (!pf.configured) {
-      sendJson(res, 503, { error: 'not_configured', message: 'WHATSAPP_ACCESS_TOKEN / WHATSAPP_PHONE_NUMBER_ID non configurés' });
-      return;
-    }
-    // S1b — fail-closed : allowlist utilisateurs whatsapp définie → VIBECODEWEB_WHATSAPP_APP_SECRET
-    // OBLIGATOIRE ; sans lui le webhook est refusé 403 (la connaissance du secret de path ne suffit plus
-    // à usurper m.from). Audit sans jamais logger le secret.
-    if (waAppSecretRequired && !waAppSecret) {
-      auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:post', 'missing_app_secret');
-      sendJson(res, 403, { error: 'forbidden', message: 'VIBECODEWEB_WHATSAPP_APP_SECRET requis (allowlist utilisateurs whatsapp définie) — webhook refusé (fail-closed)' });
-      return;
-    }
-    // M7 — App Secret défini → X-Hub-Signature-256 exigée (fail-closed, comparaison en temps constant)
+    // M7 — App Secret défini → X-Hub-Signature-256 exigée (fail-closed, comparaison en temps
+    // constant). Ce check a BESOIN du corps brut (req.rawBody, S8) : il reste dans le handler,
+    // APRÈS lecture du corps (plafonné à maxBody 256 KiB, S5b).
     if (!verifyHubSignature(req, body)) {
       auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:post', 'bad_signature');
       sendJson(res, 403, { error: 'forbidden', message: 'signature X-Hub-Signature-256 absente ou invalide' });
@@ -1777,7 +1815,23 @@ export function register(ctx) {
     }
     auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:post', `messages:${n}`); // jamais de contenu
     sendJson(res, 200, { ok: true, processed: n });
-  }, { public: true }); // S5 — route publique (POST Meta : ni auth ni X-Requested-With)
+  }, {
+    public: true, // S5 — route publique (POST Meta : ni auth ni X-Requested-With)
+    maxBody: WA_WEBHOOK_MAX_BODY, // S5b — 256 KiB : 413 au-delà, APRÈS les checks preBody
+    // S5b — checks SANS lecture du corps (hook preBody du core, exécuté avant parseJsonBody) :
+    // rate-limit M8 → 429, secret de path → 403, B5 → 404, non configuré → 503, app secret
+    // requis absent → 403. Si le gate refuse, le core répond sans lire le corps (drain) ;
+    // sinon il lit le corps (plafond maxBody) puis appelle le handler (qui re-vérifie la
+    // signature HMAC, seul check ayant besoin du body).
+    preBody: (req, params, ip) => {
+      const g = waWebhookGate(params, ip, 'post', { post: true });
+      if (g.ok) {
+        req.waWebhookGateOk = true; // le handler ne recomptera pas le rate-limit
+        return null;
+      }
+      return g; // { ok:false, status, code, message, headers } → réponse sans lire le corps
+    },
+  });
 
   // §24 — notification cross-feature : les jobs cron (champ deliver) envoient leur résultat à une room
   // S1d — gate de livraison AVANT tout sendReply (isRoomAllowed + isApproved si pairing actif +
