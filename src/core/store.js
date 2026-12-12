@@ -18,13 +18,18 @@
 // - deleteSession(id)     → suppression + cascade des entries (ON DELETE CASCADE, FK ON)
 // - appendEntry(sessionId, entry, { runId })   → append (seq auto-incrémenté par session), retourne seq.
 //                                               UNIQUE(session_id, entry_id) : un entry.id déjà présent → erreur.
-// - upsertEntry(sessionId, entry, { runId })   → par entry.id (update in place, seq conservé ; sinon append).
-//                                               entry sans id → append.
+// - upsertEntry(sessionId, entry, { runId })   → UN statement INSERT … ON CONFLICT(session_id, entry_id)
+//                                               DO UPDATE (JAMAIS OR REPLACE : avec recursive_triggers=0,
+//                                               OR REPLACE ne tire pas le trigger AFTER DELETE → FTS5
+//                                               incohérent ; même avec ON, il réassigne le rowid) ;
+//                                               update in place (seq conservé, renvoyé par RETURNING) ;
+//                                               entry sans id → id généré (randomUUID), donc append.
 // - getEntries(sessionId, { limit, beforeSeq }) → entries (ordre chrono), beforeSeq = seq < beforeSeq,
 //                                               limit = plafond sur les plus récentes (pagination).
 // - lastEntries(sessionId, n)                  → les n dernières entries (ordre chrono).
 //   Colonne entries.data = JSON brut de l'entrée ; entries.text = entryIndexText(entry) (search.js, FTS5) ;
-//   ts = entry.ts || now.
+//   ts = entry.ts || now. P2.2b : entry_id NOT NULL (migration v2 de db.js) — le store génère un
+//   crypto.randomUUID quand l'entry n'a pas d'id (jamais de NULL, qui contournait UNIQUE).
 //
 // Migration douce (P2.7) : migrateSessionsJson(dataDir, stateDb, logger) — si la table sessions est vide
 // ET data/sessions.json existe → import en UNE transaction (sessions + entries, seq par ordre) puis
@@ -76,7 +81,15 @@ const ENTRY_UPSERT_SQL = `${ENTRY_INSERT_SQL}
   ON CONFLICT(session_id, entry_id) DO UPDATE SET
     run_id=excluded.run_id, role=excluded.role, type=excluded.type, text=excluded.text,
     ts=excluded.ts, data=excluded.data`;
-const ENTRY_UPDATE_SQL = 'UPDATE entries SET run_id=?, role=?, type=?, text=?, ts=?, data=? WHERE session_id=? AND entry_id=?';
+// P2.2b — upsertEntry : UN SEUL statement INSERT … ON CONFLICT(session_id, entry_id) DO UPDATE
+// (JAMAIS INSERT OR REPLACE). seq = MAX(seq)+1 calculé en SQL dans le VALUES (chemin INSERT) ;
+// en cas de conflit, seq n'est PAS dans le SET → conservé, et renvoyé par RETURNING.
+const ENTRY_UPSERT_SEQ_SQL = `INSERT INTO entries (session_id, seq, entry_id, run_id, role, type, text, ts, data)
+  VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM entries WHERE session_id = ?), ?, ?, ?, ?, ?, ?, ?)
+  ON CONFLICT(session_id, entry_id) DO UPDATE SET
+    run_id=excluded.run_id, role=excluded.role, type=excluded.type, text=excluded.text,
+    ts=excluded.ts, data=excluded.data
+  RETURNING seq`;
 
 // meta = session complète SANS la clé entries (les entries vivent dans la table entries)
 function sessionMetaJson(s) {
@@ -115,17 +128,26 @@ function rowToMeta(row) {
 }
 
 // entry → 9 args de la table entries ; data = JSON brut, text = entryIndexText (FTS5), ts = entry.ts || now
+// P2.2b — entry_id NOT NULL (migration v2 de db.js) : quand l'entry n'a pas d'id, le store en
+// génère un (crypto.randomUUID), posé sur l'objet lui-même (donc persisté dans data et vu par le
+// cache d'identité) — JAMAIS de entry_id NULL (un NULL contournait UNIQUE(session_id, entry_id)).
 function entryRowArgs(sessionId, seq, entry, runId) {
-  const e = entry && typeof entry === 'object' ? entry : {};
+  const isObj = !!(entry && typeof entry === 'object');
+  let eid;
+  if (isObj && entry.id != null) eid = String(entry.id);
+  else {
+    eid = randomUUID();
+    if (isObj) entry.id = eid; // id généré posé sur l'objet (data JSON + cache cohérents)
+  }
   return [
     String(sessionId),
     seq,
-    entry && entry.id != null ? String(entry.id) : null,
+    eid,
     runId != null ? String(runId) : null,
     entryIndexRole(entry),
-    entry && entry.type != null ? String(entry.type) : null,
+    isObj && entry.type != null ? String(entry.type) : null,
     entryIndexText(entry),
-    entry && entry.ts != null ? entry.ts : Date.now(),
+    isObj && entry.ts != null ? entry.ts : Date.now(),
     JSON.stringify(entry === undefined ? null : entry),
   ];
 }
@@ -416,29 +438,17 @@ export function createStore(dataDir, loggerOrOpts = null, maybeOpts = null) {
       appendEntry(sessionId, entry, { runId } = {}) {
         return dbAppendEntry(sessionId, entry, runId != null ? runId : null);
       },
-      // upsert par entry.id (update in place, seq conservé) ; entry sans id → append
+      // upsert par entry.id — UN SEUL statement INSERT … ON CONFLICT(session_id, entry_id) DO UPDATE
+      // (JAMAIS OR REPLACE) : update in place, seq conservé (RETURNING seq) ; entry sans id →
+      // id généré par entryRowArgs (randomUUID) donc append. Le tout dans UNE transaction.
       upsertEntry(sessionId, entry, { runId } = {}) {
         const id = String(sessionId);
-        const eid = entry && entry.id != null ? String(entry.id) : null;
-        if (!eid) return dbAppendEntry(sessionId, entry, runId != null ? runId : null);
-        const seq = stateDb.tx((tx) => {
-          const ex = tx.prepare('SELECT seq FROM entries WHERE session_id = ? AND entry_id = ?').get(id, eid);
-          if (ex) {
-            tx.prepare(ENTRY_UPDATE_SQL).run(
-              runId != null ? String(runId) : null,
-              entryIndexRole(entry),
-              entry && entry.type != null ? String(entry.type) : null,
-              entryIndexText(entry),
-              entry && entry.ts != null ? entry.ts : Date.now(),
-              JSON.stringify(entry === undefined ? null : entry),
-              id, eid,
-            );
-            return Number(ex.seq);
-          }
-          const s = Number(tx.prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM entries WHERE session_id = ?').get(id).m) + 1;
-          tx.prepare(ENTRY_INSERT_SQL).run(...entryRowArgs(id, s, entry, runId));
-          return s;
-        });
+        const args = entryRowArgs(id, 0, entry, runId != null ? runId : null);
+        // args = [session_id, seq(0, ignoré), entry_id, run_id, role, type, text, ts, data] ;
+        // le SQL prend session_id deux fois (VALUES + sous-select MAX(seq)) → args[0] en 1er ET 2e.
+        const seq = stateDb.tx((tx) => Number(
+          tx.prepare(ENTRY_UPSERT_SEQ_SQL).get(args[0], args[0], ...args.slice(2)).seq
+        ));
         cacheUpsert(id, entry);
         return seq;
       },

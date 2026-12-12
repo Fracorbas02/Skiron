@@ -35,7 +35,21 @@ try {
   process.exit(1);
 }
 // P2.5 — import dynamique de db.js (qui importe node:sqlite en statique) une fois le garde-fou passé
-const { openStateDb } = await import('./src/core/db.js');
+const { openStateDb, assertFts5Available } = await import('./src/core/db.js');
+// P2.2b — smoke test FTS5 au boot, juste après le garde-fou node:sqlite : crée une table FTS5 en
+// :memory:, indexe, MATCH, drop (assertFts5Available, src/core/db.js). Si ce Node embarque un
+// SQLite compilé SANS FTS5 — entries_fts en dépend — message clair + exit 1 : on ne démarre pas
+// « à moitié » avec une recherche plein texte cassée.
+try {
+  assertFts5Available();
+} catch (err) {
+  console.error(
+    '[démarrage] ERREUR : FTS5 indisponible dans node:sqlite (CREATE VIRTUAL TABLE … USING fts5 a échoué) — ' +
+      'la recherche plein texte (entries_fts, data/state.db) est requise. ' +
+      (err && err.message ? `Détail : ${err.message}` : '')
+  );
+  process.exit(1);
+}
 
 // M5 — umask restrictif posé AU PREMIER OCTET du boot : tout fichier/répertoire créé
 // ensuite par le process (dataDir, runsDir, store, logs, pièces jointes, runs) naît

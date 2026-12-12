@@ -171,11 +171,16 @@ test('store (mode SQLite state.db) : même API + appendEntry/upsertEntry/getEntr
 
     // API par entrées
     assert.equal(s.appendEntry('s1', { id: 'e2', role: 'assistant', text: 'pong', ts: 2 }, { runId: 'r1' }), 2);
-    assert.equal(s.appendEntry('s1', { text: 'sans id', ts: 3 }), 3); // entry_id NULL autorisé (plusieurs)
-    assert.deepEqual(s.getEntries('s1').map((e) => e.id || e.text), ['e1', 'e2', 'sans id']);
-    assert.deepEqual(s.getEntries('s1', { limit: 2 }).map((e) => e.id || e.text), ['e2', 'sans id']);
+    // P2.2b — entry sans id → id UUID généré par le store (entry_id NOT NULL : un NULL
+    // contournait UNIQUE(session_id, entry_id))
+    const sansId = { text: 'sans id', ts: 3 };
+    assert.equal(s.appendEntry('s1', sansId), 3);
+    assert.match(String(sansId.id), /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i, 'id randomUUID généré, posé sur l\'entry');
+    assert.deepEqual(s.getEntries('s1').map((e) => e.id || e.text), ['e1', 'e2', sansId.id]);
+    assert.deepEqual(s.getEntries('s1', { limit: 2 }).map((e) => e.id || e.text), ['e2', sansId.id]);
     assert.deepEqual(s.getEntries('s1', { beforeSeq: 2 }).map((e) => e.id), ['e1']);
     assert.equal(s.lastEntries('s1', 1)[0].text, 'sans id');
+    assert.equal(db.prepare('SELECT COUNT(*) c FROM entries WHERE entry_id IS NULL').get().c, 0, 'aucun entry_id NULL (NOT NULL)');
     // upsert par entry.id : update in place (même seq, pas d'ajout)
     assert.equal(s.upsertEntry('s1', { id: 'e2', role: 'assistant', text: 'pong2', ts: 4 }, { runId: 'r1' }), 2);
     assert.equal(s.getEntries('s1').length, 3);

@@ -139,11 +139,21 @@ test('P2.5 — API par entrées : appendEntry/upsertEntry/getEntries/lastEntries
 
     // appendEntry : seq croissants, runId, ts par défaut
     assert.equal(store.appendEntry('s1', { id: 'e2', role: 'assistant', text: 'deux', ts: 2 }, { runId: 'r1' }), 2);
-    assert.equal(store.appendEntry('s1', { text: 'trois sans id' }), 3); // entry_id NULL, plusieurs autorisés
-    assert.equal(store.appendEntry('s1', { text: 'quatre sans id' }), 4);
+    // P2.2b — entry sans id → id UUID généré par le store (entry_id NOT NULL : un NULL
+    // contournait UNIQUE(session_id, entry_id)) ; 2 entries sans id = 2 rows distinctes
+    const e3 = { text: 'trois sans id' };
+    const e4 = { text: 'quatre sans id' };
+    assert.equal(store.appendEntry('s1', e3), 3);
+    assert.equal(store.appendEntry('s1', e4), 4);
+    assert.match(String(e3.id), /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/, 'id randomUUID posé sur l\'entry');
+    assert.match(String(e4.id), /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    assert.notEqual(e3.id, e4.id, 'ids générés distincts (pas de doublon silencieux)');
 
     let rows = db.prepare('SELECT seq, entry_id, run_id, role, type, text, ts, data FROM entries WHERE session_id=? ORDER BY seq').all('s1');
     assert.deepEqual(rows.map((r) => r.seq), [1, 2, 3, 4]);
+    assert.equal(rows[2].entry_id, e3.id, 'entry_id = id généré (jamais NULL)');
+    assert.equal(rows[3].entry_id, e4.id, 'entry_id = id généré (jamais NULL)');
+    assert.equal(db.prepare('SELECT COUNT(*) c FROM entries WHERE entry_id IS NULL').get().c, 0, 'aucun entry_id NULL');
     assert.equal(rows[1].run_id, 'r1');
     assert.equal(rows[1].text, entryIndexText({ id: 'e2', role: 'assistant', text: 'deux', ts: 2 }));
     assert.equal(rows[1].data, JSON.stringify({ id: 'e2', role: 'assistant', text: 'deux', ts: 2 }), 'data = JSON brut de l\'entrée');
@@ -151,14 +161,15 @@ test('P2.5 — API par entrées : appendEntry/upsertEntry/getEntries/lastEntries
     assert.ok(typeof rows[2].ts === 'number' && rows[2].ts > 0, 'ts = entry.ts || now');
 
     // getEntries : ordre chrono, limit (plafond sur les plus récentes), beforeSeq
-    assert.deepEqual(store.getEntries('s1').map((e) => e.id || e.text), ['e1', 'e2', 'trois sans id', 'quatre sans id']);
-    assert.deepEqual(store.getEntries('s1', { limit: 2 }).map((e) => e.id || e.text), ['trois sans id', 'quatre sans id']);
+    const sansId = [e3.id, e4.id]; // labels des entries sans id (id généré par le store)
+    assert.deepEqual(store.getEntries('s1').map((e) => e.id || e.text), ['e1', 'e2', ...sansId]);
+    assert.deepEqual(store.getEntries('s1', { limit: 2 }).map((e) => e.id || e.text), sansId);
     assert.deepEqual(store.getEntries('s1', { beforeSeq: 3 }).map((e) => e.id || e.text), ['e1', 'e2']);
     assert.deepEqual(store.getEntries('s1', { beforeSeq: 3, limit: 1 }).map((e) => e.id), ['e2']);
     assert.equal(store.getEntries('s1', { beforeSeq: 999 }).length, 4);
     assert.equal(store.getEntries('inconnu').length, 0);
     // lastEntries(n) = les n dernières, ordre chrono
-    assert.deepEqual(store.lastEntries('s1', 2).map((e) => e.id || e.text), ['trois sans id', 'quatre sans id']);
+    assert.deepEqual(store.lastEntries('s1', 2).map((e) => e.id || e.text), sansId);
     assert.equal(store.lastEntries('s1', 99).length, 4);
 
     // upsertEntry par entry.id : update in place (seq conservé), pas d'ajout ; id inconnu → append ; sans id → append
@@ -292,8 +303,21 @@ test('P2.7 — migration fixture (headless+ACP+gateway+cron+import) : comptes id
       assert.equal(meta.mistralAgentId || null, orig.mistralAgentId || null);
       assert.equal(meta.pinned || false, Boolean(orig.pinned));
       const s = store.getSession(orig.id);
-      assert.deepEqual(s.entries, orig.entries, `entries identiques (ordre + contenu) pour ${orig.id}`);
+      // P2.2b — les entries sans id ont reçu un UUID généré à l'import (entry_id NOT NULL) :
+      // on compare hors id généré (mêmes entrées, ordre + contenu, ids d'origine conservés)
+      const sansIdGenere = s.entries.map((e, i) => {
+        const o = Array.isArray(orig.entries) ? orig.entries[i] : null;
+        if (o && typeof o === 'object' && o.id == null && e && typeof e === 'object') {
+          const c = { ...e };
+          delete c.id; // id ajouté par le store à l'import (pas dans le JSON d'origine)
+          return c;
+        }
+        return e;
+      });
+      assert.deepEqual(sansIdGenere, orig.entries, `entries identiques (ordre + contenu) pour ${orig.id}`);
     }
+    // P2.2b — aucun entry_id NULL après migration (NOT NULL + UUID généré à l'import)
+    assert.equal(db.prepare('SELECT COUNT(*) c FROM entries WHERE entry_id IS NULL').get().c, 0, 'aucun entry_id NULL');
     // seq = ordre du tableau dans le JSON
     const seqs = db.prepare("SELECT seq, entry_id FROM entries WHERE session_id='sess-acp' ORDER BY seq").all();
     assert.deepEqual(seqs.map((r) => r.seq), [1, 2, 3, 4, 5, 6]);

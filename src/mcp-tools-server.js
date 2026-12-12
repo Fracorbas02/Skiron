@@ -120,6 +120,12 @@ import {
   isDangerousOption,
 } from './core/shellsafe.js';
 
+// P2.2b — umask restrictif posé AU PREMIER OCTET du process : ce pont ouvre data/state.db et ses
+// fichiers -wal/-shm (P2.9) ainsi que tools.json / kanban.json / les mémoires profils — tout
+// fichier créé par ce process naît au plus en 0600/0700, même si l'umask système est permissif.
+// La fenêtre de perms entre la création du fichier et le chmod 0600 est ainsi éliminée.
+process.umask(0o077);
+
 /* ================= Config ================= */
 
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');

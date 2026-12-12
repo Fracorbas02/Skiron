@@ -86,14 +86,19 @@ function shortStr(v, max) {
   return s.length > max ? s.slice(0, max) + '…' : s;
 }
 
-const INDEX_TEXT_MAX = 100_000; // plafond de salubrité sur le texte principal
+const INDEX_TEXT_MAX = 100_000; // plafond de salubrité sur le texte principal (hors tool/reasoning)
 const INDEX_TOOL_NAME_MAX = 200;
-const INDEX_TOOL_OUT_MAX = 400; // « sortie courte » des tool calls
+const INDEX_TOOL_OUT_MAX = 400; // « sortie courte » des tool calls (output / error / content tool_result)
+const INDEX_REASONING_MAX = 400; // P2.2b — extrait de raisonnement indexé, JAMAIS le raisonnement complet
 
 // Texte indexé d'une entry (colonne entries.text / entries_fts) : rôle normalisé en première
 // ligne, puis entryText (réutilisé : text / content string / blocs content), le reasoning dédié
 // (ACP), le nom de l'outil et sa sortie courte pour les tool calls, les étapes d'un plan et le
 // détail lisible d'un effect. L'entry brute reste dans entries.data (JSON) — rien n'est perdu.
+// P2.2b — anti-fuite d'index : le contenu d'un tool_result (content string ou array de blocs)
+// est tronqué à 400 car. comme output/error, et tout reasoning (champ dédié ACP ou texte d'une
+// entry reasoning) à 400 car. — on indexe un EXTRAIT (décision produit), jamais le raisonnement
+// complet ni la sortie longue d'un outil : un secret placé au-delà de 400 car. n'est PAS foundable.
 export function entryIndexText(e) {
   if (!e || typeof e !== 'object') return '';
   // projection_delta headless : indexe la concaténation des entries du delta
@@ -108,8 +113,10 @@ export function entryIndexText(e) {
   const src = (e.entry && typeof e.entry === 'object') ? e.entry : e; // record headless
   const parts = [role];
   const push = (v, max) => { const s = shortStr(v, max); if (s) parts.push(s); };
-  push(entryText(src), INDEX_TEXT_MAX); // text / content (string ou blocs [{text|content}])
-  push(src.reasoning, INDEX_TEXT_MAX); // ACP : champ reasoning dédié (cumulé par run)
+  // P2.2b — troncature tool_result / reasoning à 400 car. (voir constantes ci-dessus)
+  const clip = role === 'tool' ? INDEX_TOOL_OUT_MAX : role === 'reasoning' ? INDEX_REASONING_MAX : INDEX_TEXT_MAX;
+  push(entryText(src), clip); // text / content (string ou blocs [{text|content}]) — tronqué si tool/reasoning
+  push(src.reasoning, INDEX_REASONING_MAX); // ACP : champ reasoning dédié (cumulé par run) — tronqué à 400 car.
   // tool calls : nom de l'outil + sortie courte (output / error), tronquées
   push(src.name || src.toolName || src.tool || src.title, INDEX_TOOL_NAME_MAX);
   push(src.output, INDEX_TOOL_OUT_MAX);

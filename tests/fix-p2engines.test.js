@@ -1,5 +1,5 @@
 // tests/fix-p2engines.test.js — tâche P2.1 (CONTRACT.md §49.4, audit docs/AUDIT-2026-12-12.md §5) :
-//   - package.json : engines.node >= 22.13 (node:sqlite utilisable sans flag) + scripts
+//   - package.json : engines.node >=22.13 <25 (node:sqlite utilisable sans flag depuis 22.13 ; API modifiée en 23.4+ donc plafond <25 — P2.2b) + scripts
 //     start/test avec --disable-warning=ExperimentalWarning (masque l'avertissement
 //     « SQLite is experimental » de node:sqlite) ;
 //   - server.js : garde-fou boot — sans node:sqlite, exit 1 + message clair « Node >= 22.13 » ;
@@ -99,9 +99,10 @@ async function bootServerRetry(base, nodeArgs) {
 
 /* ---------- P2.1 — package.json (test unitaire via import) ---------- */
 
-test('P2.1 — package.json : engines.node === ">=22.13", start/test masquent ExperimentalWarning', async () => {
+test('P2.1 — package.json : engines.node === ">=22.13 <25", start/test masquent ExperimentalWarning', async () => {
   const pkg = (await import(new URL('../package.json', import.meta.url), { with: { type: 'json' } })).default;
-  assert.equal(pkg.engines.node, '>=22.13', 'engines.node doit exiger Node >= 22.13 (node:sqlite sans flag)');
+  // P2.2b — plafond <25 : node:sqlite est experimental, son API a changé en 23.4+ (engines borné)
+  assert.equal(pkg.engines.node, '>=22.13 <25', 'engines.node doit exiger Node >= 22.13 et < 25 (node:sqlite sans flag, API stable)');
   assert.ok(pkg.scripts.start.includes(FLAG), `scripts.start doit contenir ${FLAG} (reçu : ${pkg.scripts.start})`);
   assert.ok(pkg.scripts.start.includes('server.js'), 'scripts.start doit lancer server.js');
   assert.ok(pkg.scripts.test.includes(FLAG), `scripts.test doit contenir ${FLAG} (reçu : ${pkg.scripts.test})`);

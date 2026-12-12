@@ -32,6 +32,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+// P2.2b — umask restrictif posé AU PREMIER OCTET du process : tout fichier créé ensuite par la
+// CLI (exports de transcripts, cache…) naît au plus en 0600/0700, même si l'umask système est
+// permissif. La CLI manipule le token Bearer et exporte des conversations : la fenêtre de perms
+// entre la création d'un fichier et son chmod est éliminée (idem -wal/-shm côté pont MCP).
+process.umask(0o077);
+
 const args = process.argv.slice(2);
 const BASE = String(process.env.VIBECODEWEB_URL || 'http://127.0.0.1:8787').replace(/\/+$/, '');
 const TOKEN = String(process.env.VIBECODEWEB_TOKEN || '');

@@ -12,7 +12,7 @@
     "vcw": "bin/vcw.js"
   },
   "engines": {
-    "node": ">=22.13"
+    "node": ">=22.13 <25"
   },
   "dependencies": {}
 }

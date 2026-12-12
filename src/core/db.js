@@ -2,16 +2,24 @@
 // Zéro dépendance externe : node:sqlite (DatabaseSync, Node >= 22.13).
 //
 // - openStateDb(dataDir) : crée le dossier (0700), ouvre dataDir/state.db (fichier 0600),
-//   PRAGMA journal_mode=WAL, synchronous=NORMAL, busy_timeout=5000, foreign_keys=ON,
-//   applique les migrations, et retourne { db, path, prepare, tx, close, userVersion }.
+//   PRAGMA busy_timeout AVANT journal_mode=WAL (vérifié en relisant le pragma : throw si
+//   !== 'wal'), synchronous=NORMAL, foreign_keys=ON, recursive_triggers=ON (sinon un
+//   INSERT OR REPLACE contourne les triggers FTS5 → index incohérent), applique les
+//   migrations, et retourne { db, path, prepare, tx, close, userVersion }.
 // - Migrations versionnées : MIGRATIONS[i] amène la base de la version i à i+1, dans UNE
 //   transaction, via PRAGMA user_version (transactionnel : un ROLLBACK restaure la version).
-//   Idempotent : une base à jour ne rejoue rien.
+//   Idempotent : une base à jour ne rejoue rien. Une base « du futur » (user_version >
+//   MIGRATIONS.length) → throw explicite (jamais de migration descendante silencieuse).
 // - tx(fn) : BEGIN IMMEDIATE / COMMIT / ROLLBACK avec retry sur SQLITE_BUSY ; une tx imbriquée
-//   est aplatie dans la transaction courante (pas de BEGIN dans un BEGIN).
+//   est aplatie dans la transaction courante (pas de BEGIN dans un BEGIN) ; fn doit être
+//   SYNCHRONE (une promesse retournée → ROLLBACK + throw) ; _inTx n'est remis à false que
+//   si le ROLLBACK du catch a réussi.
 // - prepare(sql) : cache de requêtes préparées (Map) — un seul Statement par SQL.
+// - P2.2b — smoke FTS5 : assertFts5Available() crée/détruit une FTS5 en :memory: (appelé au
+//   boot par server.js après le garde-fou node:sqlite) ; hardenFilePerms() chmod best-effort+log.
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
 export const STATE_DB_FILE = 'state.db';
@@ -31,6 +39,52 @@ function sleepSync(ms) {
   if (ms <= 0) return;
   const buf = new SharedArrayBuffer(4);
   Atomics.wait(new Int32Array(buf), 0, 0, ms);
+}
+
+// P2.2b — chmod best-effort + log (JAMAIS de throw) : durcit les perms d'un fichier existant
+// (héritées d'une vieille version du code) même si le chmod échoue (fs read-only, droits
+// insuffisants…) → on logue l'échec et on continue (la fenêtre de perms est alors réduite,
+// pas bloquante). Retourne true si le chmod a réussi.
+export function hardenFilePerms(file, mode, what = path.basename(String(file))) {
+  try {
+    fs.chmodSync(file, mode);
+    return true;
+  } catch (err) {
+    console.error(`[db] chmod ${mode.toString(8)} sur ${what} a échoué (${err && err.code ? err.code : err.message}) — perms non durcies, on continue`);
+    return false;
+  }
+}
+
+// P2.2b — vérifie en RELISANT le pragma que journal_mode est bien 'wal' (on ne le suppose pas :
+// poser WAL peut échouer silencieusement si une autre connexion tient la base, ou si le fs ne
+// supporte pas WAL) → throw clair sinon. Une base ':memory:' est acceptée (rien à persister).
+export function ensureWalMode(db, dbPath) {
+  const row = db.prepare('PRAGMA journal_mode').get();
+  const mode = row && row.journal_mode != null ? String(row.journal_mode) : '';
+  if (mode === 'wal') return mode;
+  if (dbPath === ':memory:') return mode; // base mémoire : WAL sans objet
+  throw new Error(`db: journal_mode='${mode || '(vide)'}' au lieu de 'wal' pour ${dbPath} — persistance WAL requise (autre connexion active ? fs sans support WAL ?)`);
+}
+
+// P2.2b — smoke test FTS5 : crée une FTS5, indexe, MATCH, drop — sur la base passée en argument.
+// Lève une erreur claire si ce Node embarque un SQLite compilé SANS FTS5 (entries_fts en
+// dépend). Appelé au boot par server.js via assertFts5Available() (base :memory:).
+export function fts5SmokeTest(db) {
+  db.exec('CREATE VIRTUAL TABLE IF NOT EXISTS vcw_fts5_probe USING fts5(text)');
+  db.prepare('INSERT INTO vcw_fts5_probe(text) VALUES (?)').run('smoke test fts5');
+  const n = Number(db.prepare("SELECT count(*) AS c FROM vcw_fts5_probe WHERE vcw_fts5_probe MATCH 'smoke'").get().c) || 0;
+  if (n < 1) throw new Error('fts5: MATCH ne retourne rien après INSERT — moteur FTS5 inutilisable');
+  db.exec('DROP TABLE vcw_fts5_probe');
+}
+
+// P2.2b — smoke FTS5 sur une base :memory: (aucun fichier créé). Throw si FTS5 absent.
+export function assertFts5Available() {
+  const probe = new DatabaseSync(':memory:');
+  try {
+    fts5SmokeTest(probe);
+  } finally {
+    try { probe.close(); } catch { /* déjà fermée */ }
+  }
 }
 
 /* ==================== Migrations (P2.3 — schéma v1) ==================== */
@@ -101,12 +155,69 @@ export const MIGRATIONS = [
       );
     `);
   },
+
+  // v2 — entry_id NOT NULL (P2.2b) : un entry_id NULL contournait UNIQUE(session_id, entry_id)
+  // (dans un index UNIQUE, les NULL sont distincts → upsert « par id » sur NULL insérait en
+  // double au lieu de mettre à jour). SQLite ne permet pas d ALTER une contrainte de colonne
+  // → rebuild de la table : rowid préservés (content_rowid de entries_fts), les entry_id NULL
+  // reçoivent un UUID généré ici, index + triggers recréés, puis rebuild FTS5 ('rebuild') pour
+  // garantir un index neuf et cohérent.
+  function v2(db) {
+    db.exec(`
+      CREATE TABLE entries_new (
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        entry_id TEXT NOT NULL,
+        run_id TEXT,
+        role TEXT,
+        type TEXT,
+        text TEXT,
+        ts INTEGER,
+        data TEXT,
+        PRIMARY KEY (session_id, seq),
+        UNIQUE (session_id, entry_id)
+      );
+    `);
+    const rows = db.prepare(
+      'SELECT rowid, session_id, seq, entry_id, run_id, role, type, text, ts, data FROM entries ORDER BY rowid'
+    ).all();
+    const ins = db.prepare(
+      'INSERT INTO entries_new (rowid, session_id, seq, entry_id, run_id, role, type, text, ts, data) VALUES (?,?,?,?,?,?,?,?,?,?)'
+    );
+    for (const r of rows) {
+      ins.run(
+        r.rowid, r.session_id, r.seq,
+        r.entry_id != null ? String(r.entry_id) : randomUUID(), // NULL → UUID (jamais de NULL)
+        r.run_id, r.role, r.type, r.text, r.ts, r.data,
+      );
+    }
+    db.exec('DROP TABLE entries'); // les triggers entries_ai/ad/au partent avec la table
+    db.exec('ALTER TABLE entries_new RENAME TO entries');
+    db.exec('CREATE INDEX IF NOT EXISTS entries_session_ts ON entries(session_id, ts)');
+    db.exec(`CREATE TRIGGER entries_ai AFTER INSERT ON entries BEGIN
+      INSERT INTO entries_fts(rowid, text) VALUES (new.rowid, new.text);
+    END`);
+    db.exec(`CREATE TRIGGER entries_ad AFTER DELETE ON entries BEGIN
+      INSERT INTO entries_fts(entries_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
+    END`);
+    db.exec(`CREATE TRIGGER entries_au AFTER UPDATE ON entries BEGIN
+      INSERT INTO entries_fts(entries_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
+      INSERT INTO entries_fts(rowid, text) VALUES (new.rowid, new.text);
+    END`);
+    // resynchronise entries_fts from scratch (rebuild) : index neuf, cohérent avec la table
+    db.exec(`INSERT INTO entries_fts(entries_fts) VALUES('rebuild')`);
+  },
 ];
 
 // Applique les migrations manquantes sur une DatabaseSync nue (exporté pour les tests).
 // Retourne la version atteinte. Idempotent.
 export function migrate(db) {
   let version = Number(db.prepare('PRAGMA user_version').get().user_version) || 0;
+  // P2.2b — base « du futur » : user_version > MIGRATIONS.length = base écrite par une version
+  // PLUS RÉCENTE du code → throw explicite (jamais de migration descendante silencieuse).
+  if (version > MIGRATIONS.length) {
+    throw new Error(`db: user_version=${version} > ${MIGRATIONS.length} — base écrite par une version FUTURE du code, migration descendante impossible (mettez à jour Skiron avant d'ouvrir cette base)`);
+  }
   while (version < MIGRATIONS.length) {
     const next = version + 1;
     db.exec('BEGIN IMMEDIATE');
@@ -128,7 +239,7 @@ export function migrate(db) {
 // Ouvre (ou crée) dataDir/state.db et applique les migrations. Retourne un handle avec helpers.
 export function openStateDb(dataDir) {
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(dataDir, 0o700); } catch { /* chmod best-effort (ex: fs read-only) */ }
+  hardenFilePerms(dataDir, 0o700, path.basename(dataDir) + '/'); // chmod best-effort (ex: fs read-only)
 
   const dbPath = path.join(dataDir, STATE_DB_FILE);
   // Crée le fichier 0600 atomiquement ('wx' échoue si un autre process l'a créé entre-temps :
@@ -142,19 +253,30 @@ export function openStateDb(dataDir) {
     }
     if (fd !== undefined) fs.closeSync(fd);
   }
-  fs.chmodSync(dbPath, 0o600); // durcit aussi un fichier existant (perms héritées d'une vieille version)
+  // P2.2b — chmod du fichier db en try/catch (+log) : un échec (fs read-only…) ne doit pas
+  // empêcher l'ouverture. Dudit aussi un fichier existant (perms héritées d'une vieille version).
+  hardenFilePerms(dbPath, 0o600, STATE_DB_FILE);
 
   const db = new DatabaseSync(dbPath);
-  db.exec('PRAGMA journal_mode=WAL'); // persistant ; no-op si déjà WAL (2e connexion)
-  db.exec('PRAGMA synchronous=NORMAL');
+  // P2.2b — ORDRE des PRAGMA : busy_timeout AVANT journal_mode (poser WAL rend SQLITE_BUSY si une
+  // autre connexion est active : avec busy_timeout posé d'abord, SQLite attend au lieu d'échouer).
   db.exec(`PRAGMA busy_timeout=${DB_BUSY_TIMEOUT_MS}`);
+  db.exec('PRAGMA journal_mode=WAL'); // persistant ; no-op si déjà WAL (2e connexion)
+  ensureWalMode(db, dbPath); // relit le pragma : throw si !== 'wal' (sauf :memory:)
+  db.exec('PRAGMA synchronous=NORMAL');
   db.exec('PRAGMA foreign_keys=ON');
+  // P2.2b — recursive_triggers=ON : par défaut (0), un INSERT OR REPLACE sur entries ne tire PAS
+  // le trigger AFTER DELETE (les triggers de suppression du REPLACE ne tirent que si les triggers
+  // récursifs sont actifs) → entries_fts gardait l'ancien texte (doublon d'index, fuite) et un
+  // contournement des contraintes UNIQUE côté FTS. ON = REPLACE fait delete+insert proprement.
+  db.exec('PRAGMA recursive_triggers=ON');
+  if (Number(db.prepare('PRAGMA recursive_triggers').get().recursive_triggers) !== 1) {
+    throw new Error('db: PRAGMA recursive_triggers=ON non appliqué — cohérence FTS5 des triggers non garantie');
+  }
   // Les fichiers -wal/-shm contiennent les mêmes données sensibles → 0600 eux aussi.
   for (const suffix of ['-wal', '-shm']) {
-    try {
-      const f = dbPath + suffix;
-      if (fs.existsSync(f)) fs.chmodSync(f, 0o600);
-    } catch { /* best-effort */ }
+    const f = dbPath + suffix;
+    if (fs.existsSync(f)) hardenFilePerms(f, 0o600, STATE_DB_FILE + suffix);
   }
 
   migrate(db);
@@ -199,13 +321,23 @@ export function openStateDb(dataDir) {
       state._inTx = true;
       try {
         const result = fn(state);
+        // P2.2b — tx() est SYNCHRONE : si fn retourne une promesse (thenable), le COMMIT
+        // ci-dessous aurait lieu AVANT l'exécution de fn (la tx ne couvrirait rien) →
+        // ROLLBACK + erreur explicite.
+        if (result && typeof result.then === 'function') {
+          throw new Error('tx(): fn a retourné une promesse (thenable) — tx() est synchrone, ne retournez pas de promesse (faites l\'await hors de tx)');
+        }
         db.exec('COMMIT');
+        state._inTx = false;
         return result;
       } catch (err) {
-        try { db.exec('ROLLBACK'); } catch { /* rien à annuler */ }
+        let rolledBack = false;
+        try { db.exec('ROLLBACK'); rolledBack = true; } catch { /* rollback impossible */ }
+        // P2.2b — _inTx n'est remis à false QUE si le ROLLBACK a réussi : si le ROLLBACK
+        // échoue, la connexion reste marquée « en tx » (état inconnu, on ne masque pas) et
+        // tout BEGIN suivant serait refusé par SQLite (pas de BEGIN dans un BEGIN).
+        if (rolledBack) state._inTx = false;
         throw err;
-      } finally {
-        state._inTx = false;
       }
     },
     // Ferme la connexion (idempotent) et vide le cache de requêtes préparées.

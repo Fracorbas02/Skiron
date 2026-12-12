@@ -169,6 +169,12 @@ const TOOL_TYPES = ['http', 'command'];
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']; // whitelist §13.4
 const RE_HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/; // token HTTP (RFC 9110)
 const MAX_DESC = 2000;
+// P2.2b — le binaire node s'appelle aussi « nodejs » (paquet Debian) : node, node.exe,
+// nodejs, nodejs.exe, node.js (testé sur la BASENAME de process.execPath, casse-insensitive).
+export const RE_NODE_BIN = /^(node|nodejs)(\.exe|js)?$/i;
+export function isNodeBinary(execPath) {
+  return RE_NODE_BIN.test(path.basename(String(execPath || '')));
+}
 const MAX_PARAMS_JSON = 16_000;
 const MAX_HEADERS = 32;
 const MAX_HEADER_VALUE = 4096;
@@ -605,7 +611,8 @@ export function register(ctx) {
     // on passe --disable-warning=ExperimentalWarning en 1er --arg (avant le chemin du
     // script, sinon node le prendrait pour un argv du script) pour masquer l'avertissement
     // « SQLite is experimental » de node:sqlite côté pont MCP (Node >= 22.13).
-    if (/node(\.exe)?$/i.test(path.basename(process.execPath))) {
+    // P2.2b — « nodejs » (Debian) matche aussi (isNodeBinary : node/nodejs[.exe|.js]).
+    if (isNodeBinary(process.execPath)) {
       cliArgs.push('--arg', '--disable-warning=ExperimentalWarning');
     }
     cliArgs.push('--arg', MCP_SERVER_PATH, '--env', `VIBECODEWEB_DATA_DIR=${dataDir(ctx)}`);
@@ -701,4 +708,6 @@ export const __test = {
   validateCommand,
   createToolsStore,
   listMcpServers,
+  RE_NODE_BIN,
+  isNodeBinary,
 };
