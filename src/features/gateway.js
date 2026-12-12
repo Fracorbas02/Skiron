@@ -280,6 +280,73 @@ function defaultState() {
 
 const PLATFORM_KEYS = ['telegram', 'discord', 'slack', 'whatsapp'];
 
+/* p3d — comparaison de curseurs, MÊMES sémantiques que les pollers (réutilisée par le reload
+ * fusionné du store) : Discord snowflake via BigInt, Slack ts lexicographique
+ * ("1234567890.123456" — partie entière de même longueur), Telegram update_id numérique ;
+ * repli lexicographique sinon. */
+function cursorGreater(pfKey, a, b) {
+  const sa = String(a);
+  const sb = String(b);
+  if (pfKey === 'discord' && /^\d+$/.test(sa) && /^\d+$/.test(sb)) {
+    try { return BigInt(sa) > BigInt(sb); } catch { /* repli lexicographique */ }
+  }
+  if (pfKey === 'telegram') {
+    const x = Number(sa);
+    const y = Number(sb);
+    if (Number.isFinite(x) && Number.isFinite(y)) return x > y;
+  }
+  return sa > sb; // Slack ts : comparaison lexicographique sûre
+}
+
+/* p3d — max de deux curseurs globaux (null = aucun curseur posé) : lastUpdateId (entier JSON) et
+ * lastMessageId (snowflake string) via BigInt comme les pollers (Telegram/Discord), lastTs (string
+ * Slack) via comparaison lexicographique. */
+function maxCursorNumeric(a, b) {
+  if (a === null || a === undefined) return (b === null || b === undefined) ? null : b;
+  if (b === null || b === undefined) return a;
+  const sa = String(a);
+  const sb = String(b);
+  if (/^\d+$/.test(sa) && /^\d+$/.test(sb)) {
+    try { return BigInt(sa) > BigInt(sb) ? a : b; } catch { /* repli ci-dessous */ }
+  }
+  const x = Number(sa);
+  const y = Number(sb);
+  if (Number.isFinite(x) && Number.isFinite(y)) return x > y ? a : b;
+  return sa > sb ? a : b;
+}
+function maxCursorStr(a, b) {
+  if (a === null || a === undefined) return (b === null || b === undefined) ? null : b;
+  if (b === null || b === undefined) return a;
+  return String(a) > String(b) ? a : b;
+}
+
+/* p3d — fusion des chats par salon entre l'état mémoire et l'état disque (restore backup) :
+ * le disque reste maître pour les métadonnées (sessionId, title, profile…), mais le curseur
+ * chats[room].cursor vaut max(mémoire, disque) (cursorGreater) pour ne JAMAIS régresser. Une
+ * room connue en mémoire mais absente du disque ne conserve qu'une tombstone { cursor }. */
+function mergeChatsCursors(pfKey, memChats, diskChats) {
+  const out = {};
+  for (const [room, d] of Object.entries(diskChats || {})) {
+    if (d && typeof d === 'object' && !Array.isArray(d)) out[room] = { ...d };
+  }
+  for (const [room, m] of Object.entries(memChats || {})) {
+    if (!m || typeof m !== 'object' || Array.isArray(m)) continue;
+    const mc = m.cursor;
+    const hasMemCursor = mc !== undefined && mc !== null;
+    if (out[room]) {
+      const dc = out[room].cursor;
+      if (hasMemCursor && (dc === undefined || dc === null || cursorGreater(pfKey, mc, dc))) {
+        out[room] = { ...out[room], cursor: String(mc) };
+      }
+    } else if (hasMemCursor) {
+      // room mémoire absente du disque : tombstone { cursor } (mapping = disque, curseur conservé)
+      out[room] = { cursor: String(mc) };
+    }
+    // sinon : room mémoire sans curseur → le disque reste maître (rien à fusionner)
+  }
+  return out;
+}
+
 function createGatewayStore(ctx) {
   const file = path.join(dataDir(ctx), 'gateway.json');
   let data = Object.fromEntries(PLATFORM_KEYS.map((k) => [k, defaultState()]));
@@ -322,13 +389,29 @@ function createGatewayStore(ctx) {
   // p3c (contrat inter-agents, restore backup) — recharge data/gateway.json depuis le disque
   // EN MÉMOIRE, SANS persist() : mutation IN PLACE de `data` pour que les références externes
   // (gatewayRuntime.store.data, closures du register) voient immédiatement le nouvel état.
-  // Retourne true si un état a été rechargé, false si le fichier est absent/illisible (l'état
-  // courant est alors conservé).
+  // p3d (relecteur verify-p3c finding 1) — FUSION au lieu d'écraser : un restore d'un backup
+  // ANCIEN ne doit JAMAIS faire régresser les curseurs (sinon les prochains polls re-traiteraient
+  // les messages entre le curseur du backup et maintenant → runs dupliqués ; la dédup waSeen
+  // n'existe que pour WhatsApp). Le disque reste maître pour enabled/initialized et les
+  // métadonnées des chats (sessionId, title…), mais chaque curseur vaut max(mémoire, disque) :
+  // globaux (lastUpdateId, lastMessageId, lastTs) et par salon (chats[room].cursor, même
+  // sémantique de comparaison que les pollers via cursorGreater). Retourne true si un état a
+  // été rechargé, false si le fichier est absent/illisible (l'état courant est conservé).
   function reload() {
     const fresh = parseFile();
     if (!fresh) return false;
-    for (const k of Object.keys(data)) delete data[k];
-    Object.assign(data, fresh);
+    for (const key of PLATFORM_KEYS) {
+      const mem = data[key] || defaultState();
+      const disk = fresh[key];
+      data[key] = {
+        enabled: disk.enabled,
+        initialized: disk.initialized,
+        lastUpdateId: maxCursorNumeric(mem.lastUpdateId, disk.lastUpdateId),
+        lastMessageId: maxCursorNumeric(mem.lastMessageId, disk.lastMessageId),
+        lastTs: maxCursorStr(mem.lastTs, disk.lastTs),
+        chats: mergeChatsCursors(key, mem.chats, disk.chats),
+      };
+    }
     try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
     return true;
   }
@@ -383,6 +466,23 @@ function createSeenStore(ctx) {
       try { fs.unlinkSync(tmp); } catch { /* ignore */ }
     }
   }
+  // p3d (relecteur verify-p3c finding 1) — recharge data/gateway-seen.json depuis le disque et
+  // fusionne les clés par UNION avec celles déjà en mémoire : JAMAIS supprimer une clé (un restore
+  // de backup ancien ne doit pas faire oublier un id déjà traité → sinon rejeu de webhook Meta →
+  // run dupliqué). SANS persist() : le disque reste maître tel quel. Retourne true si le fichier
+  // a été lu et fusionné, false sinon (l'état mémoire est alors conservé tel quel).
+  function mergeFromDisk() {
+    let raw;
+    try { raw = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return false; }
+    if (!raw || !raw.seen || typeof raw.seen !== 'object' || Array.isArray(raw.seen)) return false;
+    for (const [k, iso] of Object.entries(raw.seen)) {
+      if (!Object.prototype.hasOwnProperty.call(seen, k)) {
+        seen[k] = typeof iso === 'string' ? iso : new Date().toISOString();
+      }
+    }
+    try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
+    return true;
+  }
   return {
     file,
     has: (k) => Object.prototype.hasOwnProperty.call(seen, k),
@@ -391,6 +491,7 @@ function createSeenStore(ctx) {
       purge(Date.now()); // purge lazy à chaque marquage (48 h)
     },
     persist,
+    mergeFromDisk,
     size: () => Object.keys(seen).length,
   };
 }
@@ -408,6 +509,12 @@ function canonicalJson(v) {
 function fallbackSeenHash(rawMessage) {
   return crypto.createHash('sha256').update(canonicalJson(rawMessage), 'utf8').digest('hex');
 }
+/* p3d (doc, relecteur verify-p3c finding 5) — collision de hash : deux payloads DIFFÉRS ayant
+ * le même sha256 canonique est hors de portée (sha256) ; une « collision » n'est possible que sur
+ * rejeu du payload IDENTIQUE (même sérialisation canonique → même hash → même clé
+ * « whatsapp:sha256:<hex> »), et dans ce cas la dédup est exactement le comportement fail-closed
+ * voulu : aucun run en double sur rejeu Meta, jamais de run manqué. */
+
 
 /* ================= Client HTTP générique (node:http/https, AUCUN fetch, secrets jamais loggués) ================= */
 
@@ -1486,6 +1593,12 @@ export function register(ctx) {
     let workdir = ctx.config.homeDir;
     if (profile) {
       const ctxDir = path.join(ctx.config.homeDir, 'profiles', profile, 'context');
+      // p3d (relecteur verify-p3c finding 4) — TOCTOU résiduel du pré-check lexical : entre
+      // lexicalWorkdirAllowed et mkdirSync, un swap en symlink peut faire créer le dossier HORS
+      // zone (validateWorkdir le rejette ensuite → repli homeDir, mais le dossier vide RESTait
+      // créé hors zone). On trace la création (created) et, si la validation échoue après
+      // création, on NETTOIE le dossier vide créé avant le repli sur homeDir.
+      let created = false;
       try {
         // p3c — pré-check LEXICAL contre allowedDirs (realpath du parent existant) AVANT le
         // mkdirSync : hors zone → on ne crée RIEN (pas de dossier hors allowedDirs, même via un
@@ -1493,10 +1606,23 @@ export function register(ctx) {
         if (!lexicalWorkdirAllowed(ctx, ctxDir)) {
           throw new HttpError(400, 'bad_request', 'workdir hors des racines autorisées (pré-check lexical avant création)');
         }
+        created = !fs.existsSync(ctxDir);
         fs.mkdirSync(ctxDir, { recursive: true });
         workdir = validateWorkdir(ctx, ctxDir); // realpath + allowedDirs
       } catch (e) {
-        logger.warn(`gateway ${pf.key}: workdir du profil « ${profile} » indisponible (${String((e && e.message) || e).slice(0, 80)}) — repli sur homeDir`);
+        if (created) {
+          // cleanup du dossier que l'on vient de créer : UNIQUEMENT s'il est toujours un
+          // répertoire VIDE (lstat isDirectory : jamais un symlink/fichier swappé entre-temps ;
+          // readdir vide : on ne supprime que ce que mkdirSync a créé, rien d'autre)
+          try {
+            // Node 22 : rmSync(recursive:false) lève ERR_FS_EISDIR sur un dossier → rmdirSync,
+            // protégé par le test « répertoire vide » (on ne supprime que ce que mkdirSync a créé)
+            if (fs.existsSync(ctxDir) && fs.lstatSync(ctxDir).isDirectory() && fs.readdirSync(ctxDir).length === 0) {
+              fs.rmdirSync(ctxDir); // rmdir du dossier vide créé
+            }
+          } catch { /* cleanup best-effort */ }
+        }
+        logger.warn(`gateway ${pf.key}: workdir du profil « ${profile} » indisponible (${String((e && e.message) || e).slice(0, 80)}) — repli sur homeDir${created ? ' (dossier créé puis nettoyé)' : ''}`);
         workdir = ctx.config.homeDir;
       }
     }
@@ -2102,11 +2228,25 @@ export function register(ctx) {
     if (!pf.validateRoomId(chatId)) throw new HttpError(400, 'bad_request', 'chatId invalide');
     const text = typeof body.text === 'string' ? body.text : '';
     if (!text.trim() || text.length > pf.textMax) throw new HttpError(400, 'bad_request', `text requis (1..${pf.textMax} car.)`);
-    // p3c — S1d : plus d'appel direct à pf.sendReply (qui bypassait le gate de livraison
-    // pairing/ACL) : on passe par deliverySend (isRoomAllowed H2 + isApproved si pairing actif +
-    // userGateDenies) — si le gate refuse → 403 delivery_gate et AUCUN envoi côté plateforme
-    const ok = await deliverySend(pf, chatId, text, undefined);
-    if (!ok) throw new HttpError(403, 'delivery_gate', 'livraison refusée par le gate (pairing/ACL)');
+    // p3c — S1d : le gate de livraison (isRoomAllowed H2 + isApproved si pairing actif +
+    // userGateDenies) est vérifié AVANT tout envoi — si le gate refuse → 403 delivery_gate et
+    // AUCUN envoi côté plateforme (audit « delivery-gate », jamais de contenu).
+    // p3d (relecteur verify-p3c finding 3) — le REFUS DU GATE (403 delivery_gate) est distingué
+    // de l'ÉCHEC D'ENVOI (502 send_failed) : deliverySend renvoyait false dans les DEUX cas, la
+    // route répondait donc 403 même quand le gate avait accepté mais l'API plateforme était down.
+    const why = deliveryGateDenies(pf, chatId, undefined);
+    if (why) {
+      auditCall(ctx, pf.key, 'gateway.message.dropped', `${pf.key}:${chatId}`, 'delivery-gate'); // jamais de contenu
+      logger.warn(`gateway ${pf.key}: livraison vers la room ${chatId} REFUSÉE par le gate (${why}) — aucun envoi (delivery-gate)`);
+      throw new HttpError(403, 'delivery_gate', `livraison refusée par le gate (${why})`);
+    }
+    try {
+      await sendText(pf, chatId, text); // F11(e) — réponse découpée si > textMax
+    } catch (e) {
+      auditCall(ctx, c.ip, 'gateway.send', `${pf.key}:${chatId}`, 'send_failed'); // jamais de contenu
+      logger.warn(`gateway ${pf.key}: envoi vers la room ${chatId} a échoué:`, String((e && e.message) || e).slice(0, 120));
+      throw new HttpError(502, 'send_failed', `envoi vers ${pf.key} impossible (${String((e && e.message) || e).slice(0, 80)})`);
+    }
     auditCall(ctx, c.ip, 'gateway.send', `${pf.key}:${chatId}`, `len:${text.length}`); // jamais le contenu
     sendJson(c.res, 200, { ok: true });
   }));
@@ -2437,19 +2577,32 @@ export function register(ctx) {
   // closures (gate, pollers, gatewayRuntime) voient immédiatement le nouvel état.
   // Note : pairing.reload() (createPairingStore) réassigne sa variable closure sans mettre à jour
   // la propriété `data` — on recharge donc ici via normalizePairingState + mutation in place.
+  // p3d (relecteur verify-p3c finding 1) — FUSION au lieu d'écraser : store.reload() fusionne
+  // les curseurs (max mémoire/disque, globaux et par salon) et waSeen.mergeFromDisk() fusionne
+  // data/gateway-seen.json par UNION (aucune clé supprimée) : un restore d'un backup ANCIEN ne fait
+  // régresser AUCUN curseur ni aucun id vu → les prochains polls/webhooks ne re-déclenchent AUCUN
+  // run. JAMAIS de persist() ici (ni store, ni seen, ni pairing).
+  // p3d (finding 2) — le reload de pairing.json est STRICT comme le parse gateway (parseFile) :
+  // un JSON racine qui n'est pas un objet non-tableau (42, [], "x", null) ne vide PAS l'état
+  // mémoire (normalizePairingState retournerait l'état par défaut, approbations effacées).
   ctx.gatewayReloadFromDisk = () => {
     const gwOk = store.reload();
+    const seenOk = waSeen.mergeFromDisk();
     let pairingOk = false;
     try {
       const raw = JSON.parse(fs.readFileSync(pairing.file, 'utf8'));
+      // p3d — strict : racine non objet non tableau → on conserve l'état mémoire courant
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new Error('pairing.json: racine non objet (reload strict, état mémoire conservé)');
+      }
       const fresh = normalizePairingState(raw);
       for (const k of Object.keys(pairing.data)) delete pairing.data[k];
       Object.assign(pairing.data, fresh);
       pairingOk = true;
     } catch {
-      // pairing.json absent/illisible : l'état courant est conservé (fail-closed doux)
+      // pairing.json absent/illisible/non-objet : l'état courant est conservé (fail-closed doux)
     }
-    logger.info(`gateway: reload depuis le disque (sans persist) — gateway.json ${gwOk ? 'rechargé' : 'inchangé (illisible/absent)'}, pairing.json ${pairingOk ? 'rechargé' : 'inchangé (illisible/absent)'}`);
+    logger.info(`gateway: reload depuis le disque (sans persist) — gateway.json ${gwOk ? 'rechargé (curseurs fusionnés max mémoire/disque)' : 'inchangé (illisible/absent)'}, gateway-seen.json ${seenOk ? 'fusionné (union mémoire ∪ disque)' : 'inchangé (illisible/absent)'}, pairing.json ${pairingOk ? 'rechargé' : 'inchangé (illisible/absent/non-objet)'}`);
     return { gateway: gwOk, pairing: pairingOk };
   };
 }
