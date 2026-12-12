@@ -427,17 +427,27 @@ function publicJob(job) {
   return { ...job, nextRunAtIso: job.nextRunAt ? new Date(job.nextRunAt).toISOString() : null };
 }
 
-// Dernière réponse assistant d'une session (pour la livraison gateway d'un job cron)
-function lastAssistantText(session) {
-  const entries = (session && session.entries) || [];
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const e = entries[i];
-    if (entryRole(e) === 'assistant') {
-      const t = entryText(e);
-      if (t && t.trim()) return t;
+// Dernière réponse assistant d'une session (pour la livraison gateway d'un job cron).
+// P2.10 — lu VIA LE STORE : listSessions() ne renvoie plus les transcripts et l'objet session
+// du hook onRunFinished peut être meta-only → lecture partielle bornée (lastEntries) d'abord,
+// repli sur le transcript complet (getEntries) si rien trouvé.
+function lastAssistantText(store, sessionId) {
+  if (!store || sessionId == null) return '';
+  const scan = (entries) => {
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i];
+      if (entryRole(e) === 'assistant') {
+        const t = entryText(e);
+        if (t && t.trim()) return t;
+      }
     }
+    return '';
+  };
+  if (typeof store.lastEntries === 'function') {
+    const t = scan(store.lastEntries(sessionId, 200));
+    if (t) return t;
   }
-  return '';
+  return scan(typeof store.getEntries === 'function' ? store.getEntries(sessionId) : []);
 }
 
 /* ================= Exécution d'un job ================= */
@@ -605,7 +615,8 @@ export function register(ctx) {
         job.updatedAt = new Date().toISOString();
         try { store.save(job); } catch { /* ignore */ }
         if (state !== 'done' && state !== 'stopped') return;
-        const text = lastAssistantText(session) || '(run cron terminé sans réponse textuelle)';
+        // P2.10 — transcript lu depuis le store (getEntries/lastEntries), pas session.entries
+        const text = lastAssistantText(ctx.store, session.id) || '(run cron terminé sans réponse textuelle)';
         const d = job.delivery;
         if (d && d.type === 'gateway') {
           // v9 §48.3 — livraison via sendToPlatform(ctx, platform, chatId, text) importé de ./gateway.js (§48.2)

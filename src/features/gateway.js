@@ -437,17 +437,36 @@ function effectiveDefaults(ctx) {
   };
 }
 
-// Dernière réponse assistant d'une session (texte non vide)
-function lastAssistantText(session, maxLen) {
-  const entries = (session && session.entries) || [];
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const e = entries[i];
-    if (entryRole(e) === 'assistant') {
-      const t = entryText(e);
-      if (t && t.trim()) return t.slice(0, maxLen);
+// Dernière réponse assistant d'une session (texte non vide).
+// P2.10 — lecture du transcript VIA LE STORE : listSessions() ne renvoie plus les entries et
+// l'objet session passé au hook onRunFinished peut être meta-only → lecture partielle bornée
+// (lastEntries) d'abord, repli sur le transcript complet (getEntries) si rien trouvé.
+function lastAssistantText(store, sessionId, maxLen) {
+  if (!store || sessionId == null) return '';
+  const scan = (entries) => {
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i];
+      if (entryRole(e) === 'assistant') {
+        const t = entryText(e);
+        if (t && t.trim()) return t.slice(0, maxLen);
+      }
     }
+    return '';
+  };
+  if (typeof store.lastEntries === 'function') {
+    const t = scan(store.lastEntries(sessionId, 200));
+    if (t) return t;
   }
-  return '';
+  return scan(typeof store.getEntries === 'function' ? store.getEntries(sessionId) : []);
+}
+
+// P2.10 — persiste les métadonnées d'une session SANS resynchroniser les entries : saveSession
+// ne resync les entries que si `entries` est un tableau — on le retire donc explicitement (l'objet
+// vient de getSession et porte le transcript en mémoire ; un resync écraserait les ajouts
+// concurrents faits via appendEntry/upsertEntry).
+function saveSessionMeta(store, session) {
+  const { entries, ...meta } = session && typeof session === 'object' && !Array.isArray(session) ? session : {};
+  store.saveSession(meta);
 }
 
 /* ================= register ================= */
@@ -1193,7 +1212,7 @@ export function register(ctx) {
         const s2 = ctx.store.getSession(mapping2.sessionId);
         s2.model = arg;
         s2.updatedAt = new Date().toISOString();
-        ctx.store.saveSession(s2);
+        saveSessionMeta(ctx.store, s2); // P2.10 — meta-only (pas de resync des entries)
         store.persist();
         await reply(`Modèle « ${arg} » actif pour cette room (nouvelle conversation).`);
         break;
@@ -1213,7 +1232,7 @@ export function register(ctx) {
         session.title = arg.slice(0, 200);
         session.titleAuto = false; // titre choisi via la room : plus de génération auto (§27)
         session.updatedAt = new Date().toISOString();
-        ctx.store.saveSession(session);
+        saveSessionMeta(ctx.store, session); // P2.10 — meta-only (pas de resync des entries)
         chats[roomId].title = session.title;
         store.persist();
         await reply(`Titre mis à jour : « ${session.title} ».`);
@@ -1268,7 +1287,11 @@ export function register(ctx) {
           break;
         }
         const active = ctx.vibe.hasActiveRun(session);
-        await reply(`Session « ${session.title || roomId} » — ${(session.entries || []).length} entrée(s), run ${active ? 'EN COURS' : 'inactif'}.`);
+        // P2.10 — compte des entrées lu via le store (getEntries), pas via session.entries
+        const nEntries = typeof ctx.store.getEntries === 'function'
+          ? ctx.store.getEntries(session.id).length
+          : (session.entries || []).length;
+        await reply(`Session « ${session.title || roomId} » — ${nEntries} entrée(s), run ${active ? 'EN COURS' : 'inactif'}.`);
         break;
       }
       default:
@@ -1407,7 +1430,8 @@ export function register(ctx) {
         }
         try {
           if (state === 'done' || state === 'stopped') {
-            const text = lastAssistantText(session, pf.textMax);
+            // P2.10 — transcript lu depuis le store (getEntries/lastEntries), pas session.entries
+            const text = lastAssistantText(ctx.store, session.id, pf.textMax);
             if (text) await pf.sendReply(roomId, text);
           } else if (state === 'error') {
             await pf.sendReply(roomId, 'Le run a terminé en erreur — voir le détail dans Skiron.');
