@@ -26,6 +26,17 @@
 // - Lockout temporaire 15 min (resetAt) après 5 mauvais codes, puis de nouveau testable ;
 //   1 seul pending actif par chat (slot remplacé, pas empilé).
 //
+// Correctif S1c (3 résidus du relecteur sur e991f9e) :
+// - TOCTOU : le gate (isApproved(chat) + userGateDenies(user)) est re-vérifié AVANT l'envoi de la
+//   réponse du run en cours (onRunFinished, via le message mémoisé au startRun) — révocation
+//   mid-run → AUCUNE réponse envoyée au chat révoqué, file purgée, audité « after-gate-recheck ».
+// - Migration cross-check : le champ persisté isPrivate de gateway.json n'est cru que s'il ne
+//   contredit pas l'heuristique defaultIsPrivateChat — auto-approbation (by "migration") UNIQUEMENT
+//   si isPrivate===true ET heuristic===true (id telegram négatif + isPrivate:true → pending,
+//   JAMAIS approved). Slack « d… » minuscule = DM des deux côtés (/^d/i).
+// - Slots pending : les entrées by:"migration" sont EXCLUES du compteur MAX_PENDING_PER_PLATFORM
+//   (3 groupes migrés + 1 nouveau DM → la demande du DM est acceptée, pas max_pending).
+//
 // Méthode : tests unitaires purs de src/core/pairing.js + intégration (vrai serveur booté en process
 // fils, mock API Telegram + mock API Discord, faux binaire vibe — AUCUN vrai run vibe).
 // Sessions construites via les vrais chemins (polling gateway / route /test / approve).
@@ -235,6 +246,94 @@ test('S1b (unit) — migrateFromGateway : DM → approved by "migration" ; group
   assert.deepEqual(pairingCore.migrateFromGateway(s, gw), { approved: 0, pending: 0 });
   assert.equal(Object.keys(s.approved).length, 3);
   assert.equal(Object.keys(s.pending).length, 3);
+});
+
+test('S1c (unit) — migrateFromGateway cross-check : isPrivate persisté non cru s\'il contredit l\'heuristique (telegram négatif + isPrivate:true → JAMAIS approved, pending) ; slack "d123" minuscule = DM', () => {
+  const s = pairingCore.defaultPairingState();
+  const gw = {
+    telegram: {
+      chats: {
+        '-100999': { sessionId: 'a', title: 'Groupe isPrivate forged', isPrivate: true }, // contradiction → pending
+        '424242': { sessionId: 'b', title: 'DM ok', isPrivate: true }, // cohérent → approved
+        '555': { sessionId: 'c', title: 'DM isPrivate:false', isPrivate: false }, // contradiction → conservateur → pending
+        '777': { sessionId: 'd', title: 'DM legacy' }, // pas d'isPrivate → heuristique seule → approved
+      },
+    },
+    slack: {
+      chats: {
+        d123: { sessionId: 'e', title: 'Slack DM minuscule' }, // /^d/i → approved
+        D456: { sessionId: 'f', title: 'Slack DM', isPrivate: true }, // cohérent → approved
+        C789: { sessionId: 'g', title: 'Salon' }, // → pending
+      },
+    },
+    discord: { chats: { '999888777666555444': { sessionId: 'h', isPrivate: true } } }, // snowflake non prouvable → heuristique false → pending
+    whatsapp: { chats: { '33611223344': { sessionId: 'i' } } }, // toujours privé → approved
+  };
+  const r = pairingCore.migrateFromGateway(s, gw, '2026-02-01T00:00:00.000Z');
+  assert.deepEqual(r, { approved: 5, pending: 4 }); // approved: tg 424242, tg 777, slack d123, slack D456, whatsapp ; pending: tg -100999, tg 555, slack C789, discord
+  // S1c — le cas critique : id telegram NÉGATIF + isPrivate:true persisté → JAMAIS approved
+  assert.equal(s.approved['telegram:-100999'], undefined, 'id telegram négatif + isPrivate:true → PAS approved (champ non cru, contradiction)');
+  assert.ok(s.pending['telegram:-100999'], '→ pending');
+  assert.equal(s.pending['telegram:-100999'].by, 'migration', 'pending migré marqué by:"migration" (exclu du plafond MAX_PENDING)');
+  assert.match(s.pending['telegram:-100999'].code, pairingCore.RE_PAIRING_CODE);
+  // DM cohérent → approved by "migration"
+  assert.equal(s.approved['telegram:424242'].by, 'migration');
+  assert.equal(s.approved['telegram:777'].by, 'migration', 'legacy sans isPrivate → heuristique seule décide');
+  // isPrivate:false sur un DM (contradiction) → conservateur → pending
+  assert.equal(s.approved['telegram:555'], undefined);
+  assert.ok(s.pending['telegram:555']);
+  // slack minuscule "d123" → DM → approved (casse harmonisée /^d/i des deux côtés)
+  assert.ok(s.approved['slack:d123'], 'slack "d123" minuscule = DM → approved');
+  assert.equal(pairingCore.defaultIsPrivateChat('slack', 'd123'), true);
+  assert.equal(pairingCore.defaultIsPrivateChat('slack', 'D123'), true);
+  assert.equal(pairingCore.defaultIsPrivateChat('slack', 'c123'), false);
+  assert.ok(s.approved['slack:D456']);
+  assert.ok(s.pending['slack:C789']);
+  // discord snowflake + isPrivate:true → heuristique false (non prouvable) → pending (conservateur)
+  assert.equal(s.approved['discord:999888777666555444'], undefined);
+  assert.ok(s.pending['discord:999888777666555444']);
+  // whatsapp toujours privé
+  assert.ok(s.approved['whatsapp:33611223344']);
+  // idempotent
+  assert.deepEqual(pairingCore.migrateFromGateway(s, gw), { approved: 0, pending: 0 });
+});
+
+test('S1c (unit) — registerPending : les pending by:"migration" sont EXCLUS du plafond MAX_PENDING_PER_PLATFORM (3 groupes migrés + nouveau DM → ok, pas max_pending) ; normalize préserve by', () => {
+  const s = pairingCore.defaultPairingState();
+  const now = '2026-02-01T00:00:00.000Z';
+  // 3 groupes telegram migrés au boot → 3 pending by:"migration"
+  const gw = { telegram: { chats: { '-1': { sessionId: 'a' }, '-2': { sessionId: 'b' }, '-3': { sessionId: 'c' } } } };
+  assert.deepEqual(pairingCore.migrateFromGateway(s, gw, now), { approved: 0, pending: 3 });
+  for (const id of ['-1', '-2', '-3']) assert.equal(s.pending[`telegram:${id}`].by, 'migration');
+  // le plafond (3) est atteint MAIS les entrées migrées ne comptent pas → un DM légitime crée sa demande
+  const r1 = pairingCore.registerPending(s, { platform: 'telegram', chatId: '900001', label: 'DM', userId: '42' }, now);
+  assert.equal(r1.reason, 'ok', '3 groupes migrés ne bloquent pas la demande d\'un DM (slots by:"migration" exclus)');
+  assert.equal(r1.created, true);
+  assert.notEqual(r1.entry.by, 'migration');
+  const r2 = pairingCore.registerPending(s, { platform: 'telegram', chatId: '900002' }, now);
+  const r3 = pairingCore.registerPending(s, { platform: 'telegram', chatId: '900003' }, now);
+  assert.equal(r2.reason, 'ok');
+  assert.equal(r3.reason, 'ok');
+  // 4ᵉ demande NON migrée → max_pending (le plafond compte les seules demandes normales : 3)
+  const r4 = pairingCore.registerPending(s, { platform: 'telegram', chatId: '900004' }, now);
+  assert.equal(r4.reason, 'max_pending');
+  assert.equal(r4.entry, null);
+  assert.equal(Object.keys(s.pending).length, 6); // 3 migration + 3 normales
+  // normalizePairingState préserve by:"migration" (roundtrip disque) → l'exclusion survit au reboot
+  const st = pairingCore.normalizePairingState({
+    migrated: true,
+    pending: { 'telegram:-9': { id: 'telegram:-9', platform: 'telegram', chatId: '-9', firstSeenAt: now, expiresAt: '2026-02-01T01:00:00.000Z', code: 'ABC123', by: 'migration' } },
+    approved: {},
+  });
+  assert.equal(st.pending['telegram:-9'].by, 'migration');
+  const r5 = pairingCore.registerPending(st, { platform: 'telegram', chatId: '900010' }, now);
+  assert.equal(r5.reason, 'ok', 'après reload, l\'entrée by:"migration" est toujours exclue du compteur');
+  // contrôle : sans marqueur migration, 3 pending → 4ᵉ refusée (comportement F1/S1 conservé)
+  const s2 = pairingCore.defaultPairingState();
+  pairingCore.registerPending(s2, { platform: 'discord', chatId: '1' }, now);
+  pairingCore.registerPending(s2, { platform: 'discord', chatId: '2' }, now);
+  pairingCore.registerPending(s2, { platform: 'discord', chatId: '3' }, now);
+  assert.equal(pairingCore.registerPending(s2, { platform: 'discord', chatId: '4' }, now).reason, 'max_pending');
 });
 
 test('S1b (unit) — lockout TEMPORAIRE 15 min (resetAt) : verrouillé à +14 min, de nouveau testable à +16 min ; legacy locked sans resetAt → verrouillé jusqu\'à expiresAt', () => {
@@ -524,8 +623,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /**
  * Boot un serveur réel (process fils) + mock Telegram (+ mock Discord si opts.discord) + faux vibe.
  * opts.seedPairing écrit data/pairing.json AVANT le boot ; opts.seedGateway écrit data/gateway.json
- * AVANT le boot (teste la migration S1b) ; opts.slowVibe ralentit le faux vibe (~1,5 s) pour
- * laisser un run actif le temps d'enfiler un 2ᵉ message (TOCTOU) ; opts.whatsapp configure la
+ * AVANT le boot (teste la migration S1b/S1c) ; opts.slowVibe ralentit le faux vibe (~2,5 s, ou
+ * opts.slowVibeMs) pour laisser un run actif le temps d'enfiler un 2ᵉ message / révoquer mid-run
+ * (TOCTOU) ; opts.whatsapp configure la
  * plateforme WhatsApp (webhook) avec une base bidon (le mock Telegram). Retourne un handle ;
  * le cleanup est enregistré sur t.after.
  */
@@ -533,7 +633,7 @@ async function setupGw(t, extraEnv = {}, opts = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-fixS1-'));
   fs.mkdirSync(path.join(base, 'vibehome'), { recursive: true });
   fs.mkdirSync(path.join(base, 'home'), { recursive: true });
-  const fakeVibe = writeFakeVibe(base, opts.slowVibe ? 1500 : 0);
+  const fakeVibe = writeFakeVibe(base, opts.slowVibe ? (opts.slowVibeMs || 2500) : 0);
   const tg = await startTgMock();
   const env = {
     PATH: '/usr/bin:/bin',
@@ -857,45 +957,46 @@ test('S1b intégration — migration au boot : DM de gateway.json → approved b
   assert.ok(!h.tg.sent.some((m) => String(m.chat_id) === '-313901'), 'groupe + dmOnly:true → silence (pas d\'acquittement)');
 });
 
-/* ================= S1b — TOCTOU : re-check du gate au drain + purge sur revoke ================= */
+/* ================= S1b/S1c — TOCTOU : re-check du gate au drain, avant sendReply (run actif) + purge sur revoke ================= */
 
-test('S1b intégration — TOCTOU : message enfilé puis gate renforcé avant le drain → aucun run (after-gate-recheck) ; revoke purge la file du chat', async (t) => {
+test('S1b/S1c intégration — TOCTOU : run actif + gate renforcé/révocation mid-run → AUCUNE réponse envoyée au chat (re-check AVANT sendReply), file purgée, after-gate-recheck audité', async (t) => {
   const h = await setupGw(t, {}, {
-    slowVibe: true, // run lent (~1,5 s) pour enfiler un 2ᵉ message pendant le run
+    slowVibe: true, // run lent (~2,5 s) : on enfile un 2ᵉ message puis on renforce le gate / on révoque PENDANT le run
     seedPairing: { migrated: true, config: { allowAllUsers: true, pairingRequired: true, dmOnly: true }, pending: {}, approved: {} },
   });
   await h.api('POST', '/api/gateway/telegram/toggle', { enabled: true });
 
-  await t.test('gate renforcé (allowAllUsers false) entre l\'envoi et le drain → le message enfilé est jeté, aucun run', async () => {
-    // allowAllUsers:true → pas de gate : msg1 lance un run (lent), msg2 reste en file
+  await t.test('gate renforcé (allowAllUsers false) PENDANT le run → la réponse du run en cours N\'EST PAS envoyée (re-check avant sendReply) ; msg2 en file purgé', async () => {
+    // allowAllUsers:true → pas de gate : msg1 lance un run (lent ~2,5 s), msg2 reste en file
     h.pushTg(3131301, 'msg1 toctou', { type: 'private', label: 'TOCTOU', userId: 42 });
     h.pushTg(3131301, 'msg2 toctou', { type: 'private', label: 'TOCTOU', userId: 42 });
-    await sleep(1500); // les 2 messages sont pollés : msg1 en run actif, msg2 en file
+    await sleep(1200); // les 2 messages sont pollés : msg1 en run actif, msg2 en file (run qui finit à ~2,5–3,5 s)
     const cfg = await h.api('PATCH', '/api/pairing/config', { allowAllUsers: false });
     assert.equal(cfg.status, 200);
-    assert.equal(cfg.json.config.allowAllUsers, false, 'le gate s\'applique désormais à tous les chats');
-    // msg1 (envoyé avant le basculement) aboutit
-    const ran1 = await waitFor(() => h.tg.pongs().some((m) => String(m.chat_id) === '3131301' && /msg1 toctou/.test(String(m.text))), 20000);
-    assert.ok(ran1, 'msg1 lancé avant le basculement → run');
-    await sleep(2500);
-    assert.ok(!h.tg.pongs().some((m) => /msg2 toctou/.test(String(m.text))), 'TOCTOU : msg2 enfilé puis gate renforcé avant le drain → AUCUN run');
+    assert.equal(cfg.json.config.allowAllUsers, false, 'le gate s\'applique désormais à tous les chats (bascule mid-run)');
+    await sleep(4500); // le run de msg1 se termine APRÈS le basculement
+    // S1c — re-check du gate AVANT sendReply : la réponse du run en cours est jetée (pas de pong)
+    assert.ok(!h.tg.pongs().some((m) => String(m.chat_id) === '3131301'), 'S1c : aucune réponse au chat dont le gate a basculé mid-run (ni msg1 ni msg2)');
+    assert.ok(!h.tg.sent.some((m) => String(m.chat_id) === '3131301' && m.text != null), 'aucun message TEXTE envoyé à 3131301 après le basculement (le « écrit… » parti avant le basculement est OK)');
     const audit = fs.readFileSync(path.join(h.base, 'data', 'audit.log'), 'utf8');
     assert.ok(audit.includes('after-gate-recheck'), 'drop audité « after-gate-recheck » (jamais de contenu)');
-    assert.ok(!audit.includes('msg2 toctou'), 'jamais de contenu de message dans l\'audit');
+    assert.ok(!audit.includes('msg1 toctou') && !audit.includes('msg2 toctou'), 'jamais de contenu de message dans l\'audit');
   });
 
-  await t.test('révocation d\'un chat approuvé → purge la file : le message enfilé pendant le run ne part pas', async () => {
+  await t.test('run actif + révocation mid-run → AUCUNE réponse envoyée au chat révoqué ; la file est purgée', async () => {
     const ap = await h.api('POST', '/api/pairing/approve', { platform: 'telegram', chatId: '3131302' });
     assert.equal(ap.status, 200);
     h.pushTg(3131302, 'msg1 revoke', { type: 'private', label: 'REVOKE', userId: 42 });
     h.pushTg(3131302, 'msg2 revoke', { type: 'private', label: 'REVOKE', userId: 42 });
-    await sleep(1500); // msg1 en run actif, msg2 en file
+    await sleep(1200); // msg1 en run actif (lent), msg2 en file
     const del = await h.api('DELETE', '/api/pairing/approved/telegram/3131302');
-    assert.equal(del.status, 200, 'révocation du chat approuvé');
-    const ranA = await waitFor(() => h.tg.pongs().some((m) => String(m.chat_id) === '3131302' && /msg1 revoke/.test(String(m.text))), 20000);
-    assert.ok(ranA, 'msg1 lancé avant la révocation → run');
-    await sleep(2500);
+    assert.equal(del.status, 200, 'révocation du chat approuvé PENDANT le run');
+    await sleep(4500); // le run se termine après la révocation
+    // S1c — re-check isApproved(chat) avant sendReply → refus → aucune réponse du run en cours
+    assert.ok(!h.tg.pongs().some((m) => String(m.chat_id) === '3131302'), 'S1c : run actif + révocation mid-run → aucune réponse envoyée au chat révoqué');
     assert.ok(!h.tg.pongs().some((m) => /msg2 revoke/.test(String(m.text))), 'revoke purge la file : msg2 enfilé avant la révocation → aucun run');
+    const audit = fs.readFileSync(path.join(h.base, 'data', 'audit.log'), 'utf8');
+    assert.ok(audit.includes('after-gate-recheck'), 'drop audité « after-gate-recheck » (réponse du run en cours non envoyée)');
     // après révocation, plus rien n'est enfilé pour ce chat
     const t2 = await h.api('POST', '/api/gateway/telegram/test', { chatId: '3131302', text: 'après révocation' });
     assert.equal(t2.status, 202);
@@ -903,6 +1004,68 @@ test('S1b intégration — TOCTOU : message enfilé puis gate renforcé avant le
     const g = await h.api('GET', '/api/pairing');
     assert.ok(!g.json.approved.some((a) => a.chatId === '3131302'), 'chat révoqué retiré des approved');
   });
+});
+
+/* ================= S1c — migration cross-check (intégration) + slots by:"migration" ================= */
+
+test('S1c intégration — migration : groupe telegram négatif + isPrivate:true persisté → PENDING (jamais approved) ; slack "d123" minuscule → approved ; 3 groupes migrés + nouveau DM → demande acceptée (pas max_pending)', async (t) => {
+  const seedGateway = {
+    telegram: {
+      enabled: false, lastUpdateId: null, lastMessageId: null, lastTs: null,
+      chats: {
+        '-424242': { sessionId: 's1', title: 'Groupe isPrivate forged', createdAt: '2026-01-01T00:00:00.000Z', isPrivate: true }, // contradiction → pending
+        '-424243': { sessionId: 's2', title: 'Groupe 2', createdAt: '2026-01-01T00:00:00.000Z' }, // heuristique (id négatif) → pending
+        '-424244': { sessionId: 's3', title: 'Groupe 3', createdAt: '2026-01-01T00:00:00.000Z', isPrivate: true }, // contradiction → pending
+        '424245': { sessionId: 's4', title: 'DM mig', createdAt: '2026-01-01T00:00:00.000Z', isPrivate: true }, // cohérent → approved
+      },
+    },
+    slack: {
+      enabled: false, lastUpdateId: null, lastMessageId: null, lastTs: null,
+      chats: { d123: { sessionId: 's5', title: 'Slack DM minuscule', createdAt: '2026-01-01T00:00:00.000Z' } }, // /^d/i → approved
+    },
+  };
+  const h = await setupGw(t, {}, { seedGateway });
+  await h.api('POST', '/api/gateway/telegram/toggle', { enabled: true });
+
+  const g = await h.api('GET', '/api/pairing');
+  // DM cohérent → approved by "migration" ; slack "d123" minuscule → approved (casse harmonisée)
+  const aDm = g.json.approved.find((x) => x.platform === 'telegram' && x.chatId === '424245');
+  assert.ok(aDm && aDm.by === 'migration', 'DM isPrivate:true + heuristique privée → approved by "migration"');
+  assert.ok(g.json.approved.some((x) => x.platform === 'slack' && x.chatId === 'd123' && x.by === 'migration'), 'S1c : slack "d123" minuscule = DM → approved');
+  // les 3 groupes (dont 2 avec isPrivate:true « forged ») → JAMAIS approved → pending
+  for (const id of ['-424242', '-424243', '-424244']) {
+    assert.ok(!g.json.approved.some((x) => x.platform === 'telegram' && x.chatId === id), `S1c : ${id} (id négatif${id !== '-424243' ? ' + isPrivate:true persisté' : ''}) JAMAIS approved automatiquement`);
+    const p = g.json.pending.find((x) => x.platform === 'telegram' && x.chatId === id);
+    assert.ok(p, `${id} → pending (ré-approbation explicite requise)`);
+    assert.match(p.code, pairingCore.RE_PAIRING_CODE);
+  }
+  // les pending migrés sont marqués by:"migration" dans pairing.json (exclus du plafond MAX_PENDING)
+  const raw = JSON.parse(fs.readFileSync(path.join(h.base, 'data', 'pairing.json'), 'utf8'));
+  for (const id of ['-424242', '-424243', '-424244']) assert.equal(raw.pending[`telegram:${id}`].by, 'migration');
+  // warning au boot invitant à ré-approuver
+  const slog = fs.readFileSync(h.logFile, 'utf8');
+  assert.ok(/NON approuvé/i.test(slog) && /ré-approuvez/i.test(slog), 'warning au boot pour les groupes migrés non approuvés');
+
+  // S1c — slots : 3 groupes migrés (by:"migration") = plafond telegram atteint MAIS hors compteur →
+  // un nouveau DM crée sa demande (pas max_pending)
+  const r = await h.api('POST', '/api/gateway/telegram/test', { chatId: '900777', text: 'demande dm s1c' });
+  assert.equal(r.status, 202);
+  assert.equal(r.json.enqueued, false, 'chat non approuvé → rien n\'enfilé (gate)');
+  const g2 = await h.api('GET', '/api/pairing');
+  const pDm = g2.json.pending.find((x) => x.platform === 'telegram' && x.chatId === '900777');
+  assert.ok(pDm, 'S1c : 3 groupes migrés + nouveau DM → la demande du DM EST enregistrée (pas max_pending)');
+  const raw2 = JSON.parse(fs.readFileSync(path.join(h.base, 'data', 'pairing.json'), 'utf8'));
+  assert.notEqual(raw2.pending['telegram:900777'].by, 'migration', 'la nouvelle demande n\'est pas marquée migration');
+
+  // le DM migré (approved) fonctionne → run direct
+  h.pushTg(424245, 'msg dm migré s1c', { type: 'private', label: 'DM mig', userId: 42 });
+  const ran = await waitFor(() => h.tg.pongs().some((m) => String(m.chat_id) === '424245' && /msg dm migré s1c/.test(String(m.text))));
+  assert.ok(ran, 'DM migré (approved) → run direct');
+  // le groupe « forged » (isPrivate:true persisté, id négatif) → aucun run, silence (dmOnly:true)
+  h.pushTg(-424242, 'msg groupe forged', { type: 'group', label: 'Groupe forged', userId: 42 });
+  await sleep(2500); // laisser passer 2 polls
+  assert.ok(!h.tg.pongs().some((m) => String(m.chat_id) === '-424242'), 'S1c : groupe id négatif + isPrivate:true → aucun run (jamais approved par la migration)');
+  assert.ok(!h.tg.sent.some((m) => String(m.chat_id) === '-424242'), 'groupe + dmOnly:true → silence (pas d\'acquittement)');
 });
 
 /* ================= S1b — WhatsApp : HMAC obligatoire si allowlist (fail-closed) ================= */

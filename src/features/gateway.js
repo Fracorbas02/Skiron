@@ -95,6 +95,14 @@
  *     permettrait d'usurper m.from. Signature présente mais invalide → 403 (fail-closed).
  *   - S1b — Discord : isPrivate est marqué correctement (type 1 = DM) via /users/@me/channels
  *     (et un id d'env commençant par « D » est traité comme DM).
+ *   - S1c — TOCTOU : le gate (isApproved(chat) + userGateDenies(user)) est re-vérifié AVANT l'envoi
+ *     de la réponse du run en cours (onRunFinished) : si refus → AUCUNE réponse envoyée au chat,
+ *     file purgée, audité « after-gate-recheck » (sans contenu). Le message du run en cours est
+ *     mémoisé (runMsgAt) au startRun pour ce re-check.
+ *   - S1c — migration : le champ isPrivate persisté de gateway.json n'est cru que s'il ne contredit
+ *     pas l'heuristique defaultIsPrivateChat (cross-check dans migrateFromGateway) ; les pending
+ *     créés par la migration (by:"migration") ne comptent pas dans MAX_PENDING_PER_PLATFORM.
+ *     Slack : « D… »/« d… » = DM, insensible à la casse des deux côtés (/^d/i).
  */
 
 import fs from 'node:fs';
@@ -403,15 +411,17 @@ export function register(ctx) {
   /* ---------- B2 §48.2 — pairing & ACL façon Hermes (data/pairing.json, 0600) ---------- */
   const pairing = createPairingStore(path.join(dataDir(ctx), 'pairing.json'));
   {
-    // Migration au boot (S1b) : seuls les chats PRIVÉS (DM) déjà connus de gateway.json sont
+    // Migration au boot (S1b/S1c) : seuls les chats PRIVÉS (DM) déjà connus de gateway.json sont
     // pré-approuvés (by "migration") ; les groupes/salons historiquement mappés passent en
     // PENDING (jamais approuvés automatiquement) + warning invitant à ré-approuver explicitement.
+    // S1c — cross-check : isPrivate persisté cru uniquement s'il ne contredit pas l'heuristique
+    // defaultIsPrivateChat (un id telegram négatif avec isPrivate:true → pending, pas approved).
     const wasMigrated = pairing.data.migrated;
     const mig = migrateFromGateway(pairing.data, store.data, new Date().toISOString(), defaultIsPrivateChat);
     if (!wasMigrated) {
       pairing.persist();
       if (mig.approved > 0) logger.info(`gateway pairing: migration — ${mig.approved} chat(s) privé(s) existant(s) pré-approuvé(s) (by migration)`);
-      if (mig.pending > 0) logger.warn(`gateway pairing: migration — ${mig.pending} GROUPE(S)/SALON(S) historiquement mappé(s) NON approuvé(s) automatiquement (S1b) : ils sont en attente (pending, code 1 h) — ré-approuvez-les EXPLICITEMENT via l'UI (/api/pairing) ou un code ; un groupe n'est jamais approuvé automatiquement`);
+      if (mig.pending > 0) logger.warn(`gateway pairing: migration — ${mig.pending} GROUPE(S)/SALON(S) historiquement mappé(s) NON approuvé(s) automatiquement (S1b/S1c : isPrivate persisté non cru quand il contredit l'heuristique, ex. id telegram négatif) : ils sont en attente (pending, code 1 h) — ré-approuvez-les EXPLICITEMENT via l'UI (/api/pairing) ou un code ; un groupe n'est jamais approuvé automatiquement`);
     }
   }
   // VIBECODEWEB_PAIRING=0 → barrière désactivée (escape hatch, ex. tests de régression v8)
@@ -734,7 +744,7 @@ export function register(ctx) {
               text: text.slice(0, MAX_IN_TEXT),
               label: ch.name || ch.id,
               attachments,
-              isPrivate: String(ch.id).startsWith('D'), // B2 §48.2 — id Slack en « D… » = DM
+              isPrivate: /^d/i.test(String(ch.id)), // B2 §48.2 + S1c — id Slack en « D… »/« d… » = DM (casse harmonisée avec defaultIsPrivateChat, /^d/i)
               userId: m.user ? String(m.user) : undefined,
             });
           }
@@ -844,6 +854,7 @@ export function register(ctx) {
   const draining = new Set();
   const lastRunAt = new Map(); // M8 — `${pf}:${roomId}` -> ts du dernier startRun (rate-limit par room)
   const pendingDrain = new Map(); // M8 — `${pf}:${roomId}` -> timer de drain différé (rate-limit par room)
+  const runMsgAt = new Map(); // S1c — `${pf}:${roomId}` -> { text, userId, isPrivate } du run EN COURS (posé au startRun) pour re-vérifier le gate AVANT d'envoyer la réponse
 
   /* ---------- H2 — allowlist des expéditeurs : VIBECODEWEB_GATEWAY_ALLOWED_CHATS ---------- */
   // CSV "platform:roomId,..." (ex. "telegram:-1001234,discord:123456789"). Non vide : seules ces rooms
@@ -1029,11 +1040,15 @@ export function register(ctx) {
       if (q.length) queues.set(k, q);
       else queues.delete(k);
       lastRunAt.set(k, Date.now());
+      // S1c — mémo du message du run lancé : le re-check du gate AVANT sendReply (onRunFinished)
+      // portera sur ce userId/isPrivate (TOCTOU révocation mid-run)
+      runMsgAt.set(k, msg);
       try {
         await ctx.vibe.startRun(session, text, { ip: pf.key, gateway: pf.key });
         auditCall(ctx, pf.key, 'gateway.message', roomId, `len:${text.length}`); // jamais le contenu
       } catch (err) {
         if (err && err.code === 'conflict') {
+          if (runMsgAt.get(k) === msg) runMsgAt.delete(k); // ce message n'a pas lancé de run
           queues.set(k, [msg, ...q]);
           return;
         }
@@ -1281,6 +1296,17 @@ export function register(ctx) {
       if (!hit) return;
       const { pf, roomId } = hit;
       (async () => {
+        const qk = `${pf.key}:${roomId}`;
+        // S1c — TOCTOU : re-vérifie le gate (isApproved(chat) + userGateDenies(user du run en
+        // cours)) AVANT d'envoyer la réponse ; si refus (révocation mid-run, config basculée,
+        // user sorti de l'allowlist) → AUCUNE réponse envoyée au chat, file purgée, audité
+        // « after-gate-recheck » (sans contenu)
+        const runMsg = runMsgAt.get(qk) || null;
+        runMsgAt.delete(qk);
+        if (gateDeniesAtDrain(pf, roomId, runMsg)) {
+          dropQueueAfterGateRecheck(pf, roomId, 'after-gate-recheck');
+          return;
+        }
         try {
           if (state === 'done' || state === 'stopped') {
             const text = lastAssistantText(session, pf.textMax);
@@ -1293,7 +1319,6 @@ export function register(ctx) {
         }
         // S1b — TOCTOU : re-vérifie le gate avant d'enchaîner le drain de la file ; si le chat a été
         // révoqué (ou l'utilisateur sorti de l'allowlist) pendant le run, on jette la file (audité)
-        const qk = `${pf.key}:${roomId}`;
         const q = queues.get(qk) || [];
         if (q.length && gateDeniesAtDrain(pf, roomId, q[0])) {
           dropQueueAfterGateRecheck(pf, roomId, 'after-gate-recheck');
@@ -1395,6 +1420,7 @@ export function register(ctx) {
     const pd = pendingDrain.get(qk); // M8 — annule aussi un drain différé (rate-limit room)
     if (pd) { clearTimeout(pd); pendingDrain.delete(qk); }
     lastRunAt.delete(qk);
+    runMsgAt.delete(qk); // S1c — plus de re-check de gate à la prochaine fin de run pour cette room
     store.persist();
     auditCall(ctx, c.ip, 'gateway.chat.unlink', `${pf.key}:${chatId}`, sessionId);
     sendJson(c.res, 200, { ok: true });
@@ -1517,6 +1543,7 @@ export function register(ctx) {
     const pd = pendingDrain.get(qk);
     if (pd) { clearTimeout(pd); pendingDrain.delete(qk); }
     lastRunAt.delete(qk);
+    runMsgAt.delete(qk); // S1c — la réponse du run en cours ne devra PAS partir (re-check gate avant sendReply)
     auditCall(ctx, c.ip, 'pairing.revoke', key, 'ok');
     sendJson(c.res, 200, { ok: true });
   }));

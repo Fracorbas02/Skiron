@@ -4,14 +4,22 @@
 //   { migrated: bool,
 //     config: { allowAllUsers: bool, pairingRequired: bool, dmOnly: bool },
 //     pending:  { "<platform>:<chatId>": { id, platform, chatId, label, userId, firstSeenAt,
-//                 expiresAt, attempts, locked, resetAt?, code } },
+//                 expiresAt, attempts, locked, resetAt?, by?, code } },
 //     approved: { "<platform>:<chatId>": { platform, chatId, label, approvedAt, by } } }
 //
 // - code = 6 caractères alphanumériques, affiché dans l'UI admin (GET /api/pairing), JAMAIS loggué/audité.
 // - Migration (S1b) : au boot, si !migrated, seuls les chats PRIVÉS (DM) déjà connus de
 //   data/gateway.json passent en approved (by: "migration") puis migrated:true. Un chat de
 //   groupe/salon n'est JAMAIS approuvé automatiquement : il passe en pending (code généré, visible
-//   de l'admin, TTL 1 h) et gateway.js loggue un warning au boot invitant à ré-approuver explicitement.
+//   de l'admin, TTL 1 h, marqué by:"migration") et gateway.js loggue un warning au boot invitant
+//   à ré-approuver explicitement.
+// - S1c — cross-check migration : le champ persisté isPrivate de gateway.json n'est cru que s'il ne
+//   contredit pas l'heuristique defaultIsPrivateChat (slack « D… »/« d… » insensible à la casse des
+//   deux côtés) — auto-approbation UNIQUEMENT si isPrivate===true ET heuristic===true (un id telegram
+//   négatif n'est JAMAIS auto-approuvé, même avec isPrivate:true persisté) ; sinon pending + warning.
+// - S1c — slots pending : les entrées pending marquées by:"migration" ne comptent PAS dans le
+//   plafond MAX_PENDING_PER_PLATFORM (un flood de groupes migrés n'empêche pas un DM légitime de
+//   créer sa demande).
 // - Barrière (gateApplies) — F1/S1 : pairingRequired && !allowAllUsers → **TOUS les chats**
 //   (DM, groupes Telegram, salons Discord, salons Slack). `dmOnly` ne change plus le périmètre
 //   du gate : dmOnly:true signifie « les groupes non approuvés sont REFUSÉS SILENCIEUSEMENT »
@@ -165,6 +173,9 @@ export function normalizePairingState(raw) {
         };
         // S1b — lockout temporaire : resetAt (fin du verrouillage 15 min) persisté si présent
         if (typeof p.resetAt === 'string' && p.resetAt) entry.resetAt = p.resetAt;
+        // S1c — origine de la demande persistée (ex. by:"migration") : sert à exclure ces entrées
+        // du compteur MAX_PENDING_PER_PLATFORM dans registerPending
+        if (typeof p.by === 'string' && p.by) entry.by = p.by.slice(0, 64);
         out.pending[key] = entry;
       }
     }
@@ -235,6 +246,9 @@ export function pruneExpiredPending(state, now = new Date().toISOString()) {
  * S1b — UN SEUL pending actif par chat : l'index est "<platform>:<chatId>", un nouveau message
  * dans un chat déjà en attente REMPLACE le slot (mise à jour in place, created:false) au lieu
  * d'empiler — un chat ne peut pas spammer de demandes.
+ * S1c — les entrées marquées by:"migration" (groupes/salons migrés au boot) ne comptent PAS dans
+ * le plafond MAX_PENDING_PER_PLATFORM : un flood de groupes migrés ne doit pas empêcher un DM
+ * légitime de créer sa demande.
  * Retourne { entry, created, reason } avec reason = 'ok' | 'max_pending' (entry null alors).
  */
 export function registerPending(state, { platform, chatId, label, userId }, now = new Date().toISOString()) {
@@ -246,7 +260,8 @@ export function registerPending(state, { platform, chatId, label, userId }, now 
     if (userId !== undefined && userId !== null && userId !== '') existing.userId = String(userId).slice(0, 64);
     return { entry: existing, created: false, reason: 'ok' };
   }
-  const n = Object.values(state.pending).filter((p) => p && p.platform === String(platform)).length;
+  // S1c — compteur MAX_PENDING_PER_PLATFORM hors entrées by:"migration"
+  const n = Object.values(state.pending).filter((p) => p && p.platform === String(platform) && p.by !== 'migration').length;
   if (n >= MAX_PENDING_PER_PLATFORM) {
     return { entry: null, created: false, reason: 'max_pending' };
   }
@@ -376,9 +391,15 @@ export function defaultIsPrivateChat(platform, chatId) {
  * S1b — Migration au boot : si !state.migrated, seuls les chats PRIVÉS (DM) déjà connus de
  * data/gateway.json (<platform>.chats) passent en approved (by: "migration"). Un chat de
  * groupe/salon n'est JAMAIS approuvé automatiquement : il passe en pending (code généré, TTL 1 h,
- * visible de l'admin dans l'UI) et l'appelant (gateway.js) loggue un warning invitant à
- * ré-approuver explicitement. La privacité est lue du champ `isPrivate` posé dans gateway.json
- * par les mappings récents, sinon de l'heuristique `isPrivateChat` (défaut defaultIsPrivateChat).
+ * visible de l'admin dans l'UI, marqué by:"migration") et l'appelant (gateway.js) loggue un warning
+ * invitant à ré-approuver explicitement.
+ * S1c — cross-check : le champ persisté `isPrivate` (posé dans gateway.json par les mappings
+ * récents) n'est cru QUE s'il ne contredit pas l'heuristique `isPrivateChat` (défaut
+ * defaultIsPrivateChat — slack « D… » insensible à la casse des deux côtés, /^d/i) :
+ * auto-approbation (by "migration") UNIQUEMENT si isPrivate===true ET heuristic===true —
+ * un id telegram négatif (-100…) ne doit JAMAIS être auto-approuvé, même avec isPrivate:true
+ * persisté (champ corrompu/forgé) ; sans champ isPrivate (gateway.json legacy), l'heuristique
+ * seule décide. Toute contradiction → pending + warning (fail-closed).
  * Idempotente. Retourne { approved, pending } (nombres de chats migrés dans chaque bac).
  */
 export function migrateFromGateway(state, gatewayData, now = new Date().toISOString(), isPrivateChat = defaultIsPrivateChat) {
@@ -394,9 +415,11 @@ export function migrateFromGateway(state, gatewayData, now = new Date().toISOStr
       const key = pairingKey(p, chatId);
       if (state.approved[key]) continue;
       const m = chats[chatId];
-      const priv = m && typeof m.isPrivate === 'boolean'
-        ? m.isPrivate
-        : (typeof isPrivateChat === 'function' ? isPrivateChat(p, chatId) : defaultIsPrivateChat(p, chatId));
+      // heuristique toujours évaluée (vérité de fond) ; slack : /^d/i des deux côtés
+      const heuristic = (typeof isPrivateChat === 'function' ? isPrivateChat(p, chatId) : defaultIsPrivateChat(p, chatId)) === true;
+      // S1c — cross-check : isPrivate persisté cru uniquement s'il ne contredit pas l'heuristique
+      const persisted = m && typeof m.isPrivate === 'boolean' ? m.isPrivate : undefined;
+      const priv = persisted === undefined ? heuristic : (persisted === true && heuristic);
       const label = String((m && m.title) || chatId).slice(0, 180);
       if (priv === true) {
         // DM historique → pré-approuvé (by "migration") : le DM continue de fonctionner
@@ -409,8 +432,10 @@ export function migrateFromGateway(state, gatewayData, now = new Date().toISOStr
         };
         approved++;
       } else {
-        // S1b — groupe/salon historique → PAS approved : pending (code généré pour l'admin),
-        // ré-approbation EXPLICITE requise. Un groupe n'est jamais approuvé automatiquement.
+        // S1b/S1c — groupe/salon historique (ou isPrivate contredisant l'heuristique) → PAS
+        // approved : pending (code généré pour l'admin, marqué by:"migration" pour ne pas
+        // consommer les slots MAX_PENDING_PER_PLATFORM), ré-approbation EXPLICITE requise.
+        // Un groupe n'est jamais approuvé automatiquement.
         if (!state.pending[key]) {
           state.pending[key] = {
             id: key,
@@ -422,6 +447,7 @@ export function migrateFromGateway(state, gatewayData, now = new Date().toISOStr
             expiresAt: isoPlusMs(now, CODE_TTL_MS),
             attempts: 0,
             locked: false,
+            by: 'migration', // S1c — exclu du compteur MAX_PENDING_PER_PLATFORM
             code: generateCode(),
           };
         }
