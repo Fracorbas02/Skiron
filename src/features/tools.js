@@ -26,13 +26,18 @@
  * Validations strictes §13.4 : name ^[a-z][a-z0-9_]{1,63}$, type http|command,
  * url http(s) uniquement, method ∈ GET|POST|PUT|PATCH|DELETE, params = objet JSON schema
  * valide (racine type "object"), command non vide si type=command.
- * Audit S7 (injection shell) — deux règles supplémentaires sur type=command :
- *   - le template `command` ne doit contenir AUCUN placeholder {{param}} collé à un
- *     guillemet (" ou ') : la valeur est placée automatiquement entre '…' par le pont,
- *     un guillemet autour casserait ce quoting (ex. grep "{{q}}" f → "'$(cmd)'" exécuté) ;
+ * Audit S7b (injection shell) — règles sur type=command, appliquées à l'enregistrement
+ * (validateCommand) ET à l'exécution (substShell du pont, défense en profondeur) via la
+ * même fonction pure checkTemplateSafe (même motif de placeholder des deux côtés) :
+ *   - si le template `command` contient AU MOINS UN placeholder {{param}}, il ne doit
+ *     contenir AUCUN guillemet (" ou '), backtick, « $( » ni heredoc « << » — même
+ *     séparés du placeholder par des espaces : la valeur est placée automatiquement
+ *     entre '…' par le pont, et un guillemet/backtick autour (ex. echo " {{q}} ") rend
+ *     ces '…' littéraux → $(...) / `...` s'exécuteraient (aussi entre "..." et dans un
+ *     heredoc non quoté). Les templates SANS placeholder gardent leurs quotes ;
  *   - champ optionnel `allowDashArgs: boolean` (défaut false) : autorise les valeurs
  *     d'arguments commençant par « - » à l'exécution (refusées sinon, risque d'option
- *     type --output=/chemin).
+ *     type --output=/chemin) ; les nombres négatifs (-5) sont toujours acceptés.
  *
  * Sécurité : audit de chaque mutation ; JAMAIS de secret loggué — les headers HTTP
  * peuvent contenir des clés (Authorization, etc.) : ils ne sont écrits dans aucun log
@@ -65,6 +70,42 @@ import {
 const RE_TOOL_NAME = /^[a-z][a-z0-9_]{1,63}$/; // §13.4
 // placeholder {{param}} d'un template command (même motif que RE_PLACEHOLDER du pont MCP)
 const RE_CMD_PLACEHOLDER = /\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g;
+// Règle robuste audit S7b — IDENTIQUE des deux côtés (ce fichier et src/mcp-tools-server.js,
+// même motif de placeholder : RE_CMD_HAS_PLACEHOLDER dérivé de RE_CMD_PLACEHOLDER) :
+// si le template contient AU MOINS UN placeholder {{…}}, il ne doit contenir AUCUN des
+// caractères/séquences « " », « ' », backtick, « $( » ou heredoc « << » — MÊME séparés du
+// placeholder par des espaces. Raison : la valeur est placée automatiquement entre '…'
+// à l'exécution ; un guillemet/backtick autour du placeholder (ex. echo " {{q}} ") rend
+// ces '…' littéraux et la valeur n'est plus protégée ($( ) et `...` s'exécutent aussi
+// entre "..." et dans un heredoc non quoté). Template SANS placeholder → quotes conservées.
+const RE_CMD_HAS_PLACEHOLDER = new RegExp(RE_CMD_PLACEHOLDER.source); // même motif, non global
+const RE_CMD_UNSAFE_WITH_PLACEHOLDER = /["'`]|\$\(|\<\</;
+const CMD_FORBIDDEN_DESC = {
+  '"': 'un guillemet double « " »',
+  "'": "un guillemet simple « ' »",
+  '`': 'un backtick « ` »',
+  '$(': 'une substitution de commande « $( »',
+  '<<': 'un heredoc « << »',
+};
+
+// Fonction pure : { ok:true, reason:null } si le template est sûr pour l'exécution shell,
+// sinon { ok:false, reason:<message explicite> }. Utilisée par validateCommand (enregistrement)
+// et, en copie identique, par substShell du pont MCP (défense en profondeur).
+function checkTemplateSafe(tpl) {
+  const s = typeof tpl === 'string' ? tpl : String(tpl);
+  const ph = RE_CMD_HAS_PLACEHOLDER.exec(s);
+  if (!ph) return { ok: true, reason: null }; // pas de placeholder → guillemets/backticks conservés
+  const bad = RE_CMD_UNSAFE_WITH_PLACEHOLDER.exec(s);
+  if (!bad) return { ok: true, reason: null };
+  return {
+    ok: false,
+    reason:
+      `template refusé (audit S7) : il contient le placeholder {{${ph[1]}}} et ${CMD_FORBIDDEN_DESC[bad[0]]} — ` +
+      'les valeurs sont automatiquement entourées de quotes simples ; n\'ajoutez aucun guillemet (" ou \'), backtick (`), $( ) ni heredoc (<<) dans un template avec placeholder ' +
+      '(ex. accepté : grep {{q}} fichier)',
+  };
+}
+
 const TOOL_TYPES = ['http', 'command'];
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']; // whitelist §13.4
 const RE_HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/; // token HTTP (RFC 9110)
@@ -256,23 +297,10 @@ function validateCommand(command) {
   if (command.length > MAX_COMMAND) {
     throw new HttpError(400, 'bad_request', `command trop long (> ${MAX_COMMAND} car.)`);
   }
-  // Audit S7 — injection shell : à l'exécution, chaque valeur est placée entre '…'
-  // par substShell (pont MCP). Si le template colle un guillemet (" ou ') contre le
-  // placeholder, ce quoting est absorbé/cassé et la valeur n'est plus protégée
-  // (ex. grep "{{q}}" f → grep "'$(cmd)'" f → $(cmd) exécuté). Refusé à l'enregistrement.
-  RE_CMD_PLACEHOLDER.lastIndex = 0;
-  let m;
-  while ((m = RE_CMD_PLACEHOLDER.exec(command)) !== null) {
-    const before = command[m.index - 1] || '';
-    const after = command[m.index + m[0].length] || '';
-    if (before === '"' || before === "'" || after === '"' || after === "'") {
-      throw new HttpError(
-        400,
-        'bad_request',
-        `command interdit (audit S7) : le placeholder {{${m[1]}}} ne doit pas toucher de guillemet (…${before}{{${m[1]}}}${after}…) — la valeur est placée automatiquement entre '…' à l'exécution ; un guillemet autour casserait ce quoting (injection shell). Ex. accepté : grep {{q}} fichier`
-      );
-    }
-  }
+  // Audit S7b : règle robuste via checkTemplateSafe (même fonction pure que substShell
+  // côté pont MCP, même motif de placeholder) — voir le commentaire de checkTemplateSafe.
+  const chk = checkTemplateSafe(command);
+  if (!chk.ok) throw new HttpError(400, 'bad_request', chk.reason);
   return command;
 }
 
@@ -293,8 +321,9 @@ function validateNewTool(body) {
   if (typeof body.type !== 'string' || !TOOL_TYPES.includes(body.type)) {
     throw new HttpError(400, 'bad_request', `type invalide (attendu ${TOOL_TYPES.join('|')})`);
   }
-  // Audit S7 — allowDashArgs : booléen optionnel, réservé aux outils type=command
-  // (autorise à l'exécution les valeurs d'arguments commençant par « - » ; refusées sinon)
+  // Audit S7b — allowDashArgs : booléen optionnel, réservé aux outils type=command
+  // (autorise à l'exécution les valeurs d'arguments commençant par « - » ; refusées sinon,
+  // sauf les nombres négatifs comme -5 qui ne sont pas des options)
   if (body.allowDashArgs !== undefined && typeof body.allowDashArgs !== 'boolean') {
     throw new HttpError(400, 'bad_request', 'allowDashArgs doit être un booléen (réservé aux outils type=command, audit S7)');
   }
@@ -329,6 +358,8 @@ function listMcpServers() {
 }
 
 /* ================= register ================= */
+
+export { checkTemplateSafe };
 
 export function register(ctx) {
   const { app } = ctx;
@@ -569,6 +600,7 @@ export function register(ctx) {
 export const __test = {
   RE_TOOL_NAME,
   RE_CMD_PLACEHOLDER,
+  checkTemplateSafe,
   HTTP_METHODS,
   INSTALL_NAME,
   MCP_SERVER_PATH,

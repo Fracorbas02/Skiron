@@ -1,16 +1,24 @@
-// tests/fix-S7.test.js — correctif faille S7 (audit 2026-12-12, tâche F7) :
+// tests/fix-S7.test.js — correctif faille S7 (audit 2026-12-12, tâche F7) + fix S7b :
 // injection shell via les templates des outils custom de type « command ».
+// Le correctif S7 (8e2b5d7, « placeholder collé à un guillemet ») était BYPASSÉ par un
+// simple espace entre le guillemet et le placeholder (echo " {{q}} " → RCE prouvée par
+// le relecteur adversarial). S7b remplace le check d'adjacence par une RÈGLE ROBUSTE,
+// identique des deux côtés via la fonction pure checkTemplateSafe(tpl) → {ok, reason} :
+// si le template contient AU MOINS UN placeholder {{…}}, il ne doit contenir AUCUN
+// guillemet (" ou '), backtick, « $( » ni heredoc « << » — même séparés du placeholder
+// par des espaces. Les templates SANS placeholder gardent leurs quotes.
 //
 // Couvre :
-// - src/features/tools.js  : à l'enregistrement (POST/PUT/import), un template dont un
-//   placeholder {{param}} est collé à un guillemet (" ou ') est REFUSÉ (400 explicite) ;
-//   champ allowDashArgs (booléen) validé ;
+// - src/features/tools.js  : à l'enregistrement (POST/PUT/import), tout template avec
+//   placeholder contenant un guillemet/backtick/$( /<< (même avec espaces) est REFUSÉ
+//   (400 explicite) ; champ allowDashArgs (booléen) validé ;
 // - src/mcp-tools-server.js : substShell — quoting '…' conservé (neutralise $(...) et
 //   backticks), valeur commençant par « - » refusée sans allowDashArgs:true (acceptée
-//   avec), placeholder collé à un guillemet refusé aussi à l'exécution (défense en
-//   profondeur si tools.json est édité à la main) ;
+//   avec ; nombres négatifs -5 acceptés), règle checkTemplateSafe appliquée aussi à
+//   l'exécution (défense en profondeur si tools.json est édité à la main) ;
 // - E2E : outils créés via POST /api/tools puis exécutés via le vrai pont MCP
-//   (process fils, JSON-RPC stdio) — aucune exécution de $(...) et aucune option.
+//   (process fils, JSON-RPC stdio) — bypass « espace » refusé (API 400 + isError au pont,
+//   AUCUN fichier créé par $(touch …)), -5 accepté.
 //
 // Lancer : env -u LD_LIBRARY_PATH PATH=/usr/bin:/usr/local/bin:/bin HOME=$HOME /usr/bin/node --test tests/fix-S7.test.js
 // (le node du PATH de la session Vibe est cassé — toujours /usr/bin/node avec un env propre)
@@ -73,20 +81,67 @@ test('S7 unit — substShell refuse une valeur commençant par « - » sans allo
   );
   // une valeur normale (même avec espaces) passe toujours
   assert.equal(substShell('git log {{ref}}', { ref: 'ma branche' }), "git log 'ma branche'");
+  // S7b — faux positif corrigé : un NOMBRE NÉGATIF (« - » suivi d'un chiffre) est accepté
+  // SANS allowDashArgs (ce n'est pas une option)
+  assert.equal(substShell('calc {{n}}', { n: '-5' }), "calc '-5'");
+  assert.equal(substShell('calc {{n}}', { n: -5 }), "calc '-5'"); // nombre → JSON.stringify
+  assert.equal(substShell('calc {{n}}', { n: '-3.14' }), "calc '-3.14'");
+  // « - » suivi d'autre chose qu'un chiffre reste refusé sans allowDashArgs
+  assert.throws(() => substShell('cmd {{a}}', { a: '- 5' }), /allowDashArgs/);
+  assert.throws(() => substShell('cmd {{a}}', { a: '-x' }), /commence par « - »/);
 });
 
-test('S7 unit — substShell refuse un placeholder collé à un guillemet dans le template (défense en profondeur)', async () => {
-  const { substShell } = await loadPont();
-  // vecteur confirmé de l'audit : grep "{{q}}" f → grep "'$(cmd)'" f → $(cmd) exécuté
-  assert.throws(() => substShell('grep "{{q}}" f', { q: 'x' }), /guillemet/);
-  assert.throws(() => substShell('grep "{{q}}" f', { q: 'x' }), /audit S7/);
-  // même classe avec des single quotes (le '…' auto serait absorbé : ''val'')
-  assert.throws(() => substShell("echo '{{q}}'", { q: 'x' }), /guillemet/);
-  // guillemet seulement d'un côté (ex. JSON embarqué) : tout aussi dangereux
-  assert.throws(() => substShell('curl -d "{\\"q\\":\\"{{q}}\\"}" x', { q: 'a' }), /guillemet/);
-  // templates sains acceptés : quotes NON collées au placeholder
+test('S7b unit — checkTemplateSafe/substShell : TOUS les bypass du relecteur sont refusés (guillemet/backtick/$( /heredoc, même avec des espaces)', async () => {
+  const { substShell, checkTemplateSafe } = await loadPont();
+  const { checkTemplateSafe: checkTools } = toolsTest;
+  // chaque bypass du relecteur adversarial (le fix S7 « caractère adjacent » était
+  // contourné par un simple ESPACE entre le guillemet et le placeholder — preuve PWNED)
+  const bypasses = [
+    'echo " {{q}} "',                       // espace entre " et placeholder (preuve du relecteur)
+    'echo "{{q}} "',                        // guillemet collé avant, espace après
+    'echo " {{ q }} "',                     // espaces internes au placeholder + espaces autour
+    'echo `{{q}}`',                         // backtick autour du placeholder
+    'echo ` {{q}} `',                       // backtick + espaces
+    'echo $( {{q}} )',                      // $( ... ) avec espace
+    'echo $({{q}})',                        // $( ... ) collé
+    'cat <<EOF\n{{q}}\nEOF',               // heredoc non quoté
+    'cat <<-EOF\n{{q}}\nEOF',              // heredoc <<- non quoté
+    "cat <<'EOF'\n{{q}}\nEOF",             // heredoc à délimiteur quoté (contient ')
+    'echo "{{a}} et {{b}}"',                // multi-placeholders entre guillemets
+    "echo ' {{q}} '",                       // single-quote + espace
+    'grep "{{q}}" f',                       // vecteur historique collé
+    "echo '{{q}}'",                         // single-quote collée
+    'curl -d "{\\\\"q\\\\":\\\\"{{q}}\\\\"}" x', // JSON embarqué (guillemet d'un côté)
+  ];
+  for (const tpl of bypasses) {
+    const chk = checkTemplateSafe(tpl);
+    assert.equal(chk.ok, false, 'checkTemplateSafe doit refuser ' + JSON.stringify(tpl));
+    assert.match(chk.reason, /audit S7/, JSON.stringify(tpl));
+    assert.match(chk.reason, /quotes simples/, JSON.stringify(tpl));
+    assert.match(chk.reason, /guillemet|backtick|\$\(|heredoc/, JSON.stringify(tpl));
+    // les deux côtés (tools.js et mcp-tools-server.js) répondent IDENTIQUEMENT (même motif de placeholder)
+    assert.deepEqual(checkTools(tpl), chk, 'divergence tools.js vs pont pour ' + JSON.stringify(tpl));
+    // substShell lève à l'exécution (défense en profondeur, tools.json édité à la main) → RIEN n'est exécuté
+    assert.throws(() => substShell(tpl, { q: 'x', a: 'x', b: 'y' }), /template refusé \(audit S7\)/, JSON.stringify(tpl));
+  }
+  // templates SAINS avec placeholder : acceptés, identiques des deux côtés
+  const safe = ['grep {{q}} f.txt', 'echo {{a}} {{b}}', 'printf %s {{a}}', 'git log {{ref}} -- {{path}}'];
+  for (const tpl of safe) {
+    const chk = checkTemplateSafe(tpl);
+    assert.equal(chk.ok, true, JSON.stringify(tpl));
+    assert.equal(chk.reason, null);
+    assert.deepEqual(checkTools(tpl), chk);
+  }
+  // templates SANS placeholder : quotes/backticks/$( ) conservés (règle S7b)
+  const noPh = ['echo "hello"', "printf '%s\\n' x", 'cat <<EOF\nhello\nEOF', 'echo $(date) "fixe"'];
+  for (const tpl of noPh) {
+    assert.equal(checkTemplateSafe(tpl).ok, true, JSON.stringify(tpl));
+    assert.deepEqual(checkTools(tpl), checkTemplateSafe(tpl));
+    assert.equal(substShell(tpl, {}), tpl, 'inchangé sans placeholder : ' + JSON.stringify(tpl));
+  }
+  // le quoting automatique '…' est conservé pour le cas général
   assert.equal(substShell('grep {{q}} f.txt', { q: 'x' }), "grep 'x' f.txt");
-  assert.equal(substShell("printf '%s' {{a}}", { a: 'hi' }), "printf '%s' 'hi'");
+  assert.equal(substShell('printf %s {{a}}', { a: 'hi' }), "printf %s 'hi'");
 });
 
 /* ==================== S7 — validation à l'enregistrement (tools.js) ==================== */
@@ -106,6 +161,22 @@ test('S7 unit — validateNewTool : template avec "{{q}}" rejeté (400 explicite
   assert.match(e.message, /\{\{q\}\}/);
   // single quotes collées → idem
   assert.throws(() => validateNewTool({ ...base, command: "echo '{{q}}'" }), /audit S7/);
+  // S7b — bypass « espace » : guillemet/backtick/$( /heredoc NON collé(s) au placeholder
+  // mais PRÉSENT dans le template → quand même refusé (400 explicite)
+  const bypassCmds = [
+    'echo " {{q}} "', 'echo "{{q}} "', 'echo " {{ q }} "', 'echo `{{q}}`', 'echo ` {{q}} `',
+    'echo $( {{q}} )', 'echo $({{q}})', 'cat <<EOF\n{{q}}\nEOF', "cat <<-EOF\n{{q}}\nEOF",
+    'echo "{{a}} et {{b}}"', "echo ' {{q}} '",
+  ];
+  for (const cmd of bypassCmds) {
+    e = catchErr(() => validateNewTool({ ...base, command: cmd }));
+    assert.equal(e.status, 400, cmd);
+    assert.match(e.message, /audit S7/, cmd);
+    assert.match(e.message, /quotes simples/, cmd);
+  }
+  // template SANS placeholder : les quotes sont conservées (règle S7b)
+  const okQuoted = validateNewTool({ ...base, command: 'printf "%s\\n" fixe' });
+  assert.equal(okQuoted.command, 'printf "%s\\n" fixe');
   // template sain accepté (placeholder nu)
   const ok = validateNewTool({ ...base, command: 'grep {{q}} f.txt' });
   assert.equal(ok.command, 'grep {{q}} f.txt');
@@ -251,7 +322,7 @@ function mcpCall({ dataDir, homeDir, home }, calls) {
   });
 }
 
-test('S7 E2E — enregistrement (API) puis exécution (pont MCP) : template quoté 400, $(...) neutralisé, « - » refusé sans allowDashArgs', async (t) => {
+test('S7b E2E — enregistrement (API) puis exécution (vrai pont MCP, process fils) : bypass « espace » 400/isError, $(...) jamais exécuté, « - » refusé sans allowDashArgs, -5 accepté', async (t) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-s7-e2e-'));
   t.after(() => { fs.rmSync(base, { recursive: true, force: true }); });
   fs.mkdirSync(path.join(base, 'vibehome', '.vibe', 'agents'), { recursive: true });
@@ -271,6 +342,15 @@ test('S7 E2E — enregistrement (API) puis exécution (pont MCP) : template quot
   assert.equal(bad.status, 400, bad.text);
   assert.match(bad.json.message, /audit S7/);
   assert.match(bad.json.message, /\{\{q\}\}/);
+
+  // S7b — bypass du relecteur : ESPACE entre le guillemet et le placeholder → 400 aussi
+  const badSpace = await api('POST', '/api/tools', {
+    name: 's7_badspace', description: 'bypass espace', type: 'command',
+    command: 'echo " {{q}} "', params: { type: 'object', properties: { q: { type: 'string' } } },
+  });
+  assert.equal(badSpace.status, 400, badSpace.text);
+  assert.match(badSpace.json.message, /audit S7/);
+  assert.match(badSpace.json.message, /quotes simples/);
 
   // allowDashArgs non booléen → 400
   const badFlag = await api('POST', '/api/tools', {
@@ -297,6 +377,9 @@ test('S7 E2E — enregistrement (API) puis exécution (pont MCP) : template quot
   const putBad = await api('PUT', `/api/tools/${echoTool.id}`, { command: 'grep "{{msg}}" f' });
   assert.equal(putBad.status, 400, putBad.text);
   assert.match(putBad.json.message, /audit S7/);
+  const putBadSpace = await api('PUT', `/api/tools/${echoTool.id}`, { command: 'echo " {{msg}} "' });
+  assert.equal(putBadSpace.status, 400, putBadSpace.text);
+  assert.match(putBadSpace.json.message, /audit S7/);
   const putBadFlag = await api('PUT', `/api/tools/${echoTool.id}`, { allowDashArgs: 1 });
   assert.equal(putBadFlag.status, 400, putBadFlag.text);
   const putOk = await api('PUT', `/api/tools/${echoTool.id}`, { description: 'édité' });
@@ -309,6 +392,11 @@ test('S7 E2E — enregistrement (API) puis exécution (pont MCP) : template quot
   });
   assert.equal(imp.status, 400, imp.text);
   assert.match(imp.json.message, /audit S7/);
+  const impSpace = await api('POST', '/api/tools/import', {
+    tools: [{ name: 's7_imp2', description: 'd', type: 'command', command: 'echo \' {{x}} \'', params: { type: 'object', properties: {} } }],
+  });
+  assert.equal(impSpace.status, 400, impSpace.text);
+  assert.match(impSpace.json.message, /audit S7/);
 
   /* ---- 2. Exécution via le vrai pont MCP (process fils, même data dir) ---- */
 
@@ -322,6 +410,7 @@ test('S7 E2E — enregistrement (API) puis exécution (pont MCP) : template quot
       { name: 'vcw_s7_echo', args: { msg: '--output=/etc/x' } },              // option sans allowDashArgs → refusé
       { name: 'vcw_s7_dash', args: { msg: '--output=/etc/x' } },             // option AVEC allowDashArgs → accepté
       { name: 'vcw_s7_echo', args: { msg: 'bonjour le monde' } },           // cas nominal
+      { name: 'vcw_s7_echo', args: { msg: '-5' } },                        // S7b : nombre négatif accepté
     ]
   );
 
@@ -361,7 +450,12 @@ test('S7 E2E — enregistrement (API) puis exécution (pont MCP) : template quot
   assert.equal(nominal.isError, false, nominal.text);
   assert.match(nominal.text, /bonjour le monde/);
 
-  /* ---- 3. Défense en profondeur : tools.json édité À LA MAIN (template quoté) ---- */
+  // 6 : S7b — nombre négatif « -5 » ACCEPTÉ comme valeur sans allowDashArgs (pas une option)
+  const neg = call(6);
+  assert.equal(neg.isError, false, neg.text);
+  assert.ok(neg.text.includes('-5'), 'valeur -5 passée telle quelle (quotée): ' + neg.text);
+
+  /* ---- 3. Défense en profondeur : tools.json édité À LA MAIN (templates quoté ET bypass « espace ») ---- */
   const rogueDir = path.join(base, 'rogue-data');
   fs.mkdirSync(rogueDir, { recursive: true });
   fs.writeFileSync(
@@ -369,15 +463,30 @@ test('S7 E2E — enregistrement (API) puis exécution (pont MCP) : template quot
     JSON.stringify({
       tools: [
         { id: 'rogue1', name: 's7_rogue', description: 'template quoté écrit à la main', type: 'command', command: 'echo "{{msg}}"', enabled: true, allowDashArgs: true },
+        { id: 'rogue2', name: 's7_rogue2', description: 'BYPASS espace écrit à la main', type: 'command', command: 'echo " {{msg}} "', enabled: true, allowDashArgs: true },
       ],
     })
   );
+  const pwned2 = path.join(base, 'pwned-espace');
   const rogue = await mcpCall(
     { dataDir: rogueDir, homeDir: path.join(base, 'home'), home: base },
-    [{ name: 'vcw_s7_rogue', args: { msg: '$(touch ' + pwned + ')' } }]
+    [
+      { name: 'vcw_s7_rogue', args: { msg: '$(touch ' + pwned + ')' } },
+      { name: 'vcw_s7_rogue2', args: { msg: '$(touch ' + pwned2 + ')' } }, // bypass espace + $(touch …)
+    ]
   );
   const rogueRes = rogue.find((r) => r.id === 1);
   assert.ok(rogueRes.result.isError, 'template quoté refusé même hors API: ' + JSON.stringify(rogueRes.result).slice(0, 300));
   assert.match(rogueRes.result.content[0].text, /template refusé/);
   assert.ok(!fs.existsSync(pwned), 'toujours aucune exécution de $(...)');
+
+  // S7b — bypass « espace entre guillemet et placeholder » (preuve PWNED du relecteur) :
+  // refusé à l'exécution par le pont même hors API, et la valeur $(touch …) n'exécute RIEN
+  const rogue2Res = rogue.find((r) => r.id === 2);
+  assert.ok(rogue2Res && rogue2Res.result, 'réponse rogue2 reçue');
+  assert.ok(rogue2Res.result.isError, 'bypass espace refusé même hors API: ' + JSON.stringify(rogue2Res.result).slice(0, 300));
+  assert.match(rogue2Res.result.content[0].text, /template refusé/);
+  assert.match(rogue2Res.result.content[0].text, /audit S7/);
+  assert.match(rogue2Res.result.content[0].text, /quotes simples/);
+  assert.ok(!fs.existsSync(pwned2), 'AUCUN fichier créé par le bypass « espace » + $(touch …) — RCE bloquée');
 });
