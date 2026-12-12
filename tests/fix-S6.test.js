@@ -54,6 +54,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { runContextEnv } from '../src/core/vibe-acp.js';
+import { openStateDb } from '../src/core/db.js';
+import { migrateSessionsJson } from '../src/core/store.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TOKEN = 'S'.repeat(32);
@@ -195,6 +197,10 @@ function pontEnv(t) {
     ]),
     { mode: 0o600 }
   );
+  // P2.9 : le pont travaille sur state.db — migre le fixture JSON vers la base (sessions.json est renommé)
+  const dbFix = openStateDb(dataDir);
+  migrateSessionsJson(dataDir, dbFix, { info() {}, warn() {}, error() {} });
+  dbFix.close();
   // mapping rooms → sessions (comme data/gateway.json persisté par ensureRoom)
   // (roomA partage la session s-tg : utilisée par les tests S6b avec VCW_RUN_SOURCE=gateway:telegram:roomA)
   fs.writeFileSync(
@@ -456,9 +462,10 @@ test('F6b — pont en contexte de run gateway:telegram:roomA + profil neo : prof
   const r4 = callR(responses, 4);
   assert.equal(r4.isError, false, r4.text);
   assert.match(r4.text, /Session forké/, 'fork dans le périmètre (même room) → OK');
-  const sessionsAfter = JSON.parse(fs.readFileSync(path.join(env.dataDir, 'sessions.json'), 'utf8'));
-  const arr = Array.isArray(sessionsAfter) ? sessionsAfter : sessionsAfter.sessions;
-  assert.ok(arr.some((s) => s && /fork/i.test(s.title || '')), 'le fork est bien persisté dans sessions.json');
+  const dbAfter = openStateDb(env.dataDir);
+  const forked = dbAfter.prepare("SELECT id, title FROM sessions WHERE title LIKE '%fork%'").all();
+  dbAfter.close();
+  assert.ok(forked.length >= 1, 'le fork est bien persisté dans state.db');
 
   /* vcw_skill_write : refusé depuis une source non-web (empoisonnement persistant cross-profils) */
   const r5 = callR(responses, 5);
