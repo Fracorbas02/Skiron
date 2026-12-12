@@ -70,9 +70,10 @@ test('resolveRunOptions — approvalPolicy : session > platformApprovals[source]
 test('resolveRunOptions — toolGlobs par source (validation + plafond + F4 NATIVE_READONLY_TOOLS + S6b globs dangereux filtrés)', () => {
   const settings = { v9: { platformToolsets: { telegram: ['fs_*', '*vcw_*', 'bad glob', 42, '', 'mcp__vibecodeweb-tools__*'], discord: ['*'] } } };
   const r = resolveRunOptions({ session: { gateway: 'telegram' }, settings, config: {}, soul: '' });
-  // F4 + S6b — plus de '*vcw_*' (ni forcé ni émis tel quel : glob « namespace entier » filtré par
-  // isUnsafeToolGlob) ; seuls les globs valides du toolset + les NATIVE_READONLY_TOOLS explicites
-  assert.deepEqual(r.toolGlobs, ['fs_*', 'mcp__vibecodeweb-tools__*', ...NATIVE_READONLY_TOOLS]);
+  // F4 + S6b + fix-globs — plus de '*vcw_*' ni de 'mcp__vibecodeweb-tools__*' (ni forcé ni émis tel
+  // quel : glob « namespace entier » filtré par isUnsafeToolGlob, y compris préfixé mcp__) ; seuls les
+  // globs valides du toolset + les NATIVE_READONLY_TOOLS explicites
+  assert.deepEqual(r.toolGlobs, ['fs_*', ...NATIVE_READONLY_TOOLS]);
   assert.equal(r.toolsetFailClosed, false);
   assert.deepEqual(resolveRunOptions({ session: {}, settings, config: {}, soul: '' }).toolGlobs, []);
   // S6b — '*' explicite est un glob dangereux : filtré ; le toolset discord ne contient plus aucun
