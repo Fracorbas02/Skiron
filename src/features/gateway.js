@@ -125,6 +125,25 @@
  *     figé) : la policy est résolue au run (resolveRunOptions : platformApprovals[gateway] > défaut).
  *   - S1d — TOCTOU commandes : handleCommand re-vérifie gateDeniesAtDrain juste avant CHAQUE reply()
  *     → révocation/allowlist entre le check initial et l'envoi = aucune réponse envoyée (audité).
+ *
+ * Correctif F11 (audit §5, B3+B4+B11) :
+ *   - (a) curseur PAR SALON pour Discord (lastMessageId) et Slack (lastTs) : stocké par chat dans
+ *     gateway.json (chats[roomId].cursor), jamais global — un salon ne fait plus avancer le curseur
+ *     des autres (B3). Les rooms non encore mappées ont une entrée « tombstone » { cursor }.
+ *   - (b) garde de réentrance sur pollOnce : si un poll est en cours, le suivant est sauté (B4).
+ *   - (c) première activation d'une plateforme (toggle on, ou boot avec enabled déjà true) : snapshot
+ *     des curseurs à « maintenant » (dernier message de chaque salon) — l'historique des 100/200
+ *     derniers messages n'est PAS traité comme nouveau (B11).
+ *   - (d) WhatsApp : dédup par message.id (data/gateway-seen.json, purge 48 h) + réponse 200
+ *     IMMÉDIATE au webhook, le traitement (PJ, runs) étant async (B11).
+ *   - (e) réponses longues DÉCOUPÉES en plusieurs messages (Telegram 4096, Discord 2000, Slack
+ *     4000, WhatsApp 4096) au lieu d'être tronquées silencieusement (B11).
+ *   - (f) indicateur « écrit… » renvoyé toutes les 4 s pendant le run (B11).
+ * Correctif F9 (audit §5, B6) : lastRunAssistantText ne considère que les entrées DU RUN qui vient de
+ *   finir (run_id posé au startRun et porté par les entrées en base ; repli afterSeq) ; aucun texte →
+ *   message neutre « run terminé sans réponse » au lieu de la réponse précédente.
+ * Correctif F12 (audit §5, B5) : session gateway avec profil actif → workdir = profiles/<p>/context
+ *   (même logique que POST /api/sessions) pour que la mémoire du profil soit injectée.
  */
 
 import fs from 'node:fs';
@@ -134,7 +153,8 @@ import https from 'node:https';
 import net from 'node:net';
 import crypto, { randomUUID } from 'node:crypto';
 import { isBlockedIp, safeLookup } from '../core/netguard.js'; // CWE-918 — même denylist que le pont MCP
-import { HttpError, RE_ID, wrap, auditCall, sendJson, dataDir } from './mcp.js';
+import { openStateDb } from '../core/db.js'; // F9 — lecture du run_id des entrées (state.db, WAL : 2e connexion OK)
+import { HttpError, RE_ID, wrap, auditCall, sendJson, dataDir, validateWorkdir } from './mcp.js';
 import { entryText, entryRole } from '../core/search.js';
 import { saveSessionMeta } from '../core/store.js'; // P2.2c — helper meta-only partagé (store.js n'importe pas gateway, aucun cycle)
 import {
@@ -177,6 +197,9 @@ const MAX_QUEUE_PER_ROOM = 5; // M8 — plafond de la file par room (au-delà, l
 const MIN_RUN_INTERVAL_MS = 3_000; // M8 — délai minimum entre deux runs d'une même room
 const WA_WEBHOOK_RL_WINDOW_MS = 60_000; // M8 — fenêtre du rate-limit webhook WhatsApp par IP
 const WA_WEBHOOK_RL_MAX = 30; // M8 — 30 requêtes/min/IP sur le webhook WhatsApp → 429 au-delà
+const TYPING_INTERVAL_MS = 4_000; // F11(f) — « écrit… » renvoyé toutes les 4 s pendant le run
+const SEEN_TTL_MS = 48 * 3600 * 1000; // F11(d) — purge des message.id WhatsApp vus (48 h)
+const MAX_SEND_TEXT = 100_000; // F11(e) — plafond dur d'un envoi (au-delà → 400) ; sinon découpé en plusieurs messages
 
 /* ================= B2 §48.2 — export sendToPlatform (importé en lecture seule par B3) ================= */
 
@@ -216,7 +239,13 @@ export async function sendToPlatform(ctx, platform, chatId, text, opts = {}) {
   if (!pf.validateRoomId(roomId)) throw new HttpError(400, 'bad_request', `chatId invalide pour ${pf.key}`);
   const t = String(text ?? '');
   const maxLen = Number.isInteger(opts.maxLen) && opts.maxLen > 0 ? opts.maxLen : pf.textMax;
-  if (!t.trim() || t.length > maxLen) throw new HttpError(400, 'bad_request', `text requis (1..${maxLen} car.)`);
+  if (!t.trim() || t.length > MAX_SEND_TEXT) throw new HttpError(400, 'bad_request', `text requis (1..${MAX_SEND_TEXT} car.)`);
+  // F11(e) — maxLen EXPLICITE (opts.maxLen) = plafond strict → 400 au-delà (contrat) ; sinon un
+  // texte long est DÉCOUPÉ en plusieurs messages de pf.textMax (via sendText dans deliverySend),
+  // jamais tronqué silencieusement
+  if (Number.isInteger(opts.maxLen) && opts.maxLen > 0 && t.length > maxLen) {
+    throw new HttpError(400, 'bad_request', `text requis (1..${maxLen} car.)`);
+  }
   try {
     // S1d — re-check du gate de livraison avant tout sendReply (voir rt.deliverySend dans register) :
     // si le gate refuse (room hors allowlist H2, chat non approuvé avec pairing actif, user hors
@@ -243,7 +272,9 @@ export async function sendToPlatform(ctx, platform, chatId, text, opts = {}) {
 /* ================= Persistance data/gateway.json (0600, atomique) ================= */
 
 function defaultState() {
-  return { enabled: false, lastUpdateId: null, lastMessageId: null, lastTs: null, chats: {} };
+  // F11(c) — initialized : true quand les curseurs ont été « snapshottés à maintenant » (première
+  // activation) ; tant que false, le premier poll fait le snapshot et ne traite aucun historique
+  return { enabled: false, initialized: false, lastUpdateId: null, lastMessageId: null, lastTs: null, chats: {} };
 }
 
 const PLATFORM_KEYS = ['telegram', 'discord', 'slack', 'whatsapp'];
@@ -261,9 +292,13 @@ function createGatewayStore(ctx) {
           if (p && typeof p === 'object') {
             data[key] = {
               enabled: Boolean(p.enabled),
+              initialized: Boolean(p.initialized),
               lastUpdateId: Number.isInteger(p.lastUpdateId) ? p.lastUpdateId : null,
               lastMessageId: typeof p.lastMessageId === 'string' && /^\d+$/.test(p.lastMessageId) ? p.lastMessageId : null,
               lastTs: typeof p.lastTs === 'string' && /^[\d.]+$/.test(p.lastTs) ? p.lastTs : null,
+              // chats = { "<roomId>": { sessionId?, title?, createdAt?, profile?, isPrivate?, cursor? } }
+              // F11(a) — chats[roomId].cursor = curseur PAR SALON (Discord lastMessageId / Slack lastTs) ;
+              // une room pas encore mappée n'a qu'une entrée « tombstone » { cursor }
               chats: p.chats && typeof p.chats === 'object' && !Array.isArray(p.chats) ? p.chats : {},
             };
           }
@@ -291,6 +326,50 @@ function createGatewayStore(ctx) {
 
   load();
   return { file, data, persist };
+}
+
+/* ================= F11(d) — data/gateway-seen.json : id de messages déjà traités (dédup webhook
+ * WhatsApp par message.id), purge 48 h, 0600 atomique. Clé = "<platform>:<msg_id>" → iso. ================ */
+
+function createSeenStore(ctx) {
+  const file = path.join(dataDir(ctx), 'gateway-seen.json');
+  let seen = {};
+  const purge = (nowMs) => {
+    for (const [k, iso] of Object.entries(seen)) {
+      const t = Date.parse(iso);
+      if (!Number.isFinite(t) || nowMs - t > SEEN_TTL_MS) delete seen[k];
+    }
+  };
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (raw && raw.seen && typeof raw.seen === 'object' && !Array.isArray(raw.seen)) seen = raw.seen;
+    try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
+  } catch {
+    seen = {};
+  }
+  purge(Date.now()); // purge au chargement
+  function persist() {
+    try { fs.mkdirSync(path.dirname(file), { recursive: true }); } catch { /* ignore */ }
+    const tmp = `${file}.tmp-${randomUUID()}`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify({ seen }, null, 2), { mode: 0o600 });
+      fs.chmodSync(tmp, 0o600);
+      fs.renameSync(tmp, file);
+      try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
+    } catch {
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    }
+  }
+  return {
+    file,
+    has: (k) => Object.prototype.hasOwnProperty.call(seen, k),
+    mark(k) {
+      seen[k] = new Date().toISOString();
+      purge(Date.now()); // purge lazy à chaque marquage (48 h)
+    },
+    persist,
+    size: () => Object.keys(seen).length,
+  };
 }
 
 /* ================= Client HTTP générique (node:http/https, AUCUN fetch, secrets jamais loggués) ================= */
@@ -438,27 +517,92 @@ function effectiveDefaults(ctx) {
   };
 }
 
-// Dernière réponse assistant d'une session (texte non vide).
-// P2.10 — lecture du transcript VIA LE STORE : listSessions() ne renvoie plus les entries et
-// l'objet session passé au hook onRunFinished peut être meta-only → lecture partielle bornée
-// (lastEntries) d'abord, repli sur le transcript complet (getEntries) si rien trouvé.
-function lastAssistantText(store, sessionId, maxLen) {
+/* F9 (B6) — dernière réponse assistant DU RUN qui vient de finir.
+ * Priorité : les entrées taguées run_id = runId EN BASE (state.db, lu en 2e connexion WAL) —
+ * robuste aux upserts (un entry_id réutilisé écrase l'ancienne entrée sans changer le run_id).
+ * Repli (pas de state.db / runId inconnu) : entrées d'index >= afterSeq (nombre d'entrées avant le
+ * run), puis lastEntries(200), puis tout le transcript (comportement historique hors gateway).
+ * P2.10 — lecture via le store (getEntries/lastEntries) quand pas de db directe.
+ * Quand runId est connu et la base répond, on ne retombe JAMAIS sur les autres runs : aucun texte
+ * assistant dans CE run → '' (l'appelant enverra le message neutre « run terminé sans réponse »). */
+let cachedStateDb; // undefined = pas encore tenté ; null = indisponible ; handle = ouvert
+function stateDbHandle(ctx) {
+  if (cachedStateDb !== undefined) return cachedStateDb;
+  try {
+    const dir = dataDir(ctx);
+    if (!fs.existsSync(path.join(dir, 'state.db'))) { cachedStateDb = null; return null; }
+    cachedStateDb = openStateDb(dir);
+    return cachedStateDb;
+  } catch {
+    cachedStateDb = null;
+    return null;
+  }
+}
+
+export function lastRunAssistantText(ctx, store, sessionId, runId, afterSeq = 0) {
   if (!store || sessionId == null) return '';
   const scan = (entries) => {
     for (let i = entries.length - 1; i >= 0; i--) {
       const e = entries[i];
       if (entryRole(e) === 'assistant') {
         const t = entryText(e);
-        if (t && t.trim()) return t.slice(0, maxLen);
+        if (t && t.trim()) return t;
       }
     }
     return '';
   };
+  // 1) entrées DU run par run_id en base (source de vérité)
+  if (runId) {
+    const db = stateDbHandle(ctx);
+    if (db) {
+      try {
+        const rows = db
+          .prepare('SELECT data FROM entries WHERE session_id = ? AND run_id = ? ORDER BY seq')
+          .all(String(sessionId), String(runId));
+        const parsed = [];
+        for (const r of rows) {
+          try { parsed.push(JSON.parse(r.data)); } catch { /* ignore */ }
+        }
+        return scan(parsed); // '' si aucun texte assistant DANS CE RUN — pas de repli hors run
+      } catch { /* repli ci-dessous */ }
+    }
+  }
+  // 2) repli : entrées d'index >= afterSeq (nombre d'entrées avant le run)
+  const n = Number.isInteger(afterSeq) && afterSeq > 0 ? afterSeq : 0;
+  if (n > 0 && typeof store.getEntries === 'function') {
+    return scan(store.getEntries(sessionId).slice(n));
+  }
   if (typeof store.lastEntries === 'function') {
     const t = scan(store.lastEntries(sessionId, 200));
     if (t) return t;
   }
   return scan(typeof store.getEntries === 'function' ? store.getEntries(sessionId) : []);
+}
+
+/* F11(e) — découpe un texte long en plusieurs messages (limite de la plateforme) au lieu de le
+ * tronquer silencieusement : coupure préférée sur un saut de ligne, puis un espace, sinon dure. */
+function splitText(text, maxLen) {
+  const t = String(text ?? '');
+  const max = Number.isInteger(maxLen) && maxLen > 0 ? maxLen : 4000;
+  if (!t) return [];
+  if (t.length <= max) return [t];
+  const out = [];
+  let rest = t;
+  while (rest.length > max) {
+    let cut = rest.lastIndexOf('\n', max);
+    if (cut < Math.floor(max / 2)) cut = rest.lastIndexOf(' ', max);
+    if (cut < Math.floor(max / 2)) cut = max; // coupure dure
+    out.push(rest.slice(0, cut));
+    rest = rest.slice(cut).replace(/^[\r\n ]+/, '');
+  }
+  if (rest) out.push(rest);
+  return out;
+}
+
+// F11(e) — envoi d'un texte vers une room, DÉCOUPÉ en plusieurs messages si > pf.textMax
+async function sendText(pf, roomId, text) {
+  const chunks = splitText(text, pf.textMax);
+  for (const chunk of chunks) await pf.sendReply(roomId, chunk);
 }
 
 // P2.10/P2.2c — persiste les métadonnées d'une session SANS resynchroniser les entries :
@@ -523,6 +667,23 @@ export function register(ctx) {
 
   const platforms = {};
 
+  /* F11(a)/B3 — curseur PAR SALON, persisté dans gateway.json (chats[roomId].cursor) : Discord
+   * (lastMessageId snowflake) et Slack (lastTs) ne partagent PLUS de curseur global. Une room pas
+   * encore mappée (pas de sessionId) a une entrée « tombstone » { cursor } — filtrée hors de
+   * GET /chats (qui ne liste que les rooms mappées) et préservée par ensureRoom / DELETE. */
+  function roomCursor(pfKey, roomId) {
+    const c = store.data[pfKey] && store.data[pfKey].chats && store.data[pfKey].chats[roomId];
+    return c && c.cursor != null ? String(c.cursor) : null;
+  }
+  function setRoomCursor(pfKey, roomId, cursor) {
+    const chats = store.data[pfKey].chats;
+    if (!chats[roomId] || typeof chats[roomId] !== 'object' || Array.isArray(chats[roomId])) chats[roomId] = {};
+    chats[roomId].cursor = String(cursor);
+  }
+  function mappedChats(pfKey) {
+    return Object.values(store.data[pfKey].chats).filter((m) => m && m.sessionId);
+  }
+
   // --- Telegram ---
   platforms.telegram = (() => {
     const key = 'telegram';
@@ -542,14 +703,39 @@ export function register(ctx) {
       if (!filePath) throw new Error('getFile sans file_path');
       return httpBuffer(`${base}/file/bot${token}/${filePath}`);
     }
+    // F11(c) — snapshot à la première activation : lastUpdateId = max des update_id EN ATTENTE à ce
+    // moment (l'historique n'est PAS traité comme nouveau), initialized = true. Fail-open : en cas
+    // d'erreur réseau on marque quand même initialized (comportement historique au poll suivant).
+    async function snapshotTelegram() {
+      try {
+        const r = await call('getUpdates', { query: { timeout: '0', allowed_updates: 'message' } });
+        if (r.json && r.json.ok === true) {
+          const updates = Array.isArray(r.json.result) ? r.json.result : [];
+          let max = state().lastUpdateId;
+          for (const u of updates) {
+            const id = Number(u && u.update_id);
+            if (Number.isInteger(id) && (max === null || id > max)) max = id;
+          }
+          state().lastUpdateId = max;
+        }
+      } catch (e) {
+        logger.warn('gateway telegram: snapshot initial du curseur impossible:', String((e && e.message) || e).slice(0, 120));
+      }
+      state().initialized = true;
+      store.persist();
+    }
     return {
       key,
       configured,
       textMax: TG_TEXT_MAX,
       validateRoomId: (id) => RE_TG_CHAT_ID.test(id),
       cursor: () => state().lastUpdateId,
-      status: () => ({ configured, enabled: state().enabled, polling: configured && state().enabled, chats: Object.keys(state().chats).length, lastUpdateId: state().lastUpdateId }),
+      status: () => ({ configured, enabled: state().enabled, polling: configured && state().enabled, chats: mappedChats(key).length, lastUpdateId: state().lastUpdateId }),
+      snapshot: () => snapshotTelegram(),
       async pollOnce(onIncoming) {
+        // F11(c) — plateforme jamais initialisée (boot avec enabled déjà true) : ce poll fait le
+        // snapshot à « maintenant » et ne traite AUCUN update (pas de runs sur l'historique)
+        if (!state().initialized) { await snapshotTelegram(); return; }
         const last = state().lastUpdateId;
         const r = await call('getUpdates', { query: { timeout: '0', allowed_updates: 'message', ...(last === null ? {} : { offset: String(last + 1) }) } });
         if (!r.json || r.json.ok !== true) {
@@ -667,7 +853,26 @@ export function register(ctx) {
       textMax: DC_TEXT_MAX,
       validateRoomId: (id) => RE_DC_ROOM_ID.test(id),
       cursor: () => state().lastMessageId,
-      status: () => ({ configured, enabled: state().enabled, polling: configured && state().enabled, chats: Object.keys(state().chats).length, lastMessageId: state().lastMessageId }),
+      status: () => ({ configured, enabled: state().enabled, polling: configured && state().enabled, chats: mappedChats(key).length, lastMessageId: state().lastMessageId }),
+      // F11(c) — snapshot à la première activation : curseur de CHAQUE salon = dernier message
+      // présent à ce moment ; l'historique des 100 derniers messages n'est PAS traité comme nouveau
+      async snapshot() {
+        const channels = await discoverChannels();
+        for (const ch of channels) {
+          try {
+            const r = await get(`/channels/${ch.id}/messages?limit=100`);
+            const msgs = Array.isArray(r.json) ? r.json : [];
+            let max = null;
+            for (const m of msgs) {
+              const id = m && m.id ? String(m.id) : null;
+              if (id && /^\d+$/.test(id) && (max === null || BigInt(id) > BigInt(max))) max = id;
+            }
+            if (max) setRoomCursor(key, ch.id, max);
+          } catch { /* best-effort */ }
+        }
+        state().initialized = true;
+        store.persist();
+      },
       async pollOnce(onIncoming) {
         try {
           if (!botId) {
@@ -678,7 +883,9 @@ export function register(ctx) {
         const channels = await discoverChannels();
         let changed = false;
         for (const ch of channels) {
-          const after = state().lastMessageId;
+          // F11(a)/B3 — curseur PAR SALON (chats[ch.id].cursor), pas le global : chaque salon repart
+          // de SON dernier message, aucun message d'un autre salon n'est sauté
+          const after = roomCursor(key, ch.id);
           let msgs;
           try {
             const r = await get(`/channels/${ch.id}/messages?limit=100${after ? `&after=${after}` : ''}`);
@@ -690,10 +897,12 @@ export function register(ctx) {
           for (const m of msgs.slice().reverse()) { // ascending (snowflake)
             const id = m && m.id ? String(m.id) : null;
             if (!id || !/^\d+$/.test(id)) continue;
-            if (state().lastMessageId === null || BigInt(id) > BigInt(state().lastMessageId)) {
-              state().lastMessageId = id;
+            if (after === null || BigInt(id) > BigInt(after)) {
+              setRoomCursor(key, ch.id, id); // curseur du salon
               changed = true;
             }
+            // champ global lastMessageId conservé pour le status (observabilité uniquement)
+            if (state().lastMessageId === null || BigInt(id) > BigInt(state().lastMessageId)) state().lastMessageId = id;
             const author = m.author || {};
             if (author.bot || (botId && author.id === botId)) continue; // ignore tous les bots
             // §29 — pièces jointes Discord (m.attachments[].url, limite CDN)
@@ -765,7 +974,26 @@ export function register(ctx) {
       textMax: 4000,
       validateRoomId: (id) => /^[A-Za-z0-9]{1,24}$/.test(id), // ids Slack C…/G…/D…
       cursor: () => state().lastTs,
-      status: () => ({ configured, enabled: state().enabled, polling: configured && state().enabled, chats: Object.keys(state().chats).length, lastTs: state().lastTs }),
+      status: () => ({ configured, enabled: state().enabled, polling: configured && state().enabled, chats: mappedChats(key).length, lastTs: state().lastTs }),
+      // F11(c) — snapshot à la première activation : curseur de CHAQUE salon = dernier ts présent
+      // à ce moment ; l'historique des 200 derniers messages n'est PAS traité comme nouveau
+      async snapshot() {
+        const channels = await discoverChannels();
+        for (const ch of channels) {
+          try {
+            const r = await get(`/conversations.history?channel=${encodeURIComponent(ch.id)}&limit=200`);
+            const msgs = r.json && Array.isArray(r.json.messages) ? r.json.messages : [];
+            let max = null;
+            for (const m of msgs) {
+              const ts = m && m.ts ? String(m.ts) : null;
+              if (ts && (max === null || ts > max)) max = ts;
+            }
+            if (max) setRoomCursor(key, ch.id, max);
+          } catch { /* best-effort */ }
+        }
+        state().initialized = true;
+        store.persist();
+      },
       async pollOnce(onIncoming) {
         try {
           if (!botUserId) {
@@ -776,7 +1004,8 @@ export function register(ctx) {
         const channels = await discoverChannels();
         let changed = false;
         for (const ch of channels) {
-          const oldest = state().lastTs;
+          // F11(a)/B3 — curseur PAR SALON (chats[ch.id].cursor = lastTs du salon), pas le global
+          const oldest = roomCursor(key, ch.id);
           let msgs = [];
           try {
             const r = await get(`/conversations.history?channel=${encodeURIComponent(ch.id)}&limit=200${oldest ? `&oldest=${oldest}` : ''}`);
@@ -789,10 +1018,12 @@ export function register(ctx) {
             const ts = m && m.ts ? String(m.ts) : null;
             if (!ts) continue;
             // ts Slack "1234567890.123456" : comparaison lexicographique sûre (partie entière de même longueur)
-            if (state().lastTs === null || ts > state().lastTs) {
-              state().lastTs = ts;
+            if (oldest === null || ts > oldest) {
+              setRoomCursor(key, ch.id, ts); // curseur du salon
               changed = true;
             }
+            // champ global lastTs conservé pour le status (observabilité uniquement)
+            if (state().lastTs === null || ts > state().lastTs) state().lastTs = ts;
             if (m.bot_id || m.subtype === 'bot_message') continue; // ignore tous les bots
             if (botUserId && m.user === botUserId) continue;
             const text = String(typeof m.text === 'string' ? m.text : '')
@@ -845,8 +1076,13 @@ export function register(ctx) {
       textMax: 4096,
       validateRoomId: (id) => RE_WA_ROOM.test(id), // wa_id, ou JID de groupe « …@g.us » (N5)
       cursor: () => null,
-      status: () => ({ configured, enabled: state().enabled, polling: false, webhook: configured, chats: Object.keys(state().chats).length }),
+      status: () => ({ configured, enabled: state().enabled, polling: false, webhook: configured, chats: mappedChats(key).length }),
       async pollOnce() { /* WhatsApp ne se poll pas : messages entrants = webhook */ },
+      // F11(c) — pas de polling webhook : rien à snapshoter, on marque juste la plateforme initialisée
+      async snapshot() {
+        state().initialized = true;
+        store.persist();
+      },
       async sendReply(roomId, text) {
         const r = await httpJson(`${base}/${encodeURIComponent(phoneNumberId)}/messages`, {
           method: 'POST',
@@ -855,10 +1091,12 @@ export function register(ctx) {
         });
         if (r.status < 200 || r.status >= 300) logger.warn('gateway whatsapp: envoi message a échoué (status HTTP', r.status + ')');
       },
-      // Traite un payload webhook Meta (body déjà parsé) → onIncoming pour chaque message texte
-      async handleWebhookPayload(payload, onIncoming) {
+      // F11(d) — extraction SYNCHRONE des messages d'un payload webhook Meta (SANS traitement) :
+      // le handler webhook marque les message.id vus (dédup) puis répond 200 immédiatement ;
+      // c'est l'extraction qui décide quels messages sont nouveaux (msgId déjà vu → ignoré).
+      extractWebhookMessages(payload) {
+        const out = [];
         const entries = payload && Array.isArray(payload.entry) ? payload.entry : [];
-        let n = 0;
         for (const entry of entries) {
           const changes = entry && Array.isArray(entry.changes) ? entry.changes : [];
           for (const ch of changes) {
@@ -897,16 +1135,28 @@ export function register(ctx) {
                 text = cap;
               }
               if (!text && attachments.length === 0) continue;
-              n++;
               // B2 §48.2 + N5 — WhatsApp : chat privé (DM) par défaut, MAIS un roomId en
               // « …@g.us » est un GROUPE → isPrivate=false (sinon un groupe serait traité comme
               // un DM : avec dmOnly il ne serait pas refusé silencieusement, et la migration ne
               // l'auto-approuverait jamais — defaultIsPrivateChat refuse déjà tout id avec « @ »).
               // userId = wa_id (ou le JID de groupe).
               const isPrivate = !String(roomId).includes('@g.us');
-              await onIncoming({ roomId, text: text.slice(0, MAX_IN_TEXT), label: nameOf(roomId), attachments, isPrivate, userId: roomId });
+              out.push({
+                msgId: m.id != null ? String(m.id) : null, // F11(d) — id du message (dédup)
+                inc: { roomId, text: text.slice(0, MAX_IN_TEXT), label: nameOf(roomId), attachments, isPrivate, userId: roomId },
+              });
             }
           }
+        }
+        return out;
+      },
+      // Traite un payload webhook Meta (body déjà parsé) → onIncoming pour chaque message texte
+      async handleWebhookPayload(payload, onIncoming) {
+        const list = extractWebhookMessages(payload);
+        let n = 0;
+        for (const { inc } of list) {
+          await onIncoming(inc);
+          n++;
         }
         return n;
       },
@@ -926,6 +1176,46 @@ export function register(ctx) {
   const lastRunAt = new Map(); // M8 — `${pf}:${roomId}` -> ts du dernier startRun (rate-limit par room)
   const pendingDrain = new Map(); // M8 — `${pf}:${roomId}` -> timer de drain différé (rate-limit par room)
   const runMsgAt = new Map(); // S1c — `${pf}:${roomId}` -> { text, userId, isPrivate } du run EN COURS (posé au startRun) pour re-vérifier le gate AVANT d'envoyer la réponse
+  // F9 (B6) — runScope : sessionId -> { runId, seqBefore } posé au startRun (les entrées du run
+  // portent run_id en base ; seqBefore = nb d'entrées avant le run, repli si pas de db)
+  const runScope = new Map();
+  // F11(f) — typing périodique : `${pf}:${roomId}` -> intervalle « écrit… » (toutes les 4 s)
+  const typingTimers = new Map();
+  function stopTyping(qk) {
+    const t = typingTimers.get(qk);
+    if (t) { clearInterval(t); typingTimers.delete(qk); }
+  }
+  function startTyping(pf, roomId) {
+    if (typeof pf.sendTyping !== 'function') return; // Slack n'a pas d'indicateur de frappe
+    const qk = `${pf.key}:${roomId}`;
+    stopTyping(qk);
+    const t = setInterval(() => { pf.sendTyping(roomId).catch(() => {}); }, TYPING_INTERVAL_MS);
+    if (typeof t.unref === 'function') t.unref();
+    typingTimers.set(qk, t);
+  }
+  // F11(d) — id de messages webhook déjà traités (dédup WhatsApp par message.id, purge 48 h)
+  const waSeen = createSeenStore(ctx);
+
+  // F11(b)/B4 — garde de réentrance sur pollOnce : si un poll est EN COURS, le suivant est SAUTÉ
+  // (un poll lent — PJ, runs — ne doit pas faire traiter les mêmes messages deux fois)
+  for (const pf of Object.values(platforms)) {
+    const orig = pf.pollOnce.bind(pf);
+    let busy = false;
+    pf.pollOnce = (onIncoming) => {
+      if (busy) return Promise.resolve(false);
+      busy = true;
+      return Promise.resolve()
+        .then(() => orig(onIncoming))
+        .then(() => true)
+        .finally(() => { busy = false; });
+    };
+  }
+  // F11(c) — boot avec une plateforme déjà active mais jamais initialisée → snapshot à « maintenant »
+  for (const pf of Object.values(platforms)) {
+    if (pf.configured && store.data[pf.key].enabled && !store.data[pf.key].initialized) {
+      Promise.resolve(pf.snapshot()).catch(() => {});
+    }
+  }
 
   /* ---------- H2 — allowlist des expéditeurs : VIBECODEWEB_GATEWAY_ALLOWED_CHATS ---------- */
   // CSV "platform:roomId,..." (ex. "telegram:-1001234,discord:123456789"). Non vide : seules ces rooms
@@ -1015,7 +1305,8 @@ export function register(ctx) {
       logger.warn(`gateway ${pf.key}: livraison vers la room ${roomId} REFUSÉE par le gate (${why}) — aucun envoi (delivery-gate)`);
       return Promise.resolve(false);
     }
-    return pf.sendReply(roomId, text).then(() => true).catch(() => false);
+    // F11(e) — réponse longue DÉCOUPÉE en plusieurs messages (pf.textMax) au lieu de tronquer
+    return sendText(pf, roomId, text).then(() => true).catch(() => false);
   }
 
   function roomForSession(sessionId) {
@@ -1049,10 +1340,23 @@ export function register(ctx) {
     const eff = effectiveDefaults(ctx);
     const now = new Date().toISOString();
     const title = `${pf.key}: ${String(label || roomId).slice(0, 180)}`;
+    // F12 (B5) — profil actif → workdir = profiles/<p>/context (même logique que POST /api/sessions :
+    // la mémoire du profil MEMORY.md/USER.md/SESSIONS.md n'est injectée que via le workdir)
+    let workdir = ctx.config.homeDir;
+    if (profile) {
+      const ctxDir = path.join(ctx.config.homeDir, 'profiles', profile, 'context');
+      try {
+        fs.mkdirSync(ctxDir, { recursive: true });
+        workdir = validateWorkdir(ctx, ctxDir); // realpath + allowedDirs
+      } catch (e) {
+        logger.warn(`gateway ${pf.key}: workdir du profil « ${profile} » indisponible (${String((e && e.message) || e).slice(0, 80)}) — repli sur homeDir`);
+        workdir = ctx.config.homeDir;
+      }
+    }
     const session = {
       id: randomUUID(),
       title,
-      workdir: ctx.config.homeDir,
+      workdir,
       model: eff.defaultModel,
       agent: profile || eff.defaultAgent || '',
       profile: profile || eff.defaultProfile || null,
@@ -1079,6 +1383,8 @@ export function register(ctx) {
       sessionId: session.id,
       title,
       createdAt: now,
+      // F11(a) — préserve le curseur par salon éventuellement déjà posé (tombstone { cursor })
+      ...(existing && existing.cursor !== undefined ? { cursor: existing.cursor } : {}),
       ...(profile ? { profile } : {}),
       ...(isPrivate !== undefined ? { isPrivate: Boolean(isPrivate) } : {}),
     };
@@ -1141,22 +1447,42 @@ export function register(ctx) {
         return;
       }
       const msg = q.shift();
-      const text = String((msg && msg.text) || '');
+      let text = String((msg && msg.text) || '');
       if (q.length) queues.set(k, q);
       else queues.delete(k);
+      // F11(d) — PJ différées (webhook WhatsApp, réponse 200 déjà partie) : téléchargées ICI, au
+      // drain, juste avant le run ; le texte du run reçoit les tags « [pièce jointe: <nom>] »
+      if (msg && Array.isArray(msg.attachments) && msg.attachments.length) {
+        const tags = await downloadAttachments(pf, roomId, session, msg.attachments);
+        msg.attachments = null;
+        if (tags.length) text = (text ? text + '\n' : '') + tags.join(' ');
+      }
+      if (!text.trim()) {
+        logger.warn(`gateway ${pf.key}: message sans texte ni pièce jointe de la room ${roomId} ignoré — aucun run`);
+        return;
+      }
       lastRunAt.set(k, Date.now());
       // S1c — mémo du message du run lancé : le re-check du gate AVANT sendReply (onRunFinished)
       // portera sur ce userId/isPrivate (TOCTOU révocation mid-run)
       runMsgAt.set(k, msg);
+      // F9 (B6) — périmètre du run : nombre d'entrées de la session AVANT ce run (seqBefore) ;
+      // le runId retourné par startRun sera porté par les entrées du run (colonne run_id)
+      const seqBefore = typeof ctx.store.countEntries === 'function'
+        ? ctx.store.countEntries(session.id)
+        : (typeof ctx.store.getEntries === 'function' ? ctx.store.getEntries(session.id).length : 0);
       try {
-        await ctx.vibe.startRun(session, text, { ip: pf.key, gateway: pf.key });
+        const runId = await ctx.vibe.startRun(session, text, { ip: pf.key, gateway: pf.key });
+        runScope.set(session.id, { runId: runId != null ? String(runId) : null, seqBefore });
+        startTyping(pf, roomId); // F11(f) — « écrit… » toutes les 4 s pendant le run
         auditCall(ctx, pf.key, 'gateway.message', roomId, `len:${text.length}`); // jamais le contenu
       } catch (err) {
         if (err && err.code === 'conflict') {
           if (runMsgAt.get(k) === msg) runMsgAt.delete(k); // ce message n'a pas lancé de run
+          runScope.delete(session.id); // pas de run lancé pour ce message
           queues.set(k, [msg, ...q]);
           return;
         }
+        runScope.delete(session.id);
         throw err;
       }
     } finally {
@@ -1178,7 +1504,7 @@ export function register(ctx) {
         dropQueueAfterGateRecheck(pf, roomId, 'after-gate-recheck');
         return Promise.resolve();
       }
-      return pf.sendReply(roomId, t).catch(() => {});
+      return sendText(pf, roomId, t).catch(() => {}); // F11(e) — découpé si > textMax
     };
     switch (cmd) {
       case '/start':
@@ -1301,7 +1627,28 @@ export function register(ctx) {
     auditCall(ctx, pf.key, 'gateway.command', `${pf.key}:${roomId}`, cmd.slice(0, 20)); // jamais le texte
   }
 
-  async function handleIncoming(pf, inc) {
+  // §29 — télécharge les pièces jointes d'un message, les écrit dans le workdir de la session et
+  // retourne les tags « [pièce jointe: <nom>] » à ajouter au texte du run
+  async function downloadAttachments(pf, roomId, session, atts) {
+    const tags = [];
+    for (const att of atts) {
+      try {
+        const dl = await att.download();
+        if (!dl || !dl.buf || !dl.buf.length || dl.buf.length > 20_000_000) continue;
+        const rel = writeAttachmentToSession(session, att.name, dl.buf);
+        tags.push(`[pièce jointe: ${rel}]`);
+        auditCall(ctx, pf.key, 'gateway.attachment', `${pf.key}:${roomId}`, rel); // nom de fichier seulement
+      } catch (e) {
+        logger.warn(`gateway ${pf.key}: pièce jointe ignorée:`, String((e && e.message) || e).slice(0, 100));
+      }
+    }
+    return tags;
+  }
+
+  // opts.preDrainOnly / opts.deferAttachments (F11d, webhook WhatsApp uniquement) : enfile le message
+  // SANS lancer le drain et SANS télécharger les PJ (elles le seront au drain) → la réponse 200 du
+  // webhook part immédiatement, sans attendre les téléchargements ni le run
+  async function handleIncoming(pf, inc, opts = {}) {
     if (!pf.validateRoomId(inc.roomId)) return;
     // H2 — allowlist des expéditeurs : room hors liste → ignorée (warn sans contenu ; pas de ensureRoom,
     // pas de run, pas de réponse, et les commandes bot ne sont pas traitées non plus)
@@ -1385,29 +1732,23 @@ export function register(ctx) {
     // §29 — pièces jointes : téléchargées puis écrites dans le workdir de la session,
     // le run reçoit « [pièce jointe: <nom>] » en plus de la légende
     const atts = Array.isArray(inc.attachments) ? inc.attachments.slice(0, 4) : [];
-    if (atts.length) {
+    let deferredAtts = null;
+    if (atts.length && opts.deferAttachments) {
+      // F11(d) — webhook : PJ différées au drain (APRÈS la réponse 200, jamais bloquantes)
+      deferredAtts = atts;
+    } else if (atts.length) {
       const mapping = store.data[pf.key].chats[inc.roomId];
       const session = mapping && ctx.store.getSession(mapping.sessionId);
       if (session) {
-        const tags = [];
-        for (const att of atts) {
-          try {
-            const dl = await att.download();
-            if (!dl || !dl.buf || !dl.buf.length || dl.buf.length > 20_000_000) continue;
-            const rel = writeAttachmentToSession(session, att.name, dl.buf);
-            tags.push(`[pièce jointe: ${rel}]`);
-            auditCall(ctx, pf.key, 'gateway.attachment', `${pf.key}:${inc.roomId}`, rel); // nom de fichier seulement
-          } catch (e) {
-            logger.warn(`gateway ${pf.key}: pièce jointe ignorée:`, String((e && e.message) || e).slice(0, 100));
-          }
-        }
+        const tags = await downloadAttachments(pf, inc.roomId, session, atts);
         if (tags.length) text = (text ? text + '\n' : '') + tags.join(' ');
       }
     }
-    if (!text.trim()) return;
+    if (!text.trim() && !deferredAtts) return;
     // S1b — la file conserve { text, userId, isPrivate } pour le re-check du gate au drain (TOCTOU)
-    enqueue(pf, inc.roomId, { text, userId: inc.userId, isPrivate: inc.isPrivate });
+    enqueue(pf, inc.roomId, { text, userId: inc.userId, isPrivate: inc.isPrivate, ...(deferredAtts ? { attachments: deferredAtts } : {}) });
     if (typeof pf.sendTyping === 'function') pf.sendTyping(inc.roomId).catch(() => {}); // §35 — « écrit… » pendant le run
+    if (opts.preDrainOnly) return; // F11(d) — webhook : le drain (PJ + run) se fera APRÈS la réponse 200
     await drain(pf, inc.roomId);
   }
 
@@ -1419,6 +1760,7 @@ export function register(ctx) {
       const { pf, roomId } = hit;
       (async () => {
         const qk = `${pf.key}:${roomId}`;
+        stopTyping(qk); // F11(f) — le run est terminé, on arrête « écrit… »
         // S1c — TOCTOU : re-vérifie le gate (isApproved(chat) + userGateDenies(user du run en
         // cours)) AVANT d'envoyer la réponse ; si refus (révocation mid-run, config basculée,
         // user sorti de l'allowlist) → AUCUNE réponse envoyée au chat, file purgée, audité
@@ -1429,13 +1771,21 @@ export function register(ctx) {
           dropQueueAfterGateRecheck(pf, roomId, 'after-gate-recheck');
           return;
         }
+        // F9 (B6) — périmètre du run qui vient de finir (posé au startRun : runId + seqBefore) :
+        // seules les entrées DU run (run_id en base) sont examinées, jamais la réponse d'un run
+        // précédent (B6)
+        const scope = runScope.get(session.id) || null;
+        runScope.delete(session.id);
+        const runId = scope && scope.runId ? scope.runId : null;
+        const seqBefore = scope && Number.isInteger(scope.seqBefore) ? scope.seqBefore : 0;
         try {
           if (state === 'done' || state === 'stopped') {
             // P2.10 — transcript lu depuis le store (getEntries/lastEntries), pas session.entries
-            const text = lastAssistantText(ctx.store, session.id, pf.textMax);
-            if (text) await pf.sendReply(roomId, text);
+            // F9 — aucun texte assistant DANS CE RUN → message NEUTRE (pas la réponse précédente)
+            const text = lastRunAssistantText(ctx, ctx.store, session.id, runId, seqBefore) || 'run terminé sans réponse';
+            await sendText(pf, roomId, text); // F11(e) — découpé en plusieurs messages si > textMax
           } else if (state === 'error') {
-            await pf.sendReply(roomId, 'Le run a terminé en erreur — voir le détail dans Skiron.');
+            await sendText(pf, roomId, 'Le run a terminé en erreur — voir le détail dans Skiron.');
           }
         } catch (e) {
           logger.warn(`gateway ${pf.key}: envoi réponse impossible:`, String((e && e.message) || e).slice(0, 120));
@@ -1494,7 +1844,19 @@ export function register(ctx) {
     if (!pf.configured) throw new HttpError(503, 'not_configured', `token ${pf.key.toUpperCase()}_BOT_TOKEN non configuré côté serveur`);
     const body = c.body || {};
     if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'bad_request', 'enabled requis (booléen)');
+    const wasOn = store.data[pf.key].enabled;
     store.data[pf.key].enabled = body.enabled;
+    // F11(c) — PREMIÈRE activation (off → on, plateforme jamais initialisée) : snapshot des curseurs
+    // à « maintenant » (dernier message de chaque salon) — l'historique n'est PAS traité comme nouveau
+    if (body.enabled && !wasOn && !store.data[pf.key].initialized) {
+      try {
+        await pf.snapshot();
+      } catch (e) {
+        logger.warn(`gateway ${pf.key}: snapshot initial des curseurs impossible:`, String((e && e.message) || e).slice(0, 120));
+        store.data[pf.key].initialized = true; // fail-open : le poll suivant traitera normalement
+        store.persist();
+      }
+    }
     store.persist();
     auditCall(ctx, c.ip, 'gateway.toggle', pf.key, body.enabled ? 'on' : 'off');
     sendJson(c.res, 200, { [pf.key]: pf.status() });
@@ -1504,7 +1866,8 @@ export function register(ctx) {
     const pf = platformOrThrow(c.params.platform);
     const chats = store.data[pf.key].chats;
     const list = Object.entries(chats)
-      .filter(([id]) => pf.validateRoomId(id))
+      // F11(a) — les entrées « tombstone » { cursor } (room pas encore mappée) ne sont PAS listées
+      .filter(([id, m]) => m && m.sessionId && pf.validateRoomId(id))
       .map(([chatId, m]) => ({ chatId, sessionId: m.sessionId, title: m.title || null, createdAt: m.createdAt || null, profile: m.profile || null }))
       .sort((a, b) => a.chatId.localeCompare(b.chatId));
     sendJson(c.res, 200, { chats: list });
@@ -1520,7 +1883,14 @@ export function register(ctx) {
         throw new HttpError(400, 'bad_request', 'sessionId invalide (attendu ^[A-Za-z0-9_-]{1,64}$)');
       }
       if (!ctx.store.getSession(body.sessionId)) throw new HttpError(400, 'bad_request', 'sessionId inconnu');
-      store.data[pf.key].chats[chatId] = { sessionId: body.sessionId, title: `${pf.key}: ${chatId}`, createdAt: new Date().toISOString() };
+      // F11(a) — préserve le curseur par salon éventuellement déjà posé (tombstone { cursor })
+      const prev = store.data[pf.key].chats[chatId];
+      store.data[pf.key].chats[chatId] = {
+        sessionId: body.sessionId,
+        title: `${pf.key}: ${chatId}`,
+        createdAt: new Date().toISOString(),
+        ...(prev && prev.cursor !== undefined ? { cursor: prev.cursor } : {}),
+      };
     } else {
       ensureRoom(pf, chatId, body.label || chatId);
     }
@@ -1535,15 +1905,19 @@ export function register(ctx) {
     const chatId = String(c.params.chatId || '');
     if (!pf.validateRoomId(chatId)) throw new HttpError(400, 'bad_request', 'chatId invalide');
     const chats = store.data[pf.key].chats;
-    if (!chats[chatId]) throw new HttpError(404, 'not_found', 'room non mappée');
+    if (!chats[chatId] || !chats[chatId].sessionId) throw new HttpError(404, 'not_found', 'room non mappée');
     const sessionId = chats[chatId].sessionId;
-    delete chats[chatId];
+    // F11(a) — le curseur PAR SALON est conservé (tombstone { cursor }) : les messages arrivés
+    // entre-temps ne seront pas re-traités comme un historique à rejouer
+    if (chats[chatId].cursor !== undefined) chats[chatId] = { cursor: chats[chatId].cursor };
+    else delete chats[chatId];
     const qk = `${pf.key}:${chatId}`;
     queues.delete(qk);
     const pd = pendingDrain.get(qk); // M8 — annule aussi un drain différé (rate-limit room)
     if (pd) { clearTimeout(pd); pendingDrain.delete(qk); }
     lastRunAt.delete(qk);
     runMsgAt.delete(qk); // S1c — plus de re-check de gate à la prochaine fin de run pour cette room
+    stopTyping(qk); // F11(f) — plus de « écrit… » pour cette room
     store.persist();
     auditCall(ctx, c.ip, 'gateway.chat.unlink', `${pf.key}:${chatId}`, sessionId);
     sendJson(c.res, 200, { ok: true });
@@ -1667,6 +2041,7 @@ export function register(ctx) {
     if (pd) { clearTimeout(pd); pendingDrain.delete(qk); }
     lastRunAt.delete(qk);
     runMsgAt.delete(qk); // S1c — la réponse du run en cours ne devra PAS partir (re-check gate avant sendReply)
+    stopTyping(qk); // F11(f) — plus de « écrit… » pour cette room
     auditCall(ctx, c.ip, 'pairing.revoke', key, 'ok');
     sendJson(c.res, 200, { ok: true });
   }));
@@ -1832,14 +2207,44 @@ export function register(ctx) {
       sendJson(res, 403, { error: 'forbidden', message: 'signature X-Hub-Signature-256 absente ou invalide' });
       return;
     }
-    let n = 0;
+    // F11(d) — dédup par message.id (SYNCHRONE, data/gateway-seen.json, purge 48 h) : un webhook
+    // rejoué par Meta (retry) ne re-déclenche AUCUN run. Les id vus sont marqués AVANT la réponse,
+    // ce qui ferme la fenêtre de course entre deux POST concurrents.
+    const extracted = pf.extractWebhookMessages(body);
+    const accepted = [];
+    let dup = 0;
+    for (const item of extracted) {
+      if (item.msgId) {
+        const k = `whatsapp:${item.msgId}`;
+        if (waSeen.has(k)) { dup++; continue; } // déjà traité → ignoré (200 quand même)
+        waSeen.mark(k);
+      }
+      accepted.push(item.inc);
+    }
+    if (dup > 0) auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:post', `duplicates:${dup}`); // jamais d'id ni contenu
+    waSeen.persist();
+    // F11(d) — phase 1 (await, rapide et déterministe) : gate + commandes + mapping + enqueue ;
+    // les PJ et le run sont DIFFÉRÉS (deferAttachments/preDrainOnly) → la réponse 200 part
+    // IMMÉDIATEMENT, sans attendre les téléchargements de PJ ni le démarrage du run
+    const rooms = new Set();
     try {
-      n = await pf.handleWebhookPayload(body, (inc) => handleIncoming(pf, inc));
+      for (const inc of accepted) {
+        await handleIncoming(pf, inc, { preDrainOnly: true, deferAttachments: true });
+        rooms.add(String(inc.roomId));
+      }
     } catch (e) {
       logger.warn('gateway whatsapp: payload illisible:', String((e && e.message) || e).slice(0, 120));
     }
-    auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:post', `messages:${n}`); // jamais de contenu
-    sendJson(res, 200, { ok: true, processed: n });
+    sendJson(res, 200, { ok: true, processed: accepted.length });
+    // phase 2 (async, APRÈS le 200) : drain des rooms concernées → PJ téléchargées puis runs lancés
+    void (async () => {
+      for (const roomId of rooms) {
+        try { await drain(pf, roomId); } catch (e) {
+          logger.warn('gateway whatsapp: drain async a échoué:', String((e && e.message) || e).slice(0, 120));
+        }
+      }
+      auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:post', `messages:${accepted.length}`); // jamais de contenu
+    })();
   }, {
     public: true, // S5 — route publique (POST Meta : ni auth ni X-Requested-With)
     maxBody: WA_WEBHOOK_MAX_BODY, // S5b — 256 KiB : 413 au-delà, APRÈS les checks preBody

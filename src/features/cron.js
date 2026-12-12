@@ -43,6 +43,11 @@
  * plateforme désactivée → livraison quand même REFUSÉE. Si refus → AUCUN envoi, audité
  * « gateway.message.dropped / delivery-gate ».
  *
+ * Correctif F9 (audit §5, B6) : la livraison ne renvoie que la dernière réponse assistant DU RUN qui
+ * vient de finir (runSeqBefore = nombre d'entrées de la session avant le run, posé au lancement ;
+ * les entrées du run portent le run_id en base) — jamais la réponse d'un run précédent ; aucun
+ * texte dans le run → message neutre « run terminé sans réponse ».
+ *
  * Sécurité : prompt jamais loggué (audit = id + nom du job uniquement) ; ids validés RE_ID ;
  * workdir validé contre allowedDirs (realpath + préfixe) ; tailles plafonnées. Zéro dépendance.
  */
@@ -63,8 +68,8 @@ import {
   EXECUTION_STATUSES,
   EXECUTIONS_MAX,
 } from '../core/cron.js';
-import { entryText, entryRole } from '../core/search.js';
-// §48.2 (bloc B2) — gateway.js fournit `export async function sendToPlatform(ctx, platform, chatId, text, opts = {})`.
+// §48.2 (bloc B2) — gateway.js fournit `export async function sendToPlatform(ctx, platform, chatId, text, opts = {})`
+// et, pour F9 (B6), `export function lastRunAssistantText(ctx, store, sessionId, runId, afterSeq)`.
 // Import en namespace (et non nommé) pour tolérer l'absence provisoire de l'export : un import nommé
 // casserait le chargement du module tant que B2 n'est pas posé. Résolution à l'exécution, avec repli
 // sur ctx.gatewaySend (§24) exposé par gateway.js au boot. Lecture seule : on ne modifie PAS gateway.js.
@@ -427,32 +432,14 @@ function publicJob(job) {
   return { ...job, nextRunAtIso: job.nextRunAt ? new Date(job.nextRunAt).toISOString() : null };
 }
 
-// Dernière réponse assistant d'une session (pour la livraison gateway d'un job cron).
-// P2.10 — lu VIA LE STORE : listSessions() ne renvoie plus les transcripts et l'objet session
-// du hook onRunFinished peut être meta-only → lecture partielle bornée (lastEntries) d'abord,
-// repli sur le transcript complet (getEntries) si rien trouvé.
-function lastAssistantText(store, sessionId) {
-  if (!store || sessionId == null) return '';
-  const scan = (entries) => {
-    for (let i = entries.length - 1; i >= 0; i--) {
-      const e = entries[i];
-      if (entryRole(e) === 'assistant') {
-        const t = entryText(e);
-        if (t && t.trim()) return t;
-      }
-    }
-    return '';
-  };
-  if (typeof store.lastEntries === 'function') {
-    const t = scan(store.lastEntries(sessionId, 200));
-    if (t) return t;
-  }
-  return scan(typeof store.getEntries === 'function' ? store.getEntries(sessionId) : []);
-}
+// F9 (B6) — dernière réponse assistant DU RUN pour la livraison gateway : via le helper exporté par
+// gateway.js (lastRunAssistantText : entrées taguées run_id en base, repli afterSeq) — jamais la
+// réponse d'un run précédent ; aucun texte dans le run → message neutre « run terminé sans réponse ».
 
 /* ================= Exécution d'un job ================= */
 
-// rt = { execStore, pendingExecutions: Map<runId, execution> } — v9 §48.3 : historique des exécutions
+// rt = { execStore, pendingExecutions: Map<runId, execution>, runSeqBefore: Map<runId, number> }
+// — v9 §48.3 : historique des exécutions ; F9 : périmètre du run (nb d'entrées avant le run)
 async function runJob(ctx, store, rt, job, { manual = false, ip = 'cron' } = {}) {
   const session = ensureSession(ctx, job);
   // session kind=mistral → pont Mistral (comme POST /api/sessions/:id/messages)
@@ -471,6 +458,11 @@ async function runJob(ctx, store, rt, job, { manual = false, ip = 'cron' } = {})
   // « {{now}} » dans le prompt = horodatage du run (jamais loggué)
   const prompt = job.prompt.replace(/\{\{\s*now\s*\}\}/g, new Date().toISOString());
   const nowIso = new Date().toISOString();
+  // F9 (B6) — nombre d'entrées de la session AVANT ce run : seules les entrées au-delà (celles du
+  // run, taguées run_id en base) seront lues à la livraison
+  const seqBefore = typeof ctx.store.countEntries === 'function'
+    ? ctx.store.countEntries(session.id)
+    : (typeof ctx.store.getEntries === 'function' ? ctx.store.getEntries(session.id).length : 0);
   let runId;
   try {
     runId = isMistral
@@ -508,6 +500,7 @@ async function runJob(ctx, store, rt, job, { manual = false, ip = 'cron' } = {})
     startedAtMs: Date.now(),
   });
   rt.pendingExecutions.set(runId, execution);
+  rt.runSeqBefore.set(runId, seqBefore); // F9 — périmètre du run pour la livraison
   auditCall(ctx, ip, 'cron.run', `${job.id}:${job.name}`, manual ? `manual:${runId}` : `auto:${runId}`);
   return { runId, sessionId: session.id, executionId: execution.id };
 }
@@ -519,7 +512,8 @@ export function register(ctx) {
   // v9 §48.3 — historique d'exécutions (data/cron-executions.json, 0600) + exécutions pendantes par runId
   const execStore = createExecutionsStore(ctx);
   const pendingExecutions = new Map(); // runId → exécution en cours (finalisée par le hook onRunFinished)
-  const rt = { execStore, pendingExecutions };
+  const runSeqBefore = new Map(); // F9 — runId → nb d'entrées de la session avant le run
+  const rt = { execStore, pendingExecutions, runSeqBefore };
   const { logger } = ctx;
 
   // Au boot : recalcule nextRunAt des jobs actifs sans prochaine échéance valide, persiste une fois
@@ -615,8 +609,13 @@ export function register(ctx) {
         job.updatedAt = new Date().toISOString();
         try { store.save(job); } catch { /* ignore */ }
         if (state !== 'done' && state !== 'stopped') return;
+        // F9 (B6) — périmètre du run qui vient de finir (posé au lancement : runId + seqBefore) :
+        // seules les entrées DU run (run_id en base) sont examinées, jamais la réponse d'un run
+        // précédent ; aucun texte assistant dans ce run → message NEUTRE
+        const seqBefore = rt.runSeqBefore.has(runId) ? rt.runSeqBefore.get(runId) : 0;
+        rt.runSeqBefore.delete(runId);
         // P2.10 — transcript lu depuis le store (getEntries/lastEntries), pas session.entries
-        const text = lastAssistantText(ctx.store, session.id) || '(run cron terminé sans réponse textuelle)';
+        const text = gatewayModule.lastRunAssistantText(ctx, ctx.store, session.id, runId, seqBefore) || 'run terminé sans réponse';
         const d = job.delivery;
         if (d && d.type === 'gateway') {
           // v9 §48.3 — livraison via sendToPlatform(ctx, platform, chatId, text) importé de ./gateway.js (§48.2)
