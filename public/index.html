@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark light">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'">
-<title>VibeCodeWeb — chat Vibe</title>
+<title>Skiron — chat Vibe</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -13,7 +13,7 @@
 <!-- Écran de connexion (visible tant que /api/* renvoie 401) -->
 <div id="login-view" hidden>
   <div class="login-box">
-    <div class="login-logo"><span class="brand-mark" aria-hidden="true"></span>VibeCodeWeb</div>
+    <div class="login-logo"><span class="brand-mark" aria-hidden="true"></span>Skiron</div>
     <p class="login-sub">Espace de discussion du harnais Vibe (Mistral)</p>
     <form id="login-form" autocomplete="off">
       <label for="login-token">Jeton d’accès</label>
@@ -29,7 +29,7 @@
   <!-- §45 « Atelier » : la top bar devient un rail vertical à icônes (SVG inline, aucun emoji).
        Ids inchangés (#topbar, #nav a[data-route], #settings-btn, #logout-btn). -->
   <header id="topbar" class="rail">
-    <span class="brand" title="VibeCodeWeb"><span class="brand-mark" aria-hidden="true"></span><span class="brand-word">VibeCodeWeb</span></span>
+    <span class="brand" title="Skiron"><span class="brand-mark" aria-hidden="true"></span><span class="brand-word">Skiron</span></span>
     <nav id="nav" aria-label="Navigation principale">
       <a href="#/chat" data-route="#/chat" title="Chat">
         <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 11.5a8 8 0 0 1-11.7 7.1L4 19.8l1.2-4.5a8 8 0 1 1 15.3-3.8z"/></svg>
@@ -674,7 +674,7 @@
                par plateforme exposée par GET /api/gateway/status (telegram, discord…) dans ce
                conteneur — id="gateway-panel" conservé tel quel (test d’intégration) -->
           <h2>Gateway</h2>
-          <p class="dim">Passerelles de chat <em>sortantes</em> (polling, aucun webhook entrant) : chaque room est mappée vers une session VibeCodeWeb, un message entrant lance un run vibe et la dernière réponse assistant est renvoyée à la room. Tokens définis côté serveur uniquement (<code>TELEGRAM_BOT_TOKEN</code>, <code>DISCORD_BOT_TOKEN</code> — jamais affichés ici).</p>
+          <p class="dim">Passerelles de chat <em>sortantes</em> (polling, aucun webhook entrant) : chaque room est mappée vers une session Skiron, un message entrant lance un run vibe et la dernière réponse assistant est renvoyée à la room. Tokens définis côté serveur uniquement (<code>TELEGRAM_BOT_TOKEN</code>, <code>DISCORD_BOT_TOKEN</code> — jamais affichés ici).</p>
           <div id="gateway-panel"></div>
 
               </section>

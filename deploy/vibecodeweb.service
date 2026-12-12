@@ -1,5 +1,5 @@
 # ============================================================================
-# VibeCodeWeb — unité systemd (déploiement VPS défensif, voir docs/DEPLOY.md §4)
+# Skiron — unité systemd (déploiement VPS défensif, voir docs/DEPLOY.md §4)
 #
 # Installation :
 #   sudo install -m 0644 deploy/vibecodeweb.service /etc/systemd/system/vibecodeweb.service

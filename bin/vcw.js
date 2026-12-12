@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * bin/vcw.js — CLI terminal de VibeCodeWeb (façon « hermes » CLI), zéro dépendance, Node >= 20.
+ * bin/vcw.js — CLI terminal de Skiron (façon « hermes » CLI), zéro dépendance, Node >= 20.
  *
- * Parle à l'API HTTP du serveur VibeCodeWeb (qui pilote lui-même le backend vibe CLI) :
+ * Parle à l'API HTTP du serveur Skiron (qui pilote lui-même le backend vibe CLI) :
  *   VIBECODEWEB_URL    défaut http://127.0.0.1:8787
  *   VIBECODEWEB_TOKEN  requis (Bearer) — jamais affiché ni loggué
  *

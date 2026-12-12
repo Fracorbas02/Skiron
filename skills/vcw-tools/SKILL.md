@@ -1,11 +1,11 @@
 ---
 name: vcw-tools
-description: Tous les outils MCP exposés à l'agent par VibeCodeWeb (serveur MCP « vcw-tools » enregistré dans ~/.vibe/config.toml) — natifs vcw_* (mémoire persistante, kanban, sessions, skills, cron, délégation) et personnalisés vcwx_* — et quand les utiliser. Indispensable en mode ACP où le prompt harness ne les documente pas.
+description: Tous les outils MCP exposés à l'agent par Skiron (serveur MCP « vcw-tools » enregistré dans ~/.vibe/config.toml) — natifs vcw_* (mémoire persistante, kanban, sessions, skills, cron, délégation) et personnalisés vcwx_* — et quand les utiliser. Indispensable en mode ACP où le prompt harness ne les documente pas.
 ---
 
-# Outils MCP vcw_* de VibeCodeWeb (vcw-tools)
+# Outils MCP vcw_* de Skiron (vcw-tools)
 
-VibeCodeWeb enregistre un serveur MCP stdio (`src/mcp-tools-server.js`) dans la config vibe :
+Skiron enregistre un serveur MCP stdio (`src/mcp-tools-server.js`) dans la config vibe :
 ces outils sont donc disponibles dans **chaque session vibe**, y compris en ACP et pour les membres
 d'équipe. Ils lisent/écrivent directement `data/*.json` et `~/.vibecodeweb/` côté serveur.
 
@@ -43,13 +43,13 @@ Sans toolset pour la source, rien n'est filtré : tous les outils (`vcw_*` et `v
 - `vcw_memory_search {q}` — recherche plein texte dans la mémoire de **tous** les profils.
 - `vcw_profile_memory {name}` — lit la mémoire complète d'un profil (MEMORY.md + USER.md + SESSIONS.md).
 - `vcw_profiles_list` — liste les profils existants.
-- VibeCodeWeb indexe aussi automatiquement chaque session terminée dans `memory/SESSIONS.md`.
+- Skiron indexe aussi automatiquement chaque session terminée dans `memory/SESSIONS.md`.
 
 ## Self-improvement (façon Hermes) — skills écrites par l'agent lui-même
 
 - `vcw_skill_write {name, description?, content}` — **écris toi-même** une skill dans
   `~/.vibe/skills/<name>/SKILL.md` quand tu formalises une procédure réutilisable (debug,
-  déploiement, revue…). Création ou mise à jour. Dans le transcript VibeCodeWeb, l'appel
+  déploiement, revue…). Création ou mise à jour. Dans le transcript Skiron, l'appel
   apparaît avec un badge « Skill écrite — <name> » (classe `.selfimprove`).
 - `vcw_skills_list` / `vcw_skills_read {name}` — liste / lit les skills existantes.
 
@@ -97,7 +97,7 @@ vibe met en cache les descripteurs MCP 24 h (`~/.vibe/logs/mcp-descriptors/…`)
 serveur, **pas le code** : après une mise à jour de `src/mcp-tools-server.js`, une session en cours
 continue de voir les anciens outils. Procédure :
 
-1. Le serveur VibeCodeWeb est à jour et relancé (`node server.js`).
+1. Le serveur Skiron est à jour et relancé (`node server.js`).
 2. `POST /api/tools/install` (bouton « (ré)installer le pont MCP » dans Réglages → Outils, ou
    `curl -X POST -H "Authorization: Bearer $VIBECODEWEB_TOKEN" -H "X-Requested-With: vibecodeweb"
    http://127.0.0.1:8787/api/tools/install`) → purge le cache (`cachePurged: 1`).

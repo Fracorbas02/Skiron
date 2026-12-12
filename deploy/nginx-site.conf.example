@@ -1,5 +1,5 @@
 # ============================================================================
-# nginx-site.conf.example — VibeCodeWeb derrière nginx + TLS (Let's Encrypt)
+# nginx-site.conf.example — Skiron derrière nginx + TLS (Let's Encrypt)
 #
 # Pourquoi un reverse proxy TLS : l'interface pilote un agent qui exécute du
 # code sur le serveur. Le token, le cookie de session et le contenu des

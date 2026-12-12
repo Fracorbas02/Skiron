@@ -1,4 +1,4 @@
-// server.js — VibeCodeWeb backend-core (contrat §4)
+// server.js — Skiron backend-core (contrat §4)
 // node:http pur, zéro dépendance externe. Démarrage : `node server.js` (refus sans VIBECODEWEB_TOKEN >= 16 car.)
 import fs from 'node:fs';
 import path from 'node:path';
@@ -918,7 +918,7 @@ const server = http.createServer((req, res) => {
 
 server.listen(config.port, config.host, () => {
   logger.info(
-    `VibeCodeWeb v${pkg.version} démarré sur http://${config.host}:${config.port} ` +
+    `Skiron v${pkg.version} démarré sur http://${config.host}:${config.port} ` +
       `(dataDir=${config.dataDir}, vibeBin=${config.vibeBin}, maxTurns=${config.maxTurns})`
   );
 });

@@ -1,5 +1,5 @@
 /*
- * VibeCodeWeb — frontend v4 (style Hermes), vanilla JS ES2022, zéro dépendance, zéro script inline.
+ * Skiron — frontend v4 (style Hermes), vanilla JS ES2022, zéro dépendance, zéro script inline.
  * Addendum v4 §13 (prime sur §12) :
  *   - §13.1 markdown : fonction PURE renderMarkdownToHtml(text) — escapeHtml d'abord, extraction
  *     des fences ``` (placeholders), rendu bloc (titres/listes/tableaux/quote/hr), rendu inline
@@ -4062,7 +4062,7 @@ function parseAgentTomlLight(toml) {
 function buildAgentToml(f) {
   const q = (s) => JSON.stringify(String(s));
   const lines = [
-    '# Agent vibe — généré depuis l’UI VibeCodeWeb (vue Agents)',
+    '# Agent vibe — généré depuis l’UI Skiron (vue Agents)',
     'agent_type = "agent"',
     'display_name = ' + q(f.displayName || f.name),
     'description = ' + q(f.description || ''),
@@ -4592,7 +4592,7 @@ function renderMeta() {
     dl.appendChild(el('dt', null, k));
     dl.appendChild(el('dd', null, v == null || v === '' ? '—' : String(v)));
   };
-  add('Version VibeCodeWeb', m.version);
+  add('Version Skiron', m.version);
   add('Version de vibe', m.vibeVersion);
   // B10 (§43) : /api/meta n'expose plus homeDir (cartographie du FS) — « — » si absent
   add('Dossier home (workdir auto)', m.homeDir || '—');
@@ -4844,7 +4844,7 @@ function buildGatewayPlatformPanel(p) {
   root.appendChild(el('h3', null, meta.icon + ' Passerelle ' + meta.label));
   const desc = el('p', 'dim small');
   desc.appendChild(document.createTextNode(
-    'Le serveur interroge l’API ' + meta.label + ' en polling (aucun webhook entrant) : chaque room est mappée vers une session VibeCodeWeb, un message entrant lance un run vibe et la dernière réponse assistant est renvoyée à la room. Configuré via '));
+    'Le serveur interroge l’API ' + meta.label + ' en polling (aucun webhook entrant) : chaque room est mappée vers une session Skiron, un message entrant lance un run vibe et la dernière réponse assistant est renvoyée à la room. Configuré via '));
   desc.appendChild(el('code', null, p.toUpperCase() + '_BOT_TOKEN'));
   desc.appendChild(document.createTextNode(' côté serveur (jamais affiché ici).'));
   root.appendChild(desc);
@@ -7492,7 +7492,7 @@ async function boot() {
   try {
     state.meta = await api('/api/meta'); // 401 → showLogin() dans api()
   } catch (e) {
-    showLogin(e.status === 0 ? 'Impossible de joindre le serveur VibeCodeWeb.' : '');
+    showLogin(e.status === 0 ? 'Impossible de joindre le serveur Skiron.' : '');
     return;
   }
   showApp();

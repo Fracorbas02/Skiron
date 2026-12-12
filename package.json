@@ -1,5 +1,5 @@
 {
-  "name": "vibecodeweb",
+  "name": "skiron",
   "version": "1.0.0",
   "description": "Interface web d'administration du harnais Vibe (Mistral Vibe CLI) — backend core, zéro dépendance externe, Node >= 20, stdlib uniquement.",
   "type": "module",

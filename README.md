@@ -1,4 +1,4 @@
-# VibeCodeWeb
+# Skiron
 
 Interface web d'administration du harnais agentique **Vibe** (Mistral Vibe CLI) tournant sur un VPS.
 Depuis un navigateur (navigation **Chat / Équipes / Agents / Réglages**), vous :
@@ -24,7 +24,7 @@ Depuis un navigateur (navigation **Chat / Équipes / Agents / Réglages**), vous
   (`GET /api/sessions/search`) et export/import d'une session en pièce jointe (JSON complet ou
   transcript markdown, `POST /api/sessions/import`) ;
 - **Gateway messagerie (v8 §18–§22)** — façon Hermes : chaque contact/salon est mappé à une session de
-  chat VibeCodeWeb (créée auto « telegram: … » / « discord: … » / « slack: … » / « whatsapp: … ») et la
+  chat Skiron (créée auto « telegram: … » / « discord: … » / « slack: … » / « whatsapp: … ») et la
   réponse de l'agent lui est renvoyée à la fin de chaque run. **Telegram**, **Discord**, **Slack** :
   polling REST sortant (aucun webhook entrant) ; **WhatsApp Business Cloud API** : webhook entrant
   protégé par secret de path + verify token (comparaison temps constant), réponses via l'API Graph.
@@ -44,7 +44,7 @@ Depuis un navigateur (navigation **Chat / Équipes / Agents / Réglages**), vous
   assignation, historique) ; l'agent pilote le board lui-même via les outils MCP `vcw_kanban_*`
   (`list`/`next`/`add`/`claim`/`move`/`read`), vue dédiée « Kanban » dans la top bar.
 
-> ⚠️ **VibeCodeWeb n'est pas une application web comme les autres** : son interface pilote un agent
+> ⚠️ **Skiron n'est pas une application web comme les autres** : son interface pilote un agent
 > qui **exécute du code sur le serveur**. Le token d'accès est donc un secret critique — traitez-le
 > comme un mot de passe root. Depuis la **v3**, le serveur détient en plus une **clé API Mistral**
 > (`MISTRAL_API_KEY`) pour les agents managés et les équipes mixtes : c'est un **second secret
@@ -119,7 +119,7 @@ En production : `https://vibe.example.com` (voir [docs/DEPLOY.md](docs/DEPLOY.md
 ## Installation
 
 ```bash
-git clone <ce-dépôt> vibecodeweb && cd vibecodeweb
+git clone <ce-dépôt> skiron && cd skiron
 cp .env.example .env
 # Éditer .env : définir au minimum VIBECODEWEB_TOKEN (>= 16 caractères), ex. :
 #   VIBECODEWEB_TOKEN=$(openssl rand -base64 32)
@@ -282,7 +282,7 @@ En production, le premier accès se fait sur `https://vibe.example.com` (TLS obl
 
 > **Note importante — vibe 3.x** : vibe **ne charge plus les tools Python** de `~/.vibe/tools/`
 > (mécanisme **déprécié**, un warning est émis au démarrage). Le **point d'extension supporté est
-> MCP** : VibeCodeWeb expose donc ses outils personnalisés via un **pont MCP stdio** lancé par vibe.
+> MCP** : Skiron expose donc ses outils personnalisés via un **pont MCP stdio** lancé par vibe.
 
 **Quoi** : des outils définis dans l'UI (Réglages → **Outils personnalisés**), de deux types :
 
@@ -295,7 +295,7 @@ NDJSON JSON-RPC sur stdin/stdout) que **vibe lance lui-même** :
 
 ```bash
 vibe mcp add vibecodeweb-tools --transport stdio \
-  --command node --args /chemin/absolu/vers/VibeCodeWeb/src/mcp-tools-server.js
+  --command node --args /chemin/absolu/vers/Skiron/src/mcp-tools-server.js
 ```
 
 Les outils apparaissent alors dans vibe sous les noms **`vcw_<name>`** (`tools/list`), avec leur
@@ -359,7 +359,7 @@ Sans clé : `GET /api/mistral/status` → `{"configured":false}` et toute mutati
 ## Arborescence du projet
 
 ```
-VibeCodeWeb/
+Skiron/
 ├── CONTRACT.md                  # contrat complet : HTTP (§4), sécurité (§5), pont vibe (§6),
 │                                #   env (§7), addendum v3 agents managés + équipes (§12),
 │                                #   addendum v4 outils personnalisés + contexte agents (§13)

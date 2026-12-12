@@ -627,7 +627,7 @@ test('gate pairing : chat inconnu (polling Telegram réel) → pending + acquitt
   pushTg(424242, 'salut pairing', { type: 'private', label: 'Toto' });
   const got = await waitFor(() => acks().some((m) => String(m.chat_id) === '424242'));
   assert.ok(got, 'acquittement « en attente d\'approbation » reçu par le mock');
-  assert.match(String(acks()[0].text), /Message bien reçu — en attente d'approbation par l'administrateur VibeCodeWeb/);
+  assert.match(String(acks()[0].text), /Message bien reçu — en attente d'approbation par l'administrateur Skiron/);
 
   const g = await api('GET', '/api/pairing');
   assert.equal(g.json.pending.length, 1);

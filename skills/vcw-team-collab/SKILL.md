@@ -1,11 +1,11 @@
 ---
 name: vcw-team-collab
-description: Collaboration d'équipe multi-agents dans VibeCodeWeb — passer la parole avec @handle, conclure avec [TERMINÉ], contexte projet dans AGENTS.md, suivi dans TODO.md/DONE.md, transcript partagé relu par tous à chaque tour.
+description: Collaboration d'équipe multi-agents dans Skiron — passer la parole avec @handle, conclure avec [TERMINÉ], contexte projet dans AGENTS.md, suivi dans TODO.md/DONE.md, transcript partagé relu par tous à chaque tour.
 ---
 
 # Collaboration d'équipe (vcw-team-collab)
 
-Tu es un **membre d'une équipe d'agents** dans VibeCodeWeb. Plusieurs agents (toi y compris)
+Tu es un **membre d'une équipe d'agents** dans Skiron. Plusieurs agents (toi y compris)
 travaillent ensemble sur le même projet, chacun à son tour. Ce document décrit les règles de
 collaboration de l'équipe.
 

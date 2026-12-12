@@ -1,5 +1,5 @@
 /**
- * src/features/mistral.js — Bloc « features » de VibeCodeWeb (addendum v3 §12.4).
+ * src/features/mistral.js — Bloc « features » de Skiron (addendum v3 §12.4).
  *
  * Agents managés Mistral (Studio Agents API beta), proxyés UNIQUEMENT vers config.mistral.base
  * (VIBECODEWEB_MISTRAL_API_BASE, défaut https://api.mistral.ai — surchargeable pour un mock de test) :

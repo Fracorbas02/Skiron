@@ -1,10 +1,10 @@
-# CONTRACT.md — VibeCodeWeb
+# CONTRACT.md — Skiron
 
 Interface web d'administration du harnais Vibe (Mistral Vibe CLI) tournant sur un VPS.
 Objectif : exposer une UI web (chat + gestion) qui pilote `vibe` en mode headless sur le
 serveur, avec gestion des serveurs MCP (nouveaux outils) et des agents/bots (Mistral).
 
-Projet racine : `/home/fracorbas/Documents/GIT/perso/VibeCodeWeb/`
+Projet racine : `/home/fracorbas/Documents/GIT/perso/Skiron/`
 
 ## 1. Règles communes (obligatoires pour tous les blocs)
 
@@ -206,7 +206,7 @@ Liste des fichiers créés/modifiés, commandes de vérification + résultat, é
 
 ### 11.5 UI v2 style Hermes (périmètre `public/` uniquement)
 - **Sidebar gauche** : bouton « + Nouvelle session » (aucun champ), liste des sessions (titre auto, workdir en petit, bouton supprimer).
-- **Top bar** : logo « VibeCodeWeb », nav Chat / MCP / Agents / Bots / Réglages, badge du modèle actif (+ agent si renseigné), bouton Déconnexion.
+- **Top bar** : logo « Skiron », nav Chat / MCP / Agents / Bots / Réglages, badge du modèle actif (+ agent si renseigné), bouton Déconnexion.
 - **Chat** : bulles avec rôle (avatar/label), rendu **markdown sûr** côté client (échappement HTML d'abord, puis : blocs de code délimités par trois backticks avec label de langage + bouton « Copier », code inline, gras, italique, titres, listes, liens http(s) uniquement, blockquote, hr) ; tool calls en cartes repliables (nom d'outil + args/résultat en `<pre>`) ; reasoning repliable ; indicateur « en cours… » pendant le stream ; auto-scroll ; resync à la reconnexion SSE.
 - **Composer** : textarea auto-extensible, Entrée = envoyer, Maj+Entrée = saut de ligne, boutons Envoyer / Stop (Stop visible pendant un run).
 - **Plus de champ workdir** dans les formulaires session et bot — tout est automatique (homeDir). Les formulaires bot gardent nom/description/agent/modèle/approbation avec option « Par défaut ».
@@ -707,7 +707,7 @@ compatible avec le déploiement contractuel (bind `127.0.0.1` + reverse proxy TL
   `VIBECODEWEB_GATEWAY_POLL_SEC` (défaut 5, min 1, max 3600).
 - Persistance : `data/gateway.json` (0600, atomique) = `{ telegram:{ enabled, lastUpdateId, chats } }`,
   `chats = { "<chatId>": { sessionId, title, createdAt } }`. `chatId` validé `^-?\d{1,19}$`.
-- Chaque chat est mappé vers une **session VibeCodeWeb** (créée auto, titre `telegram: <label>`,
+- Chaque chat est mappé vers une **session Skiron** (créée auto, titre `telegram: <label>`,
   workdir = homeDir, champ `session.gateway = 'telegram'`) : message entrant → run vibe sur la session
   (file d'attente en mémoire par chat si un run est actif) ; à la fin du run (**hook
   `vibe.onRunFinished`**) la dernière réponse assistant (`entryRole==='assistant'` + `entryText`,
@@ -1652,7 +1652,7 @@ Ne rien push. Ne toucher que son périmètre.
   (`<platform>.chats`) passent en `approved` (by `migration`), puis `migrated:true`.
 - Comportement : message entrant d'un chat non approuvé → si `pairingRequired && !(allowAllUsers) && (dmOnly ? chat privé : tout chat)` :
   enregistrer/mettre à jour `pending`, répondre UNE fois via le send interne
-  « Message bien reçu — en attente d'approbation par l'administrateur VibeCodeWeb. » et **ne pas lancer de run** ;
+  « Message bien reçu — en attente d'approbation par l'administrateur Skiron. » et **ne pas lancer de run** ;
   sinon comportement actuel. Les messages des bots sont toujours ignorés (existant).
 - B2 ajoute dans `src/features/gateway.js` : `export async function sendToPlatform(ctx, platform, chatId, text, opts = {})`
   (réexport de la logique d'envoi interne, plateformes `telegram|discord|slack|whatsapp`) — **B3 l'importe en lecture seule**.

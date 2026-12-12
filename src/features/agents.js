@@ -1,11 +1,11 @@
 /**
- * src/features/agents.js — Bloc « features » de VibeCodeWeb.
+ * src/features/agents.js — Bloc « features » de Skiron.
  *
  * CRUD des agents custom Vibe : fichiers TOML dans ~/.vibe/agents/*.toml
  *   - GET    /api/agents        → liste parsée (parseur TOML minimal) + hasProfile par agent
  *   - GET    /api/agents/:name  → { name, toml, soul, hasProfile }
  *   - PUT    /api/agents/:name  → body { toml, soul? } → écrit <name>.toml (mode 0600) → { name, profile }
- *     Auto-sync : crée/met à jour le profil VibeCodeWeb de l'agent (profiles.js) ;
+ *     Auto-sync : crée/met à jour le profil Skiron de l'agent (profiles.js) ;
  *     un échec de synchro ne fait pas échouer le PUT (TOML déjà écrit, warn loggé).
  *   - DELETE /api/agents/:name  → { ok: true } (le profil est conservé)
  *
@@ -123,7 +123,7 @@ export function register(ctx) {
   }));
 
   // PUT /api/agents/:name — body { toml, soul? } → écrit <name>.toml (mode 0600, écriture atomique tmp+rename)
-  // puis auto-sync du profil VibeCodeWeb (création/mise à jour, synchro vibe incluse)
+  // puis auto-sync du profil Skiron (création/mise à jour, synchro vibe incluse)
   app.put('/api/agents/:name', wrap(ctx, 'PUT', '/api/agents/:name', async (c) => {
     const { res, params, body, ip } = c;
     const { name } = params;

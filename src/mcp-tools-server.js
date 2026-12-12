@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * src/mcp-tools-server.js — pont MCP stdio de VibeCodeWeb (addendum v4 §13.4).
+ * src/mcp-tools-server.js — pont MCP stdio de Skiron (addendum v4 §13.4).
  *
  * Serveur MCP autonome lancé PAR VIBE (enregistré via `vibe mcp add vibecodeweb-tools
  * --transport stdio --command <node> <abs>/src/mcp-tools-server.js`, voir
@@ -502,7 +502,7 @@ async function nativeMemoryWrite(args) {
       const display = dm ? dm[1] : name;
       const memDir = path.join(dir, 'memory');
       const agentsMd =
-        `# Contexte du profil « ${display} » — généré par VibeCodeWeb\n\n` +
+        `# Contexte du profil « ${display} » — généré par Skiron\n\n` +
         `## Mémoire de l'agent (MEMORY.md)\n\n${readTextSafe(path.join(memDir, 'MEMORY.md')) || '(vide)'}\n\n` +
         `## Profil utilisateur (USER.md)\n\n${readTextSafe(path.join(memDir, 'USER.md')) || '(vide)'}\n\n` +
         `## Sessions récentes (SESSIONS.md)\n\n${readTextSafe(path.join(memDir, 'SESSIONS.md')) || '(vide)'}\n`;
@@ -1090,7 +1090,7 @@ const NATIVE_TOOLS = [
   },
   {
     name: 'vcw_profiles_list',
-    description: 'Liste les profils d\'agents disponibles sur ce serveur VibeCodeWeb.',
+    description: 'Liste les profils d\'agents disponibles sur ce serveur Skiron.',
     inputSchema: { type: 'object', properties: {} },
     run: nativeProfilesList,
   },
@@ -1161,7 +1161,7 @@ const NATIVE_TOOLS = [
   },
   {
     name: 'vcw_cron_list',
-    description: 'Liste les tâches planifiées (cron) de ce serveur VibeCodeWeb : planning, prochaine exécution, dernier run, prompt.',
+    description: 'Liste les tâches planifiées (cron) de ce serveur Skiron : planning, prochaine exécution, dernier run, prompt.',
     inputSchema: { type: 'object', properties: {} },
     run: nativeCronList,
   },

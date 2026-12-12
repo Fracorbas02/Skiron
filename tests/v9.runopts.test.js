@@ -460,7 +460,7 @@ test('intégration — session gateway:telegram : --approval-policy ask, --enabl
   assert.ok(p.includes(SOUL_TEXT));
   assert.ok(p.includes('\n[/SOUL]\n'));
   assert.ok(p.includes('salut tg'));
-  assert.ok(p.includes('Profil VibeCodeWeb : « neo »'), 'v9.2 — hint de profil au 1er run');
+  assert.ok(p.includes('Profil Skiron : « neo »'), 'v9.2 — hint de profil au 1er run');
   assert.ok(!args.includes('--resume'));
 
   // le log serveur ne contient JAMAIS le contenu du SOUL ni du prompt (elideArgs sur -p)
@@ -635,7 +635,7 @@ test('intégration ACP — set_mode résolu, enabled_tools, prefix SOUL au 1er p
     assert.deepEqual(toolsOpt.value, ['fs_*', ...NATIVE_READONLY_TOOLS]); // toolsets par source (S6b : '*vcw_*' du seed filtré) + F4 natifs read-only
     const prompts = reqs.filter((r) => r.method === 'session/prompt').map((r) => r.prompt[0].text);
     assert.equal(prompts.length, 1);
-    assert.ok(prompts[0].startsWith('\n\n[SOUL]\n') && prompts[0].includes(SOUL_TEXT) && prompts[0].includes('salut acp') && prompts[0].includes('Profil VibeCodeWeb : « neo »'));
+    assert.ok(prompts[0].startsWith('\n\n[SOUL]\n') && prompts[0].includes(SOUL_TEXT) && prompts[0].includes('salut acp') && prompts[0].includes('Profil Skiron : « neo »'));
 
     // 2e run : resume (session/load), PAS de SOUL dans le prompt
     const send2 = await api2('POST', '/api/sessions/sess-acp-1/messages', { text: 'deuxième acp' });

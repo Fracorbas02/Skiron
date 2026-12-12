@@ -1,6 +1,6 @@
-# DEPLOY.md — Déploiement défensif de VibeCodeWeb sur un VPS
+# DEPLOY.md — Déploiement défensif de Skiron sur un VPS
 
-> **Pourquoi ce guide est aussi strict** : VibeCodeWeb n'est pas une application web ordinaire.
+> **Pourquoi ce guide est aussi strict** : Skiron n'est pas une application web ordinaire.
 > Son interface pilote le CLI `vibe`, un **agent qui exécute du code sur le serveur** (fichiers,
 > commandes, outils MCP). Si l'interface est exposée à Internet et que le token fuite, un
 > attaquant obtient une **exécution de code arbitraire sur le VPS**. Tout ce guide part de ce
@@ -105,7 +105,7 @@ sudo mkdir -p /opt/vibecodeweb /var/lib/vibecodeweb /srv/projects /etc/vibecodew
 sudo chmod 750 /etc/vibecodeweb
 
 # Copie du projet en lecture seule pour le service (root:root, non modifiable)
-sudo cp -r /chemin/vers/VibeCodeWeb/. /opt/vibecodeweb/
+sudo cp -r /chemin/vers/Skiron/. /opt/vibecodeweb/
 sudo chown -R root:root /opt/vibecodeweb
 sudo find /opt/vibecodeweb -type d -exec chmod 755 {} +
 sudo find /opt/vibecodeweb -type f -exec chmod 644 {} +
@@ -217,7 +217,7 @@ compte Mistral** — créer/supprimer des agents, lister les connecteurs, lancer
 un agent `vibe` compromis (tournant sous `vibecodeweb`) peut lire l'env du serveur. La clé est donc
 exposée par construction en cas de compromission de l'interface. Conséquences :
 
-- **jamais votre clé personnelle** : créez dans la console Mistral une clé **dédiée à VibeCodeWeb** ;
+- **jamais votre clé personnelle** : créez dans la console Mistral une clé **dédiée à Skiron** ;
 - **scopes strictement nécessaires** : agents + connecteurs uniquement — **pas** de scope
   admin/facturation ; la consommation de crédits reste ainsi isolée et surveillable ;
 - **rotation régulière** (§8) et **surveillance des crédits** dans la console Studio (une clé qui
@@ -226,7 +226,7 @@ exposée par construction en cas de compromission de l'interface. Conséquences 
 **Procédure** :
 
 ```bash
-# 1) Console Mistral (console.mistral.ai) → "API keys" → créer une clé "vibecodeweb"
+# 1) Console Mistral (console.mistral.ai) → "API keys" → créer une clé "skiron"
 #    en cochant UNIQUEMENT les scopes agents/connectors nécessaires.
 # 2) La coller dans /etc/vibecodeweb/env (0600 root:root) :
 #      VIBECODEWEB_MISTRAL_API_KEY=...     # préféré : le CLI garde sa propre clé de ~/.vibe
@@ -462,7 +462,7 @@ Générer un token fort : `openssl rand -base64 32` (44 caractères). Longueur m
 ### 8b. Clé API Mistral (`MISTRAL_API_KEY` / `VIBECODEWEB_MISTRAL_API_KEY`)
 
 ```bash
-# 1) Console Mistral → API keys : RÉVOQUER l'ancienne clé "vibecodeweb" (effet immédiat,
+# 1) Console Mistral → API keys : RÉVOQUER l'ancienne clé "skiron" (effet immédiat,
 #    même sans redémarrer le service), puis en créer une nouvelle (mêmes scopes minimaux, §3.1).
 # 2) Mettre à jour /etc/vibecodeweb/env (0600 root:root), ex. :
 sudo sed -i "s|^VIBECODEWEB_MISTRAL_API_KEY=.*|VIBECODEWEB_MISTRAL_API_KEY=${NEW_MISTRAL_KEY}|" /etc/vibecodeweb/env
@@ -527,7 +527,7 @@ sudo fail2ban-client set vibecodeweb banip 203.0.113.42   # ban manuel si besoin
   `sudo reboot` si un noyau a été mis à jour.
 - **Node.js** : suivre la branche LTS (>= 20) via votre gestionnaire de paquets, puis
   `sudo systemctl restart vibecodeweb`.
-- **VibeCodeWeb** : `cd /opt/vibecodeweb && sudo git pull && sudo systemctl restart vibecodeweb`,
+- **Skiron** : `cd /opt/vibecodeweb && sudo git pull && sudo systemctl restart vibecodeweb`,
   puis vérifier `curl -s http://127.0.0.1:8787/api/health` → `{"ok":true}`.
 - **CLI vibe** : mettre à jour selon sa procédure officielle, en tant que `vibecodeweb`.
 - **Sauvegardes chiffrées, hors du VPS** (rsync vers un stockage chiffré) :
@@ -649,7 +649,7 @@ sudo du -sh /var/lib/vibecodeweb && df -h /
 ## 13. Réponse à incident (token, clé API Mistral ou session compromis)
 
 1. **Révoquer immédiatement les DEUX secrets** :
-   - console Mistral → API keys : **révoquer la clé VibeCodeWeb** (effet immédiat, ne dépend pas
+   - console Mistral → API keys : **révoquer la clé Skiron** (effet immédiat, ne dépend pas
      du VPS), puis la renouveler dans `/etc/vibecodeweb/env` + `systemctl restart vibecodeweb` (§8b) ;
    - nouveau token + `systemctl restart vibecodeweb` (§8a) — invalide tous les cookies et Bearer
      existants.

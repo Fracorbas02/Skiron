@@ -263,7 +263,7 @@ function vibeAgentToml(p, extraTools = []) {
   // la synchro du profil ne doit jamais rétrécir la liste d'outils de l'agent.
   const tools = [...new Set([...(p.tools || []), ...extraTools.filter((t) => typeof t === 'string' && t), '*vcw_*', '*vcwx_*'])].slice(0, 200);
   return (
-    `# Agent généré par VibeCodeWeb depuis le profil ~/.vibecodeweb/profiles/${p.name}/profile.toml\n` +
+    `# Agent généré par Skiron depuis le profil ~/.vibecodeweb/profiles/${p.name}/profile.toml\n` +
     `# Éditez le profil dans l'UI (vue Profils), pas ce fichier.\n` +
     toToml({
       agent_type: 'agent',
@@ -281,7 +281,7 @@ function vibePromptMd(p) {
   const soul = (p.soul || '').trim();
   if (soul) return soul + '\n';
   return (
-    `Tu es ${p.displayName || p.name}, un agent spécialisé hébergé dans VibeCodeWeb.\n` +
+    `Tu es ${p.displayName || p.name}, un agent spécialisé hébergé dans Skiron.\n` +
     `Réponds en français, de façon concise et sourcée.\n\n` +
     `## Mémoire persistante (façon Hermes)\n` +
     `Ce profil a une mémoire sur disque : ~/.vibecodeweb/profiles/${p.name}/memory/.\n` +
@@ -291,13 +291,13 @@ function vibePromptMd(p) {
     `- \`vcw_memory_read\` (params : profile="${p.name}", kind?) et \`vcw_soul_read\` (param profile) relisent la mémoire / la persona.\n` +
     `- \`vcw_sessions_search\` (param q) retrouve le plein texte des conversations passées.\n` +
     `- Self-improvement (façon Hermes) : quand tu établis une procédure réutilisable (debug,\n  déploiement, revue de code…), écris-la TOI-MÊME en skill avec \`vcw_skill_write\`\n  (params : name, description, content) dans ~/.vibe/skills/<name>/SKILL.md.\n` +
-    `- VibeCodeWeb indexe aussi automatiquement chaque session terminée dans memory/SESSIONS.md.\n`
+    `- Skiron indexe aussi automatiquement chaque session terminée dans memory/SESSIONS.md.\n`
   );
 }
 
 function contextAgentsMd(p) {
   return (
-    `# Contexte du profil « ${p.displayName || p.name} » — généré par VibeCodeWeb\n\n` +
+    `# Contexte du profil « ${p.displayName || p.name} » — généré par Skiron\n\n` +
     `## Outils MCP vcw_* disponibles dans chaque session (serveur « vcw-tools »)\n\n` +
     `- Mémoire : \`vcw_memory_write {profile, content, kind?}\` (écris toi-même les infos importantes ; kind = memory|user|soul, défaut memory),\n` +
     `  \`vcw_memory_read {profile, kind?}\`, \`vcw_soul_read {profile}\`, \`vcw_memory_search {q}\`, \`vcw_profile_memory {name}\`, \`vcw_profiles_list\`.\n` +

@@ -18,7 +18,7 @@
  *              POST /chat.postMessage.
  *   Commun   : VIBECODEWEB_GATEWAY_POLL_SEC (défaut 5, min 1, max 3600).
  *
- * Chaque « room » (chat Telegram / salon Discord) est mappée vers une session VibeCodeWeb (créée auto
+ * Chaque « room » (chat Telegram / salon Discord) est mappée vers une session Skiron (créée auto
  * « <platform>: <label> », workdir = homeDir, session.gateway = platform) : un message entrant lance
  * un run vibe sur la session (file d'attente par room si un run est actif) ; à la fin du run (hook
  * vibe.onRunFinished), la dernière réponse assistant est renvoyée à la room. Les sessions restent des
@@ -483,10 +483,10 @@ export function register(ctx) {
   const ackedPairing = new Set();
   // (platform:chatId:userId) ayant déjà reçu le message de refus « utilisateur non autorisé » (UNE fois)
   const userDeniedAcked = new Set();
-  const PAIRING_ACK = 'Message bien reçu — en attente d\'approbation par l\'administrateur VibeCodeWeb.';
-  const PAIRING_WELCOME = 'Chat approuvé par l\'administrateur VibeCodeWeb — vous pouvez maintenant dialoguer avec l’agent.';
-  const PAIRING_USER_DENIED = 'Utilisateur non autorisé — ce compte n\'est pas dans l\'allowlist VibeCodeWeb (VIBECODEWEB_*ALLOWED_USERS).';
-  const PAIRING_LOCKED = 'Trop de tentatives de code — demande verrouillée. Contactez l\'administrateur VibeCodeWeb.';
+  const PAIRING_ACK = 'Message bien reçu — en attente d\'approbation par l\'administrateur Skiron.';
+  const PAIRING_WELCOME = 'Chat approuvé par l\'administrateur Skiron — vous pouvez maintenant dialoguer avec l’agent.';
+  const PAIRING_USER_DENIED = 'Utilisateur non autorisé — ce compte n\'est pas dans l\'allowlist Skiron (VIBECODEWEB_*ALLOWED_USERS).';
+  const PAIRING_LOCKED = 'Trop de tentatives de code — demande verrouillée. Contactez l\'administrateur Skiron.';
   // F1/S1 — un chat de groupe non approuvé est REFUSÉ SILENCIEUSEMENT quand dmOnly:true
   // (aucune réponse envoyée au groupe ; le pending reste visible de l'admin dans l'UI)
   function isSilentRefusal(inc) {
@@ -1167,7 +1167,7 @@ export function register(ctx) {
       case '/start':
       case '/help':
         ensureRoom(pf, roomId, label, undefined, isPrivate);
-        await reply('VibeCodeWeb — commandes : /help, /new (nouvelle conversation), /stop (arrêter le run en cours), /status, /title [texte] (renommer), /model [nom] (modèle de la room), /profile [nom|none] (profil/agent de cette room), /compact (compacter le contexte). Tout autre message est transmis à l’agent vibe ; la conversation apparaît aussi dans l’UI web.');
+        await reply('Skiron — commandes : /help, /new (nouvelle conversation), /stop (arrêter le run en cours), /status, /title [texte] (renommer), /model [nom] (modèle de la room), /profile [nom|none] (profil/agent de cette room), /compact (compacter le contexte). Tout autre message est transmis à l’agent vibe ; la conversation apparaît aussi dans l’UI web.');
         break;
       case '/compact':
         // §38 — vibe compacte AUTOMATIQUEMENT le contexte quand il déborde : rien à déclencher ici,
@@ -1410,7 +1410,7 @@ export function register(ctx) {
             const text = lastAssistantText(session, pf.textMax);
             if (text) await pf.sendReply(roomId, text);
           } else if (state === 'error') {
-            await pf.sendReply(roomId, 'Le run a terminé en erreur — voir le détail dans VibeCodeWeb.');
+            await pf.sendReply(roomId, 'Le run a terminé en erreur — voir le détail dans Skiron.');
           }
         } catch (e) {
           logger.warn(`gateway ${pf.key}: envoi réponse impossible:`, String((e && e.message) || e).slice(0, 120));

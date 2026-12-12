@@ -1,5 +1,5 @@
 /**
- * src/features/teams.js — Bloc « features » de VibeCodeWeb (addendum v3 §12.5).
+ * src/features/teams.js — Bloc « features » de Skiron (addendum v3 §12.5).
  *
  * Équipes multi-agents (remplace bots.js supprimé) persistées dans data/teams.json
  * via ctx.store (listTeams/getTeam/saveTeam/deleteTeam) :

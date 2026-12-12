@@ -1,5 +1,5 @@
 /**
- * src/features/tools.js — Bloc backend-v4 de VibeCodeWeb (addendum v4 §13.4).
+ * src/features/tools.js — Bloc backend-v4 de Skiron (addendum v4 §13.4).
  *
  * Outils personnalisés (custom tools) exposés à vibe via un pont MCP stdio
  * (src/mcp-tools-server.js, installé dans ~/.vibe/config.toml par POST /api/tools/install).

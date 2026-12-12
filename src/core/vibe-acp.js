@@ -755,7 +755,7 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
         const init = await request('initialize', {
           protocolVersion: 1,
           clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-          clientInfo: { name: 'vibecodeweb', title: 'VibeCodeWeb', version: '1.0.0' },
+          clientInfo: { name: 'vibecodeweb', title: 'Skiron', version: '1.0.0' },
         });
         if (!init || init.protocolVersion !== 1) throw new Error('protocolVersion ACP non supportée par vibe-acp');
 

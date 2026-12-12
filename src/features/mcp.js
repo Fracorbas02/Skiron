@@ -1,5 +1,5 @@
 /**
- * src/features/mcp.js — Bloc « features » de VibeCodeWeb.
+ * src/features/mcp.js — Bloc « features » de Skiron.
  *
  * Gestion des serveurs MCP de `~/.vibe/config.toml` (section [[mcp_servers]]) :
  *   - GET    /api/mcp        → liste parsée depuis le TOML (lecture seule)
