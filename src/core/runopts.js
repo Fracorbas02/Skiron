@@ -1,5 +1,7 @@
 // src/core/runopts.js — addendum v9 §48.5 (bloc B5) : options de run « façon Hermes ».
-// Module PUREMENT FONCTIONNEL (aucun import, aucune I/O) → testable à l'unité :
+// Module PUREMENT FONCTIONNEL (aucune I/O ; un seul import, sans cycle : NATIVE_TOOLS, les noms
+// des outils natifs du pont MCP depuis src/mcp-tools-server.js — le graphe d'imports de
+// mcp-tools-server.js n'atteint ni runopts.js ni store.js) → testable à l'unité :
 //   - resolveRunOptions({ session, settings, config, soul, logger? })
 //       → { source, approvalPolicy, toolGlobs:[], promptPrefix, profileHint, toolsetFailClosed }
 //       (`logger` est optionnel et purement injecté — le module reste sans I/O : quand un
@@ -21,6 +23,12 @@
 //                     S6b (relecteur verify-S3S6) : un glob « namespace entier » explicite
 //                     ('*', 'vcw_*', '*vcw_*', 'vcw*', 'vcwx_*'…) est INVALIDE — filtré ici et
 //                     dans sanitizeV9, jamais émis tel quel ;
+//                     verify-wave7 (fix-globs) : '[' et ']' sont retirés de RE_TOOL_GLOB (les
+//                     classes de caractères fnmatch contournaient isUnsafeToolGlob) et
+//                     isUnsafeToolGlob teste désormais les globs sur les VRAIS noms complets,
+//                     y compris préfixés MCP ('mcp__vibecodeweb-tools__vcw_skill_write',
+//                     'mcp__vibecodeweb-tools__vcwx_x'…) → 'mcp__vibecodeweb-tools__*' est
+//                     détecté comme dangereux ;
 //                     FAIL-CLOSED (relecteur S4 finding 4) : si le toolset de la source existe
 //                     mais ne contient AUCUN glob valide, on émet quand même un --enabled-tools
 //                     restrictif (NATIVE_READONLY_TOOLS) au lieu de retomber sur « aucun
@@ -35,6 +43,11 @@
 // settings lus sur disque (ils peuvent être édités à la main ou restaurés d'un backup) :
 // toute valeur invalide retombe sur le défaut sûr. Jamais de contenu loggué.
 
+// Seul import du module (accessible sans cycle) : les NOMS des outils natifs du pont MCP
+// « vibecodeweb-tools » — isUnsafeToolGlob teste les globs sur ces vrais noms complets,
+// y compris préfixés MCP (relecteur verify-wave7, tâche fix-globs).
+import { NATIVE_TOOLS } from '../mcp-tools-server.js';
+
 // même regex que src/core/paths.js (redéfinie ici pour garder ce module 100 % pur)
 export const RE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 // source de run : 'web' | plateforme gateway ('telegram'…) | 'cron'… — whitelist de forme
@@ -44,8 +57,13 @@ export const APPROVAL_POLICIES = ['ask', 'accept-edits', 'smart-approve', 'auto-
 // plafond du prefix SOUL injecté dans le prompt (§48.5 : tronqué à 8 000 car.)
 export const SOUL_MAX_CHARS = 8000;
 // glob d'outils autorisé dans platformToolsets (noms d'outils vibe : file_system.bash,
-// mcp__serveur__outil, fs_*…) — pas d'espace, pas de /, pas de contrôle
-export const RE_TOOL_GLOB = /^[A-Za-z0-9_*?[\].:-]{1,128}$/;
+// mcp__serveur__outil, fs_*…) — pas d'espace, pas de /, pas de contrôle, et PAS de crochets
+// '[' / ']' (relecteur verify-wave7, fix-globs : côté vibe, fnmatch interprète '[a-z]' comme
+// une classe de caractères alors que globToRegExp l'échappe littéralement en JS → 'vcw_[a-z]*',
+// '[v]cw_*', 'vcwx_[a-z]*' contournaient isUnsafeToolGlob et ouvraient tout le namespace
+// vcw_/vcwx_ (écritures + commandes) dans --enabled-tools). Un glob contenant des crochets est
+// désormais INVALIDE : filtré ici et dans sanitizeV9, fail-closed s'il est seul dans le toolset.
+export const RE_TOOL_GLOB = /^[A-Za-z0-9_*?.:-]{1,128}$/;
 // S6b (relecteur verify-S3S6) — globs « namespace entier » INTERDITS dans platformToolsets :
 // '*' matche TOUS les outils (dont les customs vcwx_* type=command exécutés sur le serveur) ;
 // 'vcw_*' / '*vcw_*' / 'vcw*' matchent tous les natifs vcw_* (dont les ÉCRITURES :
@@ -62,13 +80,11 @@ function globToRegExp(glob) {
   }
   return new RegExp(`^${re}$`);
 }
-// vrai si le glob matche tout le namespace vcw_ (natifs, dont écritures) ou tout vcwx_ (customs)
-export function isUnsafeToolGlob(glob) {
-  if (typeof glob !== 'string' || !RE_TOOL_GLOB.test(glob)) return false; // invalide syntaxiquement = filtré ailleurs
-  let re;
-  try { re = globToRegExp(glob); } catch { return true; }
-  return (re.test('vcw_memory_read') && re.test('vcw_skill_write')) || (re.test('vcwx_a') && re.test('vcwx_b'));
-}
+// isUnsafeToolGlob est défini plus bas, après NATIVE_READONLY_TOOLS dont il a besoin.
+// Relecteur verify-wave7 (fix-globs) : il teste désormais le glob (côté JS, via globToRegExp)
+// contre les VRAIS noms complets des outils dangereux — formes nue ET préfixée MCP
+// ('mcp__vibecodeweb-tools__vcw_skill_write', 'mcp__vibecodeweb-tools__vcwx_x') — et non plus
+// seulement quelques échantillons nus : 'mcp__vibecodeweb-tools__*' est ainsi détecté.
 // F4 (audit S4, docs/AUDIT-2026-12-12.md §1 S4 / §5 F4) — liste EXPLICITE des outils natifs
 // du pont MCP « vibecodeweb-tools » en LECTURE seule, forcés quand un toolset est défini pour
 // une source. On ne force JAMAIS le glob '*vcw_*' : il laisserait passer les outils natifs en
@@ -89,6 +105,32 @@ export const NATIVE_READONLY_TOOLS = [
   'vcw_profiles_list',
   'vcw_cron_list',
 ];
+// préfixe sous lequel vibe voit les outils du pont MCP dans --enabled-tools :
+// 'mcp__<SERVER_NAME>__<outil>' avec SERVER_NAME = 'vibecodeweb-tools'
+// (src/mcp-tools-server.js, enregistré dans ~/.vibe/config.toml)
+const MCP_TOOL_PREFIX = 'mcp__vibecodeweb-tools__';
+// Relecteur verify-wave7 (fix-globs) — cibles de isUnsafeToolGlob : les VRAIS noms complets
+// des outils dangereux tels que vus par vibe, en forme nue ET préfixée MCP :
+//   - les natifs en ÉCRITURE / scoping run (NATIVE_TOOLS hors NATIVE_READONLY_TOOLS :
+//     vcw_skill_write, vcw_memory_write, vcw_profile_memory, vcw_memory_search, vcw_delegate,
+//     vcw_sessions_fork, vcw_kanban_next/add/claim/move…) ;
+//   - un échantillon d'outils custom vcwx_<name> (F4 : type=command exécutés sur le serveur).
+// Un glob matchant l'un de ces noms ouvrirait côté vibe (fnmatch) tout ou partie du namespace
+// vcw_ (écritures) ou vcwx_ (commandes) : il est dangereux. Un glob ne matchant que des noms
+// read-only précis (ex. 'vcw_memory_read', 'mcp__vibecodeweb-tools__vcw_memory_read') reste
+// autorisé — les natifs read-only sont de toute façon forcés via NATIVE_READONLY_TOOLS quand un
+// toolset est défini pour la source.
+const UNSAFE_TARGETS = (() => {
+  const dangerous = NATIVE_TOOLS.map((t) => t.name).filter((n) => !NATIVE_READONLY_TOOLS.includes(n));
+  return [...dangerous, ...dangerous.map((n) => MCP_TOOL_PREFIX + n), 'vcwx_x', MCP_TOOL_PREFIX + 'vcwx_x'];
+})();
+// vrai si le glob matche (côté JS, via globToRegExp) l'un des vrais noms complets ci-dessus
+export function isUnsafeToolGlob(glob) {
+  if (typeof glob !== 'string' || !RE_TOOL_GLOB.test(glob)) return false; // invalide syntaxiquement (ex. crochets '[' ']') = filtré ailleurs
+  let re;
+  try { re = globToRegExp(glob); } catch { return true; }
+  return UNSAFE_TARGETS.some((name) => re.test(name));
+}
 // plafonds anti-abus sur settings.v9 (écriture via store.saveSettings)
 export const V9_SOURCES_MAX = 16; // entrées max par sous-objet
 export const V9_GLOBS_MAX_PER_SOURCE = 32;

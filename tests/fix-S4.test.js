@@ -26,6 +26,10 @@
 //   'vcw*', 'vcwx_*') dans platformToolsets est FILTRÉ (jamais émis tel quel dans --enabled-tools)
 //   → fail-closed (NATIVE_READONLY_TOOLS + toolsetFailClosed:true) si le toolset n'en contenait
 //   que ça ;
+// - verify-wave7 (fix-globs) : '[' / ']' retirés de RE_TOOL_GLOB (classes fnmatch 'vcw_[a-z]*',
+//   '[v]cw_*', 'vcwx_[a-z]*' → globs INVALIDES, fail-closed si seules) et isUnsafeToolGlob testé
+//   sur les vrais noms complets préfixés MCP ('mcp__vibecodeweb-tools__vcw_skill_write',
+//   'mcp__vibecodeweb-tools__vcwx_x') → 'mcp__vibecodeweb-tools__*' filtré ;
 // - N3 : une session web créée sans approvalPolicy a approvalPolicy === null (résolution au run
 //   via resolveRunOptions : platformApprovals.web > défaut) ; la whitelist 400 sur valeur
 //   invalide fournie à la création reste conservée ;
@@ -49,7 +53,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { resolveRunOptions, resolveSessionRunOptions, NATIVE_READONLY_TOOLS } from '../src/core/runopts.js';
+import { resolveRunOptions, resolveSessionRunOptions, sanitizeV9, NATIVE_READONLY_TOOLS, isUnsafeToolGlob, RE_TOOL_GLOB } from '../src/core/runopts.js';
 import { __test as toolsTest } from '../src/features/tools.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -134,6 +138,40 @@ test('S6b — un glob « namespace entier » EXPLICITE de l\'admin (*vcw_*, *, v
   const r3 = resolveRunOptions({ session: { gateway: 'telegram' }, settings: { v9: { platformToolsets: { telegram: [] } } }, config: {}, soul: '' });
   assert.deepEqual(r3.toolGlobs, []);
   assert.equal(r3.toolsetFailClosed, false);
+});
+
+test('wave7 fix-globs — globs à crochets INVALIDE + isUnsafeToolGlob sur les vrais noms complets MCP', () => {
+  // 1. classes de caractères fnmatch : '[' / ']' hors de RE_TOOL_GLOB → glob INVALIDE
+  for (const bad of ['vcw_[a-z]*', '[v]cw_*', 'vcwx_[a-z]*']) {
+    assert.equal(RE_TOOL_GLOB.test(bad), false, `${bad} : crochets interdits → invalide`);
+    // seul dans le toolset → filtré → fail-closed (NATIVE_READONLY_TOOLS + flag), jamais émis
+    const r = resolveRunOptions({ session: { gateway: 'telegram' }, settings: { v9: { platformToolsets: { telegram: [bad] } } }, config: {}, soul: '' });
+    assert.equal(r.toolsetFailClosed, true, `${bad} seul → fail-closed`);
+    assert.deepEqual(r.toolGlobs, [...NATIVE_READONLY_TOOLS], `${bad} jamais émis tel quel`);
+  }
+  // mélangé à un glob valide → retiré seulement
+  const mix = resolveRunOptions({ session: { gateway: 'telegram' }, settings: { v9: { platformToolsets: { telegram: ['read_file', '[v]cw_*'] } } }, config: {}, soul: '' });
+  assert.equal(mix.toolsetFailClosed, false);
+  assert.deepEqual(mix.toolGlobs, ['read_file', ...NATIVE_READONLY_TOOLS]);
+  // 2. namespace MCP entier 'mcp__vibecodeweb-tools__*' → filtré (détecté via les vrais noms complets)
+  const mcp = resolveRunOptions({ session: { gateway: 'telegram' }, settings: { v9: { platformToolsets: { telegram: ['mcp__vibecodeweb-tools__*'] } } }, config: {}, soul: '' });
+  assert.equal(mcp.toolsetFailClosed, true, "'mcp__vibecodeweb-tools__*' seul → fail-closed");
+  assert.deepEqual(mcp.toolGlobs, [...NATIVE_READONLY_TOOLS]);
+  assert.ok(!mcp.toolGlobs.includes('mcp__vibecodeweb-tools__*'), 'jamais émis tel quel dans --enabled-tools');
+  // 3. isUnsafeToolGlob : vrais noms complets (formes nue + préfixée MCP) vs négatifs
+  assert.equal(isUnsafeToolGlob('fs_*'), false, 'fs_* → sûr');
+  assert.equal(isUnsafeToolGlob('mcp__vibecodeweb-tools__vcw_skill_write'), true, "nom complet MCP d'une écriture → dangereux");
+  assert.equal(isUnsafeToolGlob('mcp__vibecodeweb-tools__vcwx_x'), true, 'nom complet MCP d\'un custom vcwx_ → dangereux');
+  assert.equal(isUnsafeToolGlob('mcp__vibecodeweb-tools__*'), true);
+  assert.equal(isUnsafeToolGlob('vcw_skill_write'), true);
+  assert.equal(isUnsafeToolGlob('vcwx_*'), true);
+  assert.equal(isUnsafeToolGlob('*'), true);
+  assert.equal(isUnsafeToolGlob('vcw_memory_read'), false, 'natif read-only exact → autorisé');
+  assert.equal(isUnsafeToolGlob('mcp__vibecodeweb-tools__vcw_memory_read'), false, 'forme MCP read-only → autorisé');
+  assert.equal(isUnsafeToolGlob('read_file'), false);
+  // 4. sanitizeV9 ne persiste ni crochets ni namespace MCP entier
+  const s = sanitizeV9({ platformToolsets: { telegram: ['[v]cw_*', 'vcwx_[a-z]*', 'mcp__vibecodeweb-tools__*', 'read_file'] } });
+  assert.deepEqual(s.platformToolsets, { telegram: ['read_file'] }, 'crochets + namespace MCP retirés à la persistance');
 });
 
 test('F4 — resolveSessionRunOptions (variante câblée) applique la même règle', () => {

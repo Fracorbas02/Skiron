@@ -10,6 +10,10 @@
 //      '*vcw_*', 'vcw*', 'vcwx_*'…) est INVALIDE — jamais émis tel quel dans --enabled-tools ;
 //      toolset réduit à un tel glob → fail-closed (NATIVE_READONLY_TOOLS + flag) ; sanitizeV9
 //      le retire aussi (jamais persisté tel quel dans settings.json).
+//      verify-wave7 (fix-globs) : '[' et ']' sont retirés de RE_TOOL_GLOB → les classes de
+//      caractères fnmatch ('vcw_[a-z]*', '[v]cw_*', 'vcwx_[a-z]*') sont INVALIDES (filtrées,
+//      fail-closed si seules) ; isUnsafeToolGlob teste désormais les globs sur les VRAIS noms
+//      complets y compris préfixés MCP → 'mcp__vibecodeweb-tools__*' est filtré.
 //   C. Résidu S1d (relecteur verify-S1d finding 1) : le gate de LIVRAISON ne dépend plus de
 //      pf.enabled (chat révoqué/non approuvé + plateforme DÉSACTIVÉE → livraison cron bloquée,
 //      audité « delivery-gate ») + fallback fail-closed de sendToPlatform si rt.deliverySend absent
@@ -26,7 +30,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { resolveRunOptions, resolveSessionRunOptions, sanitizeV9, NATIVE_READONLY_TOOLS } from '../src/core/runopts.js';
+import { resolveRunOptions, resolveSessionRunOptions, sanitizeV9, NATIVE_READONLY_TOOLS, isUnsafeToolGlob, RE_TOOL_GLOB } from '../src/core/runopts.js';
 import * as gatewayMod from '../src/features/gateway.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -128,6 +132,71 @@ test('S3-B S6b (unit) — glob « * » / « vcw_* » / « vcwx_* » explicite da
   const raw = resolveRunOptions({ session: { gateway: 'telegram' }, settings: { v9: { platformToolsets: { telegram: ['*'] } } }, config: {}, soul: '' });
   assert.equal(raw.toolsetFailClosed, true, 'settings.json édité à la main avec « * » → fail-closed au resolve');
   assert.deepEqual(raw.toolGlobs, [...NATIVE_READONLY_TOOLS]);
+});
+
+test('S3-B wave7 (unit) — classes fnmatch à crochets INVALIDE + isUnsafeToolGlob sur les vrais noms complets MCP (fix-globs)', () => {
+  // 1. RE_TOOL_GLOB : '[' et ']' retirés des caractères autorisés → toute classe de caractères
+  //    fnmatch est un glob INVALIDE (côté vibe, fnmatch l'aurait interprétée comme une classe et
+  //    aurait ouvert tout le namespace vcw_/vcwx_ dans --enabled-tools)
+  for (const bad of ['vcw_[a-z]*', '[v]cw_*', 'vcwx_[a-z]*', 'a[b]', 'vcw_[]*']) {
+    assert.equal(RE_TOOL_GLOB.test(bad), false, `${bad} : crochets interdits → glob invalide`);
+    assert.equal(isUnsafeToolGlob(bad), false, 'invalide syntaxiquement = filtré ailleurs (pas « unsafe » en soi)');
+  }
+  // un glob à crochets, seul dans le toolset → filtré → FAIL-CLOSED (NATIVE_READONLY_TOOLS + flag),
+  // jamais émis tel quel dans --enabled-tools
+  for (const bad of ['vcw_[a-z]*', '[v]cw_*', 'vcwx_[a-z]*']) {
+    const r = resolveRunOptions({
+      session: { gateway: 'telegram' },
+      settings: { v9: { platformToolsets: { telegram: [bad] } } },
+      config: {}, soul: '',
+    });
+    assert.equal(r.toolsetFailClosed, true, `${bad} seul → fail-closed (pas de fail-open)`);
+    assert.deepEqual(r.toolGlobs, [...NATIVE_READONLY_TOOLS], `${bad} → --enabled-tools restreint read-only`);
+    assert.ok(!r.toolGlobs.includes(bad), `${bad} absent de toolGlobs`);
+  }
+  // mélangé à un glob valide → juste retiré, pas de fail-closed
+  const mix = resolveRunOptions({
+    session: { gateway: 'telegram' },
+    settings: { v9: { platformToolsets: { telegram: ['fs_*', 'vcw_[a-z]*', '[v]cw_*'] } } },
+    config: {}, soul: '',
+  });
+  assert.equal(mix.toolsetFailClosed, false);
+  assert.deepEqual(mix.toolGlobs, ['fs_*', ...NATIVE_READONLY_TOOLS], 'globs à crochets retirés, « fs_* » conservé');
+  // sanitizeV9 ne persiste jamais un glob à crochets
+  const s = sanitizeV9({ platformToolsets: { telegram: ['vcw_[a-z]*', '[v]cw_*', 'vcwx_[a-z]*', 'fs_*'] } });
+  assert.deepEqual(s.platformToolsets, { telegram: ['fs_*'] }, 'globs à crochets retirés à la persistance');
+  // 2. namespace MCP entier : 'mcp__vibecodeweb-tools__*' → dangereux → filtré (fail-closed si seul)
+  const mcp = resolveRunOptions({
+    session: { gateway: 'telegram' },
+    settings: { v9: { platformToolsets: { telegram: ['mcp__vibecodeweb-tools__*'] } } },
+    config: {}, soul: '',
+  });
+  assert.equal(mcp.toolsetFailClosed, true, "'mcp__vibecodeweb-tools__*' seul → fail-closed (detecté par isUnsafeToolGlob)");
+  assert.deepEqual(mcp.toolGlobs, [...NATIVE_READONLY_TOOLS]);
+  assert.ok(!mcp.toolGlobs.includes('mcp__vibecodeweb-tools__*'), 'jamais émis tel quel dans --enabled-tools');
+  assert.equal(isUnsafeToolGlob('mcp__vibecodeweb-tools__*'), true, "'mcp__vibecodeweb-tools__*' → unsafe");
+  assert.equal(isUnsafeToolGlob('mcp__vibecodeweb-tools__vcw_*'), true);
+  assert.equal(isUnsafeToolGlob('mcp__*'), true);
+  // sanitizeV9 retire aussi le namespace MCP entier
+  const s2 = sanitizeV9({ platformToolsets: { telegram: ['mcp__vibecodeweb-tools__*', 'read_file'] } });
+  assert.deepEqual(s2.platformToolsets, { telegram: ['read_file'] });
+  // 3. isUnsafeToolGlob sur les VRAIS noms complets (formes nue ET préfixée MCP)
+  assert.equal(isUnsafeToolGlob('mcp__vibecodeweb-tools__vcw_skill_write'), true, "nom complet MCP d'une écriture → dangereux");
+  assert.equal(isUnsafeToolGlob('mcp__vibecodeweb-tools__vcwx_x'), true, "nom complet MCP d'un outil custom (commande serveur) → dangereux");
+  assert.equal(isUnsafeToolGlob('vcw_skill_write'), true, 'écriture nue → dangereuse');
+  assert.equal(isUnsafeToolGlob('vcw_memory_write'), true);
+  assert.equal(isUnsafeToolGlob('vcw_kanban_*'), true, 'matche vcw_kanban_add (écriture) → dangereux');
+  assert.equal(isUnsafeToolGlob('vcw_*'), true);
+  assert.equal(isUnsafeToolGlob('*vcw_*'), true);
+  assert.equal(isUnsafeToolGlob('vcwx_*'), true);
+  assert.equal(isUnsafeToolGlob('*'), true);
+  // 4. négatifs : globs légitimes NON dangereux
+  assert.equal(isUnsafeToolGlob('fs_*'), false, 'fs_* → sûr');
+  assert.equal(isUnsafeToolGlob('read_file'), false);
+  assert.equal(isUnsafeToolGlob('file_system.bash'), false);
+  assert.equal(isUnsafeToolGlob('web_*'), false);
+  assert.equal(isUnsafeToolGlob('vcw_memory_read'), false, 'natif read-only exact → autorisé (forcé de toute façon via NATIVE_READONLY_TOOLS)');
+  assert.equal(isUnsafeToolGlob('mcp__vibecodeweb-tools__vcw_memory_read'), false, 'forme MCP préfixée d\'un natif read-only → autorisé');
 });
 
 /* ================= C (unit) — sendToPlatform : fallback fail-closed + gate indépendant de enabled ================= */
