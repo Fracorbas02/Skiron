@@ -93,6 +93,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { sanitizedChildEnv } from './core/config.js';
+import { searchSessions, snippetAround } from './core/search.js'; // P2.8 — recherche FTS5 (module pur, aucun import node:sqlite → aucun cycle avec le garde-fou boot)
 import { isBlockedIp, safeLookup } from './core/netguard.js'; // SSRF VULN-01 (définitions déplacées dans core/netguard.js)
 import { withLockSync } from './core/lock.js'; // M9 — verrou cross-process partagé avec l'API web
 import { readDoc, writeDoc, RE_KIND, MEMORY_KINDS } from './core/memory.js'; // v9 §48.1 — mémoire/persona des profils
@@ -220,7 +221,7 @@ function runSource() {
  * WAL + busy_timeout + tx() avec retry sur SQLITE_BUSY) — le pont LIT ET ÉCRIT la base, la
  * concurrence multi-process avec le serveur est gérée par SQLite (corrige B1 : le fork part
  * DANS la base, il n'est plus écrasé par le serveur écrivant sessions.json en parallèle).
- *   - vcw_sessions_search : SELECT sur entries (LIKE %q% pour l'instant, FTS5 en P2.8), scopé
+ *   - vcw_sessions_search : FTS5 sur entries_fts (P2.8 : bm25 + snippet, repli LIKE < 3 car.), scopé
  *     au périmètre du run (allowedSessionIds, S6) ;
  *   - vcw_sessions_read   : sessions + entries par id ;
  *   - vcw_sessions_fork   : insert de la session + copie des entries DANS UNE TRANSACTION
@@ -438,8 +439,8 @@ const enabledTools = () => loadTools().filter((t) => t.enabled !== false);
  * préfixe « vcwx_<name> » — F4 — pour que le glob '*vcw_*' ne matche que les natifs ci-dessous).
  * Toujours résolus côté serveur :
  * - vcw_sessions_search : recherche plein texte dans l'historique des conversations —
- *   P2.9 : dans data/state.db (table entries, LIKE %q% ; FTS5 en P2.8), scopée au périmètre
- *   du run ; si state.db est ABSENT (vieux déploiement) → repli LECTURE SEULE sur
+ *   P2.9/P2.8 : dans data/state.db (entries_fts FTS5 bm25+snippet, repli LIKE < 3 car.), scopée au
+ *   périmètre du run ; si state.db est ABSENT (vieux déploiement) → repli LECTURE SEULE sur
  *   data/sessions.json (warning stderr, jamais d'écriture JSON)
  * - vcw_sessions_read   : lit une session par id (sessions + entries en base, P2.9)
  * - vcw_sessions_fork   : fork (copie le transcript) — P2.9 : insert de la session + copie des
@@ -475,10 +476,8 @@ function readTextSafe(file, max = MAX_TEXT) {
   } catch { return ''; }
 }
 
-// P2.9 — échappement LIKE (\, %, _) : la requête est passée en paramètre, jamais concaténée
-function likeEscape(q) {
-  return q.replace(/[\\%_]/g, (c) => '\\' + c);
-}
+// P2.8 — l'échappement LIKE (\, %, _) vit dans src/core/search.js (likeEscape, repli LIKE
+// < 3 car. de searchSessions) : la requête est toujours passée en paramètre SQL, jamais concaténée.
 
 async function nativeSessionsSearch(args) {
   const q = String((args && args.q) || '').trim().toLowerCase();
@@ -488,39 +487,24 @@ async function nativeSessionsSearch(args) {
   // (même room gateway, même job cron, ou même source) ; null = accès complet (web / hors run)
   const allowed = await allowedSessionIds();
   if (SESSIONS_MODE === 'db') {
-    // P2.9 — search en base : SELECT sur entries (data = JSON brut de l'entrée), LIKE %q%
-    // (FTS5 arrive en P2.8), scopé au périmètre du run. AUCUN accès à sessions.json ici.
+    // P2.8 — search en base par FTS5 (entries_fts trigram, bm25 + snippet, repli LIKE < 3 car.)
+    // via searchSessions(STATE_DB, …) (src/core/search.js), scopé au périmètre du run
+    // (sessionIds = allowedSessionIds, S6 — ensemble vide = fail-closed, aucun hit).
+    // AUCUN accès à sessions.json ici.
     const total = Number(STATE_DB.prepare('SELECT COUNT(*) AS c FROM sessions').get().c) || 0;
     const scopedCount = allowed ? allowed.size : total;
-    let sql =
-      'SELECT e.session_id AS sessionId, e.ts AS ts, e.data AS blob, s.title AS title, s.kind AS kind, s.profile AS profile ' +
-      "FROM entries e JOIN sessions s ON s.id = e.session_id WHERE e.data LIKE ? ESCAPE '\\'";
-    const params = ['%' + likeEscape(q) + '%'];
-    if (allowed) {
-      if (allowed.size) {
-        sql += ` AND e.session_id IN (${[...allowed].map(() => '?').join(',')})`;
-        params.push(...[...allowed]);
-      } else {
-        sql += ' AND 1 = 0'; // périmètre vide (fail-closed) : aucun hit
+    const result = searchSessions(STATE_DB, q, { limit: 20, sessionIds: allowed || undefined });
+    // extrait affichable long (120/240 car.) depuis entries.text autour du match — le snippet
+    // FTS (12 trigrammes) sert au highlight, ici on veut le contexte lisible complet
+    const textStmt = STATE_DB.prepare('SELECT text FROM entries WHERE session_id = ? AND seq = ?');
+    const hits = result.hits.map((h) => {
+      let snippet = h.snippet;
+      if (h.seq != null) {
+        const row = textStmt.get(h.sessionId, h.seq);
+        if (row && row.text != null) snippet = snippetAround(row.text, q);
       }
-    }
-    sql += ' ORDER BY s.rowid, e.seq LIMIT 500';
-    const rows = STATE_DB.prepare(sql).all(...params);
-    const hits = [];
-    for (const r of rows) {
-      const blob = String(r.blob || '');
-      const i = blob.toLowerCase().indexOf(q);
-      if (i < 0) continue;
-      hits.push({
-        sessionId: r.sessionId,
-        title: r.title || null,
-        kind: r.kind || 'vibe',
-        profile: r.profile || null,
-        ts: r.ts || null,
-        snippet: blob.slice(Math.max(0, i - 120), i + 240),
-      });
-      if (hits.length >= 20) break;
-    }
+      return { ...h, snippet };
+    });
     const scopeNote = allowed
       ? ` — accès restreint à votre source/room (${scopedCount}/${total} session(s) visibles, source « ${RUN_SOURCE_RAW} »)`
       : '';
@@ -1313,7 +1297,7 @@ function nativeMemorySearch(args) {
 const NATIVE_TOOLS = [
   {
     name: 'vcw_sessions_search',
-    description: 'Recherche plein texte dans l\'historique des conversations (P2.9 : data/state.db, table entries, LIKE — si state.db est absent, repli lecture seule sur data/sessions.json). À utiliser pour retrouver une info discutée précédemment.',
+    description: 'Recherche plein texte dans l\'historique des conversations (P2.8/P2.9 : data/state.db, FTS5 bm25+snippet sur entries_fts, repli LIKE si < 3 caractères — si state.db est absent, repli lecture seule sur data/sessions.json). À utiliser pour retrouver une info discutée précédemment.',
     inputSchema: { type: 'object', properties: { q: { type: 'string', description: 'texte à rechercher (>= 2 caractères)' } }, required: ['q'] },
     run: nativeSessionsSearch,
   },

@@ -319,14 +319,38 @@ api('GET', '/api/sessions', ({ res }) => {
 // addendum v8 — recherche plein texte dans les discussions (façon Hermes « sessions search »).
 // ENREGISTRÉE AVANT /api/sessions/:id : le routeur prend la 1re route qui match, et « search »
 // validerait sinon RE_ID comme id de session.
+// P2.8 — FTS5 (bm25 + snippet, repli LIKE < 3 car.) directement sur state.db via
+// searchSessions(stateDb, q, …) : plus de rechargement de toutes les sessions en mémoire.
+// Filtres optionnels whitelistés : limit (défaut 20, max 100), profile (ID_RE), gateway.
 api('GET', '/api/sessions/search', ({ res, query, ip }) => {
   const q = typeof query.q === 'string' ? query.q : '';
   if (q.trim().length < 2) {
     return httpError(res, 400, 'bad_request', 'paramètre q requis (>= 2 caractères)');
   }
-  // P2.5 — listSessions() ne renvoie plus les transcripts : on recharge chaque session (avec entries)
-  // via getSession avant la recherche plein texte (la recherche FTS5 en base arrive en P2.8).
-  const result = searchSessions(store.listSessions().map((m) => store.getSession(m.id)), q);
+  let limit;
+  if (query.limit !== undefined && query.limit !== '') {
+    if (typeof query.limit !== 'string' || !/^\d+$/.test(query.limit)) {
+      return httpError(res, 400, 'bad_request', 'limit invalide (entier >= 1 attendu)');
+    }
+    limit = Number(query.limit);
+    if (limit < 1) return httpError(res, 400, 'bad_request', 'limit invalide (entier >= 1 attendu)');
+    if (limit > 100) limit = 100; // max 100 (SEARCH_LIMIT_MAX, search.js)
+  }
+  let profile;
+  if (query.profile !== undefined && query.profile !== '') {
+    if (typeof query.profile !== 'string' || !ID_RE.test(query.profile)) {
+      return httpError(res, 400, 'bad_request', 'profile invalide (attendu ^[A-Za-z0-9_-]{1,64}$)');
+    }
+    profile = query.profile;
+  }
+  let gateway;
+  if (query.gateway !== undefined && query.gateway !== '') {
+    if (typeof query.gateway !== 'string' || !/^[A-Za-z0-9_:.-]{1,160}$/.test(query.gateway)) {
+      return httpError(res, 400, 'bad_request', 'gateway invalide (attendu ^[A-Za-z0-9_:.-]{1,160}$)');
+    }
+    gateway = query.gateway;
+  }
+  const result = searchSessions(stateDb, q, { limit, profile, gateway }); // limit undefined → défaut 20
   audit(ip, 'sessions.search', `len:${q.trim().length}`, `hits:${result.hits.length}`); // jamais la requête elle-même
   sendJson(res, 200, result);
 });

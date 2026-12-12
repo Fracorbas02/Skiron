@@ -1,12 +1,147 @@
 // src/core/search.js — recherche plein texte dans les sessions (façon Hermes « sessions search »).
-// Fonction pure (testable) utilisée par GET /api/sessions/search (server.js) et le pont MCP.
+// Façade unique searchSessions(source, q, opts), deux moteurs :
+// - source = handle db (openStateDb, a une méthode .prepare) → P2.8 : FTS5 sur entries_fts
+//   (trigram remove_diacritics) : MATCH en phrase exacte échappée, tri bm25(entries_fts) puis
+//   ts desc, snippet(entries_fts, 0, '…', '…', '…', 12) pour le highlight, jointure sessions
+//   pour les métadonnées, filtres optionnels profile/gateway/since (+ sessionIds pour le
+//   scoping S6 du pont MCP) ; repli LIKE %q% (échappé) si q < 3 car. (min d'un trigram).
+//   AUCUNE syntaxe MATCH n'est exposée à l'utilisateur : la requête est toujours quotée.
+// - source = tableau de sessions (legacy) ou store (listSessions/getSession) → balayage en
+//   mémoire (indexOf sur le JSON des entries), comportement historique inchangé.
+// Utilisée par GET /api/sessions/search (server.js) et le pont MCP (vcw_sessions_search).
 
 export const SEARCH_MIN_Q = 2;
 export const SEARCH_MAX_HITS = 20;
+export const SEARCH_LIMIT_MAX = 100; // P2.8 — plafond dur de `limit` (route web + MCP, option `max`)
+export const FTS_MIN_Q = 3; // P2.8 — sous 3 car. aucun trigram n'est indexable → repli LIKE %q%
+
+// P2.8 — échappement FTS5 COMPLET : la requête utilisateur est placée entre guillemets doubles
+// (phrase exacte) et les " internes sont doublées (escape FTS5) → aucun opérateur MATCH
+// (AND/OR/NOT/NEAR/*, préfixe *, colonne:, ^) n'est jamais interprété : recherche littérale.
+export function ftsPhrase(q) {
+  return '"' + String(q ?? '').replace(/"/g, '""') + '"';
+}
+
+// P2.8 — échappement LIKE (\, %, _) : la requête est passée en paramètre, jamais concaténée.
+export function likeEscape(q) {
+  return String(q ?? '').replace(/[\\%_]/g, (c) => '\\' + c);
+}
+
+// P2.8 — pliage comparable au tokenizer trigram (remove_diacritics 1 + casse) : sert à
+// retrouver une occurrence dans le texte ORIGINAL (ex. « memoire » → « Mémoire »).
+export function foldText(s) {
+  return String(s ?? '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+}
+
+// P2.8 — extrait affichable (120/240 car.) autour de la 1re occurrence de q dans text,
+// insensible à la casse et aux accents (si introuvable : début du texte tronqué).
+export function snippetAround(text, q, before = 120, after = 240) {
+  const t = String(text ?? '');
+  if (!t) return '';
+  const i = foldText(t).indexOf(foldText(q));
+  if (i < 0) return t.slice(0, before + after);
+  return t.slice(Math.max(0, i - before), i + after);
+}
+
+// P2.8 — recherche FTS5 dans state.db. db = handle openStateDb() (src/core/db.js).
+// opts : { limit = 20, max = 100, profile, gateway, since, sessionIds }.
+// - limit : nb max de hits (défaut 20), borné par max (défaut 100) ;
+// - profile / gateway : filtre égalité sur les colonnes sessions (whitelistés par l'appelant) ;
+// - since : filtre e.ts >= since (epoch ms ou date ISO parsable) ;
+// - sessionIds : Set/tableau d'ids autorisés (scoping S6) — ensemble vide = aucun hit (fail-closed).
+// Retourne { q, totalSessions, hits:[{ sessionId, seq, title, kind, profile, gateway, source, ts, snippet }] }.
+function searchSessionsDb(db, q, opts = {}) {
+  const { limit = SEARCH_MAX_HITS, max = SEARCH_LIMIT_MAX, profile, gateway, since, sessionIds } = opts || {};
+  const query = String(q ?? '').trim().toLowerCase();
+  const totalSessions = Number(db.prepare('SELECT COUNT(*) AS c FROM sessions').get().c) || 0;
+  const hits = [];
+  if (query.length < SEARCH_MIN_Q) return { q: query, totalSessions, hits };
+
+  const maxLim = Math.max(1, Math.floor(Number(max)) || SEARCH_LIMIT_MAX);
+  let lim = Math.floor(Number(limit));
+  if (!Number.isFinite(lim) || lim < 1) lim = SEARCH_MAX_HITS;
+  lim = Math.min(lim, maxLim);
+
+  // filtres optionnels — toujours en paramètres SQL (jamais de concaténation de valeurs)
+  const where = [];
+  const params = [];
+  if (profile != null && String(profile) !== '') { where.push('s.profile = ?'); params.push(String(profile)); }
+  if (gateway != null && String(gateway) !== '') { where.push('s.gateway = ?'); params.push(String(gateway)); }
+  let sinceN = NaN;
+  if (since != null && since !== '') {
+    sinceN = Number.isFinite(Number(since)) ? Number(since) : Date.parse(String(since));
+  }
+  if (Number.isFinite(sinceN)) { where.push('e.ts >= ?'); params.push(sinceN); }
+  if (sessionIds != null) {
+    const ids = [...sessionIds].map(String);
+    if (ids.length) {
+      where.push(`e.session_id IN (${ids.map(() => '?').join(',')})`);
+      params.push(...ids);
+    } else {
+      where.push('1 = 0'); // périmètre vide (fail-closed) : aucun hit
+    }
+  }
+  const whereSql = where.length ? ' AND ' + where.join(' AND ') : '';
+
+  if (query.length < FTS_MIN_Q) {
+    // repli LIKE %q% (q < 3 car. : aucun trigram indexable) — motif échappé, ESCAPE '\'
+    const rows = db.prepare(
+      `SELECT e.session_id AS sessionId, e.seq AS seq, e.ts AS ts, e.text AS text,
+              s.title AS title, s.kind AS kind, s.profile AS profile, s.gateway AS gateway, s.source AS source
+         FROM entries e JOIN sessions s ON s.id = e.session_id
+        WHERE e.text LIKE ? ESCAPE '\\'${whereSql}
+        ORDER BY e.ts DESC, e.seq DESC
+        LIMIT ?`
+    ).all('%' + likeEscape(query) + '%', ...params, lim);
+    for (const r of rows) {
+      hits.push({
+        sessionId: r.sessionId,
+        seq: r.seq,
+        title: r.title || null,
+        kind: r.kind || 'vibe',
+        profile: r.profile || null,
+        gateway: r.gateway || null,
+        source: r.source || null,
+        ts: r.ts || null,
+        snippet: snippetAround(r.text, query),
+      });
+    }
+    return { q: query, totalSessions, hits };
+  }
+
+  // FTS5 : MATCH en phrase exacte échappée (ftsPhrase), tri bm25(entries_fts) ASC (meilleur
+  // rang d'abord, bm25 est négatif) puis ts DESC, snippet(...) pour le highlight.
+  const rows = db.prepare(
+    `SELECT e.session_id AS sessionId, e.seq AS seq, e.ts AS ts,
+            bm25(entries_fts) AS rank,
+            snippet(entries_fts, 0, '…', '…', '…', 12) AS snippet,
+            s.title AS title, s.kind AS kind, s.profile AS profile, s.gateway AS gateway, s.source AS source
+       FROM entries_fts
+       JOIN entries e ON e.rowid = entries_fts.rowid
+       JOIN sessions s ON s.id = e.session_id
+      WHERE entries_fts MATCH ?${whereSql}
+      ORDER BY rank, e.ts DESC
+      LIMIT ?`
+  ).all(ftsPhrase(query), ...params, lim);
+  for (const r of rows) {
+    hits.push({
+      sessionId: r.sessionId,
+      seq: r.seq,
+      title: r.title || null,
+      kind: r.kind || 'vibe',
+      profile: r.profile || null,
+      gateway: r.gateway || null,
+      source: r.source || null,
+      ts: r.ts || null,
+      snippet: String(r.snippet ?? ''),
+    });
+  }
+  return { q: query, totalSessions, hits };
+}
 
 // sessions : liste des sessions (avec entries). q : texte recherché (>= 2 car., insensible à la casse).
 // Retourne { q, totalSessions, hits:[{ sessionId, title, kind, profile, projectId, ts, snippet }] }.
-export function searchSessions(sessions, q, { limit = SEARCH_MAX_HITS, before = 120, after = 240 } = {}) {
+function searchSessionsInMemory(sessions, q, { limit = SEARCH_MAX_HITS, before = 120, after = 240 } = {}) {
   const query = String(q ?? '').trim().toLowerCase();
   const list = Array.isArray(sessions) ? sessions : [];
   const hits = [];
@@ -30,6 +165,19 @@ export function searchSessions(sessions, q, { limit = SEARCH_MAX_HITS, before = 
     }
   }
   return { q: query, totalSessions: list.length, hits };
+}
+
+// Façade searchSessions(source, q, opts) — dispatch selon la source :
+// handle db (a .prepare) → FTS5 (P2.8) ; store (listSessions/getSession) ou tableau de
+// sessions → balayage en mémoire (legacy) ; autre → résultat vide (jamais de throw).
+export function searchSessions(source, q, opts = {}) {
+  if (Array.isArray(source)) return searchSessionsInMemory(source, q, opts);
+  if (source && typeof source.prepare === 'function') return searchSessionsDb(source, q, opts);
+  if (source && typeof source.listSessions === 'function' && typeof source.getSession === 'function') {
+    // store sans handle db exposé : on recharge les sessions (avec entries) et on balaye en mémoire
+    return searchSessionsInMemory(source.listSessions().map((m) => source.getSession(m.id)), q, opts);
+  }
+  return { q: String(q ?? '').trim().toLowerCase(), totalSessions: 0, hits: [] };
 }
 
 // Extrait le texte affichable d'une entry de journal vibe (pour l'export markdown).
