@@ -14,6 +14,9 @@ export const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.
 // (BASH_ENV, ENV, LD_PRELOAD, LD_LIBRARY_PATH, IFS, PS4, NODE_OPTIONS, PYTHONPATH, …) sont
 // TOUJOURS retirées, et le PATH des fils est ÉPINGLÉ (CHILD_PATH_DEFAULT, sauf
 // VIBECODEWEB_CHILD_PATH explicite) pour bloquer le PATH hijack (faux binaire prioritaire).
+// S7i — de plus : PAGER, EDITOR, VISUAL, GREP_OPTIONS et LS_COLORS sont TOUJOURS retirés
+// (paginateur/éditeur exécutés par les outils système, options grep injectées) ; TERM est gardé
+// (inerte sans tty).
 // Le CLI vibe s'authentifie via sa propre config (~/.vibe/config.toml) ;
 // VIBECODEWEB_DATA_DIR / VIBECODEWEB_HOME_DIR sont conservés (le pont MCP en a besoin).
 
@@ -42,6 +45,11 @@ const ENV_DENYLIST = new Set([
   'RUBYOPT', // options ruby (-r…)
   'PERL5OPT', 'PERL5LIB', // options/lib perl (-e…)
   'NODE_OPTIONS', // options node (--require/--import de code arbitraire)
+  // S7i — variables qui reparamètrent le comportement des fils (paginateur/éditeur exécutés par
+  // les outils système, options grep injectées, thème ls évalué…) : PAGER/EDITOR/VISUAL sont lus
+  // par man/git/… et exécutés comme commandes, GREP_OPTIONS injecte des options à chaque grep fils,
+  // LS_COLORS est évalué par ls. TERM est GARDÉ (inerte sans tty).
+  'PAGER', 'EDITOR', 'VISUAL', 'GREP_OPTIONS', 'LS_COLORS',
 ]);
 
 // M4 — filtre générique : TOUTE variable d'env dont le NOM matche ce motif est retirée

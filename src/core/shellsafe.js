@@ -109,12 +109,33 @@
  *      (date -s/--set), « compile », « change » en options exactes, et les fragments « compile »,
  *      « set », « change » ajoutés à DANGEROUS_OPTION_FRAGMENTS.
  *
+ * RÈGLE (S7i) — derniers ajustements du relecteur verify-S7h sur b5bc966 (faux positifs d'options
+ * bénignes + résidu allowDashArgs) :
+ *   1. les LETTRES ISOLÉES sont RETIRÉES de DANGEROUS_OPTIONS (« f », « s », « c », « t », « e »,
+ *      « o »… bloquaient des témoins sains : cut -f, grep -E/-c, tail -f, wc -c, ls -t, head -c,
+ *      stat -c…). Audit du relecteur (--help complet des 37 programmes de SAFE_PROGRAMS) : AUCUN
+ *      programme allowlisté n'a d'option d'écriture/exécution en option COURTE (vérifié sur la
+ *      machine : « ls -o » = « -l » sans le groupe, bénin). La denylist ne garde donc QUE les
+ *      options LONGUES (noms complets de DANGEROUS_OPTIONS + DANGEROUS_OPTION_FRAGMENTS) ; les
+ *      clusters courts ne sont plus testés lettre par lettre (sans lettres isolées dans la denylist
+ *      ils ne peuvent plus matcher — sûr par l'audit ci-dessus). Le test du NOM LONG COMPLET + des
+ *      fragments + du PRÉFIXE GNU (≥ 2 car.) d'une option longue dangereuse est conservé ;
+ *   2. nouveaux fragments dangereux : « follow », « retry », « paginat » (tail --follow/--retry,
+ *      diff --paginate — processus long / paginateur, DoS) ajoutés à DANGEROUS_OPTION_FRAGMENTS ;
+ *   3. isDangerousOption est appliquée à la TÊTE d'option (avant « = ») de chaque MOT RÉSOLU
+ *      contenant un placeholder, MÊME avec allowDashArgs:true (résidu point 3 du relecteur : une
+ *      valeur « --output=/x » avec allowDashArgs ne doit pas passer l'option dangereuse). La règle
+ *      « - » générale (refus des valeurs en « - ») reste levée par allowDashArgs, mais la denylist
+ *      d'options dangereuses s'applique TOUJOURS.
+ *
  * buildArgv(tpl, values, opts) → { ok:true, cmd, args } | { ok:false, reason } PUR : rejoue
  * TOUS les checks statiques du mode argv (whitelist + premier mot) puis découpe le template sur
  * les espaces, remplace chaque placeholder dans chaque mot par la valeur BRUTE (argToString :
  * string directe, sinon JSON.stringify) — le mot entier devient UN élément d'argv (une valeur
  * « a b $(touch x) 'c' » reste un seul argument, jamais découpée ni réinterprétée) — puis applique
- * la règle « - » sur chaque mot résolu contenant un placeholder.
+ * la règle « - » sur chaque mot résolu contenant un placeholder, ET (S7i) la denylist d'options
+ * dangereuses sur la TÊTE d'option (avant « = ») de chaque mot résolu contenant un placeholder,
+ * MÊME avec allowDashArgs:true.
  *
  * isNegativeNumber(v) — /^-\d+(\.\d+)?([eE][+-]?\d+)?$/ : une valeur d'argument commençant par
  * « - » est refusée par défaut (risque d'option, ex. --output=/chemin) SAUF si c'est un nombre
@@ -214,63 +235,69 @@ export const RE_URL = /^[a-z][a-z0-9+.-]*:\/\//i;
 // soumise au netguard : seul http/https passe à la suite, tout autre schéma est bloqué.
 export const RE_SCHEME = /^[a-z][a-z0-9+.-]*:/i;
 
-/* ================= S7g + S7h — denylist d'options dangereuses (mot du template commençant par « - ») =================
+/* ================= S7g + S7h + S7i — denylist d'options dangereuses (mot du template commençant par « - ») =================
  * La relecture de 2105274 a prouvé que des options d'écriture/exécution de fichiers passent en
  * argument séparé (« ls -o {{o}} {{i}} », « sort --compress-program {{c}} {{f}} » — forme espace qui
  * contournait RE_KEYVAL_PH). La relecture de 0b8c055 a prouvé en plus que la denylist ne découpait NI
  * les clusters courts (« file -Cb … » : « C » = --compile) NI les abréviations GNU (« file --comp … » :
- * getopt_long accepte tout préfixe non ambigu, « --comp » = « --compile »). Règle : tout mot du
- * template commençant par « - » est normalisé (tirets retirés, lowercase) sur sa partie LITTÉRALE
- * (avant un éventuel placeholder) et refusé si le résultat est dans DANGEROUS_OPTIONS, contient un
- * fragment de DANGEROUS_OPTION_FRAGMENTS, est un cluster court dont UNE lettre est dans la denylist,
- * ou est une option longue dont la tête est un préfixe (≥ 2 car.) d'un nom/fragment de la denylist.
- * Les options bénignes restent OK : « ls -la {{d}} », « grep -i {{q}} f.txt », « head -n 5 {{f}} » passent. */
+ * getopt_long accepte tout préfixe non ambigu, « --comp » = « --compile »).
+ * Règle : tout mot du template commençant par « - » est normalisé (tirets retirés, lowercase) sur sa
+ * partie LITTÉRALE (avant un éventuel placeholder) et refusé si le résultat est dans
+ * DANGEROUS_OPTIONS, contient un fragment de DANGEROUS_OPTION_FRAGMENTS, ou est une option LONGUE
+ * dont la tête est un préfixe (≥ 2 car.) d'un nom/fragment de la denylist.
+ * S7i — seules les options LONGUES sont dans la denylist : les LETTRES ISOLÉES (« o », « e », « c »,
+ * « t », « f », « s »…) sont RETIRÉES (faux positifs : cut -f, grep -E/-c, tail -f, wc -c, ls -t,
+ * head -c, stat -c…). Audit du relecteur (--help complet des 37 programmes de SAFE_PROGRAMS) : aucun
+ * programme allowlisté n'a d'option d'écriture/exécution en option courte, donc les clusters courts
+ * ne sont plus testés lettre par lettre (ils ne matcheraient plus de toute façon sans lettres
+ * isolées dans la denylist). Les options bénignes restent OK : « ls -la {{d}} », « grep -i {{q}} f.txt »,
+ * « head -n 5 {{f}} », « cut -d, -f1 {{f}} » passent. */
 export const DANGEROUS_OPTIONS = new Set([
-  'o', 'output', 'compress-program', 'files0-from', 'to-command', 'exec', 'sh-exec',
-  'e', 'c', 't', 'tempdir', 'eval', 'load', 'plugin', 'init', 'rcfile', 'script',
+  'output', 'compress-program', 'files0-from', 'to-command', 'exec', 'sh-exec',
+  'tempdir', 'eval', 'load', 'plugin', 'init', 'rcfile', 'script',
   'command', 'pager', 'editor', 'sshcommand', 'fsmonitor',
   // S7h — options d'écriture/état système de « file »/« date »/« hostname » (retirés de l'allowlist,
-  // denylist en défense en profondeur) : « f » = hostname -F (écrit le hostname depuis un fichier),
-  // « s »/« set » = date -s/--set (modifie l'horloge), « compile » = file --compile (écrit <m>.mgc),
+  // denylist en défense en profondeur), en noms LONGS uniquement (S7i : lettres isolées retirées) :
+  // « set » = date --set (modifie l'horloge), « compile » = file --compile (écrit <m>.mgc),
   // « change » (famille --change-* de date/file).
-  'f', 's', 'set', 'compile', 'change',
+  'set', 'compile', 'change',
 ]);
 export const DANGEROUS_OPTION_FRAGMENTS = [
   'output', 'compress', 'compile', 'to-command', 'exec', 'eval', 'pager', 'editor', 'ssh',
   'fsmonitor', 'files0-from', 'temp', 'command', 'set', 'change',
+  // S7i — processus long / paginateur (DoS) : tail --follow/--retry, diff --paginate
+  'follow', 'retry', 'paginat',
 ];
 
 /**
- * Vrai si l'option (mot en « - ») est dangereuse (écriture/exécution/état système).
+ * Vrai si l'option (mot en « - ») est dangereuse (écriture/exécution/état système/process long).
  * Normalisation : tirets retirés, lowercase ; la tête avant un éventuel « = » est testée aussi
- * (« -o=x » → « o », « --output=y » → « output »). Puis (S7h) :
- * - cluster COURT « -xyz » (un seul tiret) : CHAQUE lettre x, y, z est testée contre DANGEROUS_OPTIONS
- *   (« -Cb » → « c » → dangereux) ;
- * - option LONGUE « --abc » : le nom complet est testé contre la denylist ET chaque fragment, et la
- *   tête est aussi comparée comme PRÉFIXE (≥ 2 caractères) de tout nom/fragment de la denylist —
- *   « --comp » est un préfixe de « compress-program »/« compile » (abréviation GNU acceptée par
- *   getopt_long) → dangereux.
+ * (« --output=y » → « output »). S7i — options LONGUES uniquement (plus de lettres isolées dans la
+ * denylist, donc plus de test lettre par lettre des clusters courts — sûr : aucun des 37 programmes
+ * de SAFE_PROGRAMS n'a d'option courte d'écriture/exécution, audit --help complet) :
+ * - option LONGUE « --abc » : le NOM COMPLET est testé contre DANGEROUS_OPTIONS ET chaque fragment
+ *   de DANGEROUS_OPTION_FRAGMENTS, et la tête (avant « = ») est aussi comparée comme PRÉFIXE
+ *   (≥ 2 caractères) de tout nom/fragment de la denylist — « --comp » est un préfixe de
+ *   « compress-program »/« compile » (abréviation GNU acceptée par getopt_long) → dangereux ;
+ * - un mot en un seul tiret dont le nom complet (après retrait du tiret) est un nom long de la
+ *   denylist reste dangereux aussi (« -output » → « output »).
  */
 export function isDangerousOption(opt) {
   const raw = String(opt || '');
   if (!raw.startsWith('-')) return false;
   const n = raw.replace(/^-+/, '').toLowerCase();
   if (!n) return false;
-  const head = n.split('=', 1)[0]; // « -o=x » → « o » ; « --output=y » → « output »
+  const head = n.split('=', 1)[0]; // « --output=y » → « output »
   // nom complet (ou tête avant « = ») dans la denylist
   if (DANGEROUS_OPTIONS.has(n)) return true;
   if (DANGEROUS_OPTIONS.has(head)) return true;
-  // fragments contenus (« --output-delimiter » contient « output », « --compile » contient « compile »)
+  // fragments contenus (« --output-delimiter » contient « output », « --compile » contient « compile »,
+  // « --follow » contient « follow », « --paginate » contient « paginat »…)
   if (DANGEROUS_OPTION_FRAGMENTS.some((f) => n.includes(f))) return true;
-  if (raw.startsWith('--')) {
-    // S7h — option LONGUE : abréviation GNU (préfixe non ambigu d'une option dangereuse)
-    if (head.length >= 2) {
-      for (const d of DANGEROUS_OPTIONS) if (d.length > 1 && d.startsWith(head)) return true;
-      for (const f of DANGEROUS_OPTION_FRAGMENTS) if (f.startsWith(head)) return true;
-    }
-  } else {
-    // S7h — cluster COURT « -xyz » : chaque lettre x, y, z est testée individuellement
-    for (const ch of head) if (DANGEROUS_OPTIONS.has(ch)) return true;
+  if (raw.startsWith('--') && head.length >= 2) {
+    // option LONGUE : abréviation GNU (préfixe non ambigu d'une option dangereuse)
+    for (const d of DANGEROUS_OPTIONS) if (d.length > 1 && d.startsWith(head)) return true;
+    for (const f of DANGEROUS_OPTION_FRAGMENTS) if (f.startsWith(head)) return true;
   }
   return false;
 }
@@ -428,17 +455,22 @@ function reasonKeyValPlaceholder(word) {
   );
 }
 
-// S7g/S7h — message explicite du refus d'une option dangereuse (mot littéral en « - »).
+// S7g/S7h/S7i — message explicite du refus d'une option dangereuse (mot littéral en « - », ou
+// tête d'option d'un mot RÉSOLU contenant un placeholder — S7i, même avec allowDashArgs:true).
 function reasonDangerousOption(word) {
   return (
-    `template refusé (audit S7g/S7h) — l'option « ${String(word).slice(0, 60)} » (mot du template commençant par « - ») ` +
-    "est dans la DENYLIST d'options dangereuses (écriture/exécution de fichiers, de commandes ou état " +
-    'système : -o/--output, --compress-program, --files0-from, --to-command, --exec/--sh-exec, -e, -c, -t/-T, ' +
+    `template refusé (audit S7g/S7h/S7i) — l'option « ${String(word).slice(0, 60)} » (mot en « - ») ` +
+    "est dans la DENYLIST d'options dangereuses (écriture/exécution de fichiers, de commandes, état " +
+    'système ou process long : --output, --compress-program, --files0-from, --to-command, --exec/--sh-exec, ' +
     '--tempdir, --eval, --load, --plugin, --init, --rcfile, --script, --command, --pager, --editor, ' +
-    '--sshCommand, --fsmonitor, -f/-F (hostname -F), -s/--set (date --set), --compile/--change (file --compile), ' +
-    'ou toute option contenant output/compress/compile/to-command/exec/eval/pager/editor/ssh/fsmonitor/' +
-    'files0-from/temp/command/set/change ; S7h : les clusters courts sont découpés lettre par lettre (-Cb → c) ' +
-    'et les abréviations GNU d’options longues sont refusées (--comp = --compile/--compress-program))'
+    '--sshCommand, --fsmonitor, --set (date --set), --compile/--change (file --compile), ' +
+    '--follow/--retry (tail), --paginate (diff), ou toute option longue contenant ' +
+    'output/compress/compile/to-command/exec/eval/pager/editor/ssh/fsmonitor/files0-from/temp/command/' +
+    'set/change/follow/retry/paginat ; S7i : seules les options LONGUES sont testées (les lettres ' +
+    'isolées -o/-e/-c/-t/-f/-s sont bénignes pour les 37 programmes allowlistés, audit --help), les ' +
+    'abréviations GNU d’options longues sont refusées (--comp = --compile/--compress-program), et la ' +
+    'denylist s’applique aussi à la tête d’option d’un mot RÉSOLU contenant un placeholder, même avec ' +
+    'allowDashArgs:true (une valeur « --output=/x » ne passe pas))'
   );
 }
 
@@ -487,10 +519,10 @@ function checkArgvStatic(s, opts) {
   for (const w of tplWords) {
     if (RE_KEYVAL_PH.test(w)) return { ok: false, reason: reasonKeyValPlaceholder(w) };
   }
-  // S7g/S7h — DENYLIST d'options dangereuses sur la partie LITTÉRALE de tout mot commençant par « - »
-  // (pas seulement les mots avec placeholder : « ls -o {{o}} {{i}} », « grep --exec {{q}} f »… ;
-  // S7h : clusters courts découpés lettre par lettre et abréviations GNU de longues bloquées dans
-  // isDangerousOption — « file -Cb … », « file --comp … », « date --set … », « hostname -F … »).
+  // S7g/S7h/S7i — DENYLIST d'options dangereuses sur la partie LITTÉRALE de tout mot commençant
+  // par « - » (pas seulement les mots avec placeholder : « grep --exec {{q}} f »… ; S7i : options
+  // LONGUES uniquement — « grep -c {{ref}} f.txt » passe, « tail --follow {{f}} » est refusé).
+  // Les mots RÉSOLUS contenant un placeholder sont testés après substitution dans buildArgv.
   for (const w of tplWords) {
     if (!w.startsWith('-')) continue;
     const head = w.split('{{', 1)[0]; // partie littérale avant un éventuel placeholder
@@ -540,6 +572,10 @@ export function checkTemplateSafe(tpl, opts) {
  * SEUL élément d'argv — puis applique sur chaque MOT RÉSOLU :
  *   - S7e règle « - » (word.startsWith('-') sur le mot final, pas sur la valeur brute), seulement
  *     pour les mots contenant un placeholder : refusé sauf allowDashArgs ou nombre négatif ;
+ *   - S7i — denylist d'options dangereuses (isDangerousOption sur la TÊTE avant « = » du mot
+ *     résolu) pour chaque mot contenant un placeholder commençant par « - », MÊME avec
+ *     allowDashArgs:true : la règle « - » générale est levée par allowDashArgs, mais une valeur
+ *     « --output=/x » ne doit pas passer l'option dangereuse ;
  *   - S7f règle 3 + S7g : un mot résolu commençant par « schéma: » (RE_SCHEME, avec OU sans « // »)
  *     doit passer le netguard (isBlockedUrl → isBlockedIp de core/netguard.js ; points finaux du
  *     hostname retirés) ;
@@ -561,8 +597,18 @@ export function buildArgv(tpl, values, opts) {
     // S7e — règle « - » sur le MOT RÉSOLU (pas la valeur brute) : « ls -{{q}} » avec q=l → « -l »
     // = option → refusé. Seuls les mots contenant un placeholder sont testés (les mots littéraux
     // du template sont le choix de l'auteur : « grep -c {{q}} f » passe).
-    if (hadPh && w.startsWith('-') && !isNegativeNumber(w) && !allowDashArgs) {
-      return { ok: false, reason: reasonDashWord(w) };
+    // S7i — AVANT la règle « - », la DENYLIST d'options dangereuses s'applique à la TÊTE d'option
+    // (avant « = ») de chaque mot résolu contenant un placeholder commençant par « - », MÊME avec
+    // allowDashArgs:true : la règle « - » générale est levée par allowDashArgs, mais une valeur
+    // « --output=/x » (ou « --follow », « --paginate=x »…) ne doit pas passer l'option dangereuse.
+    if (hadPh && w.startsWith('-')) {
+      const optHead = w.split('=', 1)[0]; // tête d'option avant « = » : « --output=/x » → « --output »
+      if (isDangerousOption(optHead)) {
+        return { ok: false, reason: reasonDangerousOption(w) };
+      }
+      if (!isNegativeNumber(w) && !allowDashArgs) {
+        return { ok: false, reason: reasonDashWord(w) };
+      }
     }
     // S7f règle 3 + S7g — tout mot RÉSOLU commençant par « schéma: » passe le netguard (tout schéma
     // non http(s) refusé, même sans « // » : file:/etc/passwd ; hostname à points finaux retiré :
