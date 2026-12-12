@@ -6039,9 +6039,11 @@ async function onSessionFork() {
  * GET  /api/backup/export  → pièce jointe JSON (Content-Disposition attachment
  *     filename="vibecodeweb-backup-….json") : fetch credentials same-origin → blob → <a download>
  *     (même pattern que onSessionExport / onToolExport).
- * POST /api/backup/restore  body = bundle JSON (≤ 1 MiB) → 200 { ok, restored:{ dataFiles, sessions,
+ * POST /api/backup/restore  body = bundle JSON (≤ 64 MiB) → 200 { ok, restored:{ dataFiles, sessions,
  *     teams, projects, profiles, skills, vibeAgents }, restartRequired:true } ; 400 → message de l'API
  *     en bannière. Toute mutation passe par api() (header X-Requested-With). */
+// Plafond du bundle côté serveur : maxBody de la route (src/features/backup.js) — ne PAS remettre 1 MiB ici.
+const MAX_BACKUP_BUNDLE_BYTES = 64 * 1024 * 1024; // 64 MiB
 async function onBackupExport() {
   try {
     const res = await fetch('/api/backup/export', { credentials: 'same-origin' });
@@ -6076,7 +6078,7 @@ async function onBackupRestoreFile(ev) {
   const file = input.files && input.files[0];
   input.value = '';
   if (!file) return;
-  if (file.size > 1024 * 1024) { banner('Bundle trop volumineux : 1 MiB maximum.', true); return; }
+  if (file.size > MAX_BACKUP_BUNDLE_BYTES) { banner('Bundle trop volumineux : 64 MiB maximum.', true); return; }
   if (!confirm('Restaurer « ' + file.name + ' » ? L’état du serveur (sessions, équipes, projets, réglages, profils, skills, agents vibe…) sera écrasé par le contenu du bundle.')) return;
   let parsed;
   try { parsed = JSON.parse(await file.text()); }
