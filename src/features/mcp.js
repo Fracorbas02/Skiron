@@ -12,9 +12,11 @@
  *
  * Zéro dépendance externe — Node >= 20, stdlib uniquement. Voir CONTRACT.md §3/§4/§5.
  * Interface core (src/core/httpd.js) : handler({ req, res, params, query, body, ip }).
- * Les routes enregistrées via app.* ne passent pas par l'enveloppe api() du core :
- * l'auth (cookie vcw_session ou Bearer) et X-Requested-With sur les mutantes sont
- * donc appliquées ici via ctx.auth (contrat §4).
+ * S5 (audit §1) : le core authentifie AVANT de lire le corps pour toute route non publique
+ * (opts.public / handler.routeOpts exposé par wrap()) — les routes features enregistrées via
+ * app.* sans { public: true } passent donc par l'auth du core d'abord ; l'auth (cookie vcw_session
+ * ou Bearer) et X-Requested-With sur les mutantes restent AUSSI appliquées ici via ctx.auth
+ * (contrat §4, défense en profondeur pour les appels directs du handler).
  */
 
 import { spawn } from 'node:child_process';
@@ -87,9 +89,17 @@ export function auditCall(ctx, ip, action, target, status) {
  *  - §4 : auth requise (ctx.auth.authenticate : cookie vcw_session ou Bearer) → 401 + audit
  *  - §4 : X-Requested-With: vibecodeweb exigé sur les méthodes mutantes → 403 + audit
  *  - convertit les erreurs {status, code} en {error, message}, loggue le reste (tronqué) → 500
+ *  - opts { public, maxBody } exposés AU CORE (S5) : la fonction retournée porte `routeOpts`,
+ *    que httpd.add() fusionne avec les opts d'enregistrement (les opts explicites gagnent).
+ *    `public: true` = route publique (ex. webhook WhatsApp) : ni le core ni ce wrap ne
+ *    demandent d'auth/CSRF (protégée autrement, ex. secret de path + HMAC). Par défaut
+ *    (public absent/faux) le core authentifie AVANT de lire le corps (S5) et ce wrap
+ *    re-vérifie auth + CSRF ici (défense en profondeur, appels directs de test).
  */
-export function wrap(ctx, method, pattern, handler) {
-  return async (a, b) => {
+export function wrap(ctx, method, pattern, handler, opts = {}) {
+  const routeOpts = { public: Boolean(opts && opts.public) };
+  if (opts && Number.isFinite(opts.maxBody) && opts.maxBody > 0) routeOpts.maxBody = Math.floor(opts.maxBody);
+  const fn = async (a, b) => {
     let c;
     if (b === undefined && a && typeof a === 'object' && (a.req !== undefined || a.request !== undefined)) {
       c = {
@@ -113,24 +123,27 @@ export function wrap(ctx, method, pattern, handler) {
     }
     const { req, res, ip } = c;
 
-    // §4 — auth (le core n'enveloppe pas les routes features)
-    let authed = true;
-    try {
-      const au = ctx.auth;
-      authed = !au || typeof au.authenticate !== 'function' || Boolean(au.authenticate(req));
-    } catch { authed = false; }
-    if (!authed) {
-      auditCall(ctx, ip, `${method} ${pattern}`, 'auth', 'unauthorized');
-      sendJson(res, 401, { error: 'unauthorized', message: 'authentification requise (cookie vcw_session ou Bearer)' });
-      return;
-    }
-    // §4 — anti-CSRF (defense in depth avec SameSite=Strict)
-    if (MUTANTS.has(method)) {
-      const xw = req && req.headers ? req.headers['x-requested-with'] : undefined;
-      if (xw !== 'vibecodeweb') {
-        auditCall(ctx, ip, `${method} ${pattern}`, 'csrf', 'forbidden');
-        sendJson(res, 403, { error: 'forbidden', message: 'header X-Requested-With: vibecodeweb requis' });
+    // §4 — auth + anti-CSRF (le core a déjà fait cette barrière AVANT lecture du corps pour
+    // les routes non publiques, S5 ; on la garde ici pour les appels directs du handler)
+    if (!routeOpts.public) {
+      let authed = true;
+      try {
+        const au = ctx.auth;
+        authed = !au || typeof au.authenticate !== 'function' || Boolean(au.authenticate(req));
+      } catch { authed = false; }
+      if (!authed) {
+        auditCall(ctx, ip, `${method} ${pattern}`, 'auth', 'unauthorized');
+        sendJson(res, 401, { error: 'unauthorized', message: 'authentification requise (cookie vcw_session ou Bearer)' });
         return;
+      }
+      // §4 — anti-CSRF (defense in depth avec SameSite=Strict)
+      if (MUTANTS.has(method)) {
+        const xw = req && req.headers ? req.headers['x-requested-with'] : undefined;
+        if (xw !== 'vibecodeweb') {
+          auditCall(ctx, ip, `${method} ${pattern}`, 'csrf', 'forbidden');
+          sendJson(res, 403, { error: 'forbidden', message: 'header X-Requested-With: vibecodeweb requis' });
+          return;
+        }
       }
     }
     try {
@@ -148,6 +161,8 @@ export function wrap(ctx, method, pattern, handler) {
       sendJson(res, 500, { error: 'internal', message: 'erreur interne' });
     }
   };
+  fn.routeOpts = routeOpts; // S5 — exposé au core : httpd.add() fusionne avec les opts d'enregistrement
+  return fn;
 }
 
 /* ================= Accès config / env ================= */

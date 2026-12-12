@@ -84,7 +84,7 @@ const auth = createAuth(config, logger);
 const vibe = createVibeBridge({ config, store, logger, sse, audit });
 // addendum v3 §12.4 — pont agents managés Mistral (runs des sessions kind=mistral + équipes)
 const mistral = createMistralBridge({ config, store, logger, sse, audit });
-const { app, handle } = createApp({ publicDir: config.publicDir, logger });
+const { app, handle } = createApp({ publicDir: config.publicDir, logger, auth }); // S5 : `auth` → barrière AVANT lecture du corps dans httpd.handle()
 
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/; // §5.8
 const RE_MODEL = /^[A-Za-z0-9._:/-]{1,64}$/; // B9 — whitelist du nom de modèle (création/import de session)
@@ -112,7 +112,14 @@ function effectiveDefaults() {
   };
 }
 
-// Enveloppe commune : auth (sauf routes publiques) + X-Requested-With obligatoire sur les méthodes mutantes
+// Enveloppe commune : auth (sauf routes publiques) + X-Requested-With obligatoire sur les méthodes mutantes.
+// S5 (audit §1) : le core (httpd.handle) fait DÉJÀ cette barrière AVANT de lire le corps pour toute
+// route non publique (opts.public exposé à l'enregistrement ci-dessous) — un POST non authentifié
+// reçoit son 401 sans que son corps soit bufferisé. Les checks ci-dessous restent en défense en
+// profondeur (appels directs du handler) : pour une route publique, seul X-Requested-With reste
+// exigé ici (ex. POST /api/login), le webhook WhatsApp (gateway.js) n'en a pas besoin (secret de path).
+// Routes publiques du core : UNIQUEMENT /api/health et /api/login ci-dessous (+ webhook WhatsApp
+// dans gateway.js) — ne pas en ajouter sans revue de sécurité.
 function api(method, pattern, handler, opts = {}) {
   app.route(method, pattern, async (ctx) => {
     const { req, res, ip } = ctx;
@@ -125,7 +132,7 @@ function api(method, pattern, handler, opts = {}) {
       return httpError(res, 403, 'forbidden', 'header X-Requested-With: vibecodeweb requis');
     }
     return handler(ctx);
-  }, { maxBody: opts.maxBody });
+  }, { maxBody: opts.maxBody, public: opts.public }); // public exposé au core (S5 : auth avant corps sinon)
 }
 
 function stripEntries(s) {

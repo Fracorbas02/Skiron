@@ -1,10 +1,27 @@
 // src/core/httpd.js — mini-routeur (get/post/put/patch/delete, params :id), parse JSON body (max 1 MiB, 413),
 // headers de sécurité sur CHAQUE réponse (§5.6 + B11 HSTS en https), statiques sûrs depuis public/ (§5.7),
 // 404/500 JSON pour /api, M12 clientIp (X-Forwarded-For si trustProxy), H3 rate-limit global Bearer (429).
+//
+// S5 (audit §1) — pour toute route NON publique (opts.public à l'enregistrement, ou handler.routeOpts
+// posé par wrap() de mcp.js), l'authentification (cookie vcw_session ou Bearer, via l'option `auth` de
+// createApp) et le contrôle anti-CSRF (X-Requested-With: vibecodeweb sur les mutantes) sont faits
+// AVANT parseJsonBody/readBody : un client non authentifié ne peut plus faire bufferiser le plafond
+// d'une route (84 Mio sur /api/sessions/:id/messages, 64 Mio sur /api/backup/restore…). Le corps non
+// lu est drainé (req.resume(), jamais bufferisé) et la réponse 401/403 part immédiatement, même si
+// l'envoi du client n'est pas terminé. Les plafonds maxBody par route (413) s'appliquent donc APRÈS auth.
+// Routes publiques : login + health (server.js) et webhook WhatsApp (gateway.js) — protégées autrement
+// (secret de path + HMAC pour le webhook ; rate-limit login + X-Requested-With pour login).
+// S8 (audit §1) — req.rawBody = Buffer brut du corps, posé AVANT JSON.parse pour TOUTES les lectures
+// de corps : la vérification HMAC du webhook WhatsApp calcule sa signature sur ces octets exacts.
 import fs from 'node:fs';
 import path from 'node:path';
 
 export const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
+
+// §4 — méthodes mutantes : X-Requested-With: vibecodeweb exigé (vérifié AVANT lecture du corps, S5)
+const MUTANT_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const CSRF_HEADER = 'x-requested-with';
+const CSRF_VALUE = 'vibecodeweb';
 
 export const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
@@ -192,10 +209,20 @@ function readBody(req, maxBytes = MAX_BODY_BYTES) {
   });
 }
 
-export function createApp({ publicDir, logger, trustProxy } = {}) {
+export function createApp({ publicDir, logger, trustProxy, auth } = {}) {
   // trustProxy non passé en option → lu depuis l'env (VIBECODEWEB_TRUST_PROXY ; le .env a déjà
   // été chargé dans process.env par loadConfig avant createApp dans server.js)
   const tp = trustProxy !== undefined ? Boolean(trustProxy) : envBool('VIBECODEWEB_TRUST_PROXY');
+  // S5 — fonction d'authentification pour la barrière AVANT lecture du corps : `auth` = objet
+  // createAuth (méthode authenticate(req)) ou directement (req) => truthy | null.
+  // FAIL-CLOSED : sans auth configurée, aucune route non publique n'est servie (tout → 401).
+  const authFn =
+    typeof auth === 'function'
+      ? auth
+      : auth && typeof auth.authenticate === 'function'
+        ? (req) => auth.authenticate(req)
+        : null;
+  const requireAuth = authFn || (() => null);
   const routes = [];
   let publicDirReal = null;
   try {
@@ -206,11 +233,20 @@ export function createApp({ publicDir, logger, trustProxy } = {}) {
 
   function add(method, pattern, handler, opts = {}) {
     const { regex, keys } = compilePath(pattern);
+    // opts de route : passés explicitement à l'enregistrement, OU exposés par le handler lui-même
+    // (wrap() de src/features/mcp.js pose handler.routeOpts = { public, maxBody }) ; les opts
+    // explicites gagnent. `public: true` = route publique (S5 : pas d'auth avant le corps).
+    const inherited =
+      handler && typeof handler === 'function' && handler.routeOpts && typeof handler.routeOpts === 'object'
+        ? handler.routeOpts
+        : {};
+    const merged = { ...inherited, ...(opts || {}) };
     // maxBody optionnel par route (défaut MAX_BODY_BYTES 1 MiB) : les routes à gros payload
     // (images base64, import de session, restore de backup, PJ d'équipe) le rehaussent explicitement.
+    // Le plafond n'est appliqué qu'APRÈS l'authentification (S5).
     const maxBody =
-      opts && Number.isFinite(opts.maxBody) && opts.maxBody > 0 ? Math.floor(opts.maxBody) : undefined;
-    routes.push({ method, pattern, regex, keys, handler, maxBody });
+      Number.isFinite(merged.maxBody) && merged.maxBody > 0 ? Math.floor(merged.maxBody) : undefined;
+    routes.push({ method, pattern, regex, keys, handler, maxBody, public: Boolean(merged.public) });
   }
 
   const app = {
@@ -229,6 +265,11 @@ export function createApp({ publicDir, logger, trustProxy } = {}) {
       req.headers['content-length'] !== undefined || req.headers['transfer-encoding'] !== undefined;
     if (!hasBody) return {};
     const buf = await readBody(req, maxBytes);
+    // S8 — Buffer BRUT du corps conservé sur req AVANT JSON.parse (toutes les lectures de corps) :
+    // la vérification HMAC du webhook WhatsApp (gateway.js verifyHubSignature) calcule sa
+    // signature sur ces octets exacts (Meta échappe « é » et « \/ » : une re-sérialisation du
+    // JSON parsé ne redonnerait pas les octets signés).
+    req.rawBody = buf;
     if (buf.length === 0) return {};
     const ct = String(req.headers['content-type'] || '').toLowerCase();
     if (!ct.includes('application/json')) {
@@ -345,9 +386,6 @@ export function createApp({ publicDir, logger, trustProxy } = {}) {
           if (r.method !== req.method) continue;
           const m = r.regex.exec(pathname);
           if (!m) continue;
-          // le corps est lu APRÈS le match de route : le plafond est celui de la route
-          // (r.maxBody, défaut MAX_BODY_BYTES = 1 MiB)
-          const body = await parseJsonBody(req, r.maxBody || MAX_BODY_BYTES);
           const params = {};
           r.keys.forEach((k, i) => {
             try {
@@ -356,6 +394,40 @@ export function createApp({ publicDir, logger, trustProxy } = {}) {
               params[k] = m[i + 1];
             }
           });
+          // S5 — barrière AVANT lecture du corps pour toute route NON publique :
+          //  1. auth (cookie vcw_session ou Bearer) → 401 sinon ;
+          //  2. X-Requested-With: vibecodeweb sur les mutantes → 403 sinon.
+          // Le corps non lu est drainé (req.resume() : jamais bufferisé en mémoire) et la
+          // réponse part IMMÉDIATEMENT, même si le client n'a pas fini d'envoyer (un POST
+          // de 10 Mio non authentifié reçoit son 401 après quelques octets seulement).
+          if (!r.public) {
+            let authed = false;
+            try {
+              authed = Boolean(requireAuth(req));
+            } catch {
+              authed = false;
+            }
+            if (!authed) {
+              req.resume(); // draine le corps non lu sans le bufferiser
+              if (logger && typeof logger.audit === 'function') {
+                logger.audit(ip, `${r.method} ${r.pattern}`, 'auth', 'unauthorized');
+              }
+              httpError(res, 401, 'unauthorized', 'authentification requise (cookie vcw_session ou Bearer)');
+              return;
+            }
+            if (MUTANT_METHODS.has(req.method) && req.headers[CSRF_HEADER] !== CSRF_VALUE) {
+              req.resume(); // draine le corps non lu sans le bufferiser
+              if (logger && typeof logger.audit === 'function') {
+                logger.audit(ip, `${r.method} ${r.pattern}`, 'csrf', 'forbidden');
+              }
+              httpError(res, 403, 'forbidden', 'header X-Requested-With: vibecodeweb requis');
+              return;
+            }
+          }
+          // le corps est lu APRÈS le match de route ET après l'auth (S5) : le plafond est
+          // celui de la route (r.maxBody, défaut MAX_BODY_BYTES = 1 MiB) et ne s'applique
+          // qu'une fois le client authentifié.
+          const body = await parseJsonBody(req, r.maxBody || MAX_BODY_BYTES);
           try {
             await r.handler({ req, res, params, query, body, ip });
             if (!res.headersSent) httpError(res, 500, 'internal', 'handler sans réponse');

@@ -48,9 +48,10 @@
  *     d'une même room (drain différé par timer) ; webhook WhatsApp rate-limité par IP en mémoire (30 req/min → 429).
  *   - B5 : webhook WhatsApp → 404 si la plateforme est désactivée (gateway.json whatsapp.enabled === false).
  *   - M7 : si VIBECODEWEB_WHATSAPP_APP_SECRET est défini, le POST webhook exige un header
- *     X-Hub-Signature-256: sha256=<HMAC-SHA256(body)> valide (comparaison en temps constant). Limitation : le core
- *     consomme le body avant dispatch (pas de body brut dans le wrapper) → HMAC calculé sur JSON.stringify(body)
- *     (JSON compact envoyé par Meta = octets identiques en pratique) ; req.rawBody utilisé en priorité si exposé.
+ *     X-Hub-Signature-256: sha256=<HMAC-SHA256(body)> valide (comparaison en temps constant). Le core
+ *     (httpd.js, S8) conserve le Buffer brut du corps dans req.rawBody AVANT JSON.parse → le HMAC est
+ *     calculé sur ces octets exacts (Meta échappe « é » et « \/ » : une re-sérialisation ne redonnerait
+ *     pas les octets signés). Fail-closed : app secret défini + rawBody absent → 403.
  *
  * Addendum v9 §48.2 — Pairing & ACL façon Hermes (`allow_all_users:false` + pairing) :
  *   - data/pairing.json (0600, atomique) = { migrated, config:{allowAllUsers,pairingRequired,dmOnly},
@@ -1632,7 +1633,9 @@ export function register(ctx) {
   }));
 
   /* ---------- Webhook WhatsApp (routes PUBLIQUES mais protégées : secret de path + verify token,
-   * comparés en temps constant via HMAC-SHA256 ; Meta n'envoie ni cookie ni X-Requested-With) ---------- */
+   * comparés en temps constant via HMAC-SHA256 ; Meta n'envoie ni cookie ni X-Requested-With) ----------
+   * { public: true } (S5) : le core n'exige ni auth ni X-Requested-With AVANT le corps sur ces
+   * routes — la protection vient du secret de path (+ HMAC X-Hub-Signature-256 si app secret). */
 
   const waVerifyToken = String(process.env.WHATSAPP_VERIFY_TOKEN || '');
   const waWebhookSecret = String(process.env.WHATSAPP_WEBHOOK_SECRET || '');
@@ -1677,23 +1680,21 @@ export function register(ctx) {
     return false;
   }
 
-  /* M7 — vérification de X-Hub-Signature-256 (jamais de log du secret ni de la signature).
-   * LIMITATION : le core (src/core/httpd.js, parseJsonBody) consomme le flux req AVANT de dispatcher la
-   * route et ne conserve pas le buffer brut — le wrapper ne reçoit que le body parsé. On calcule donc le
-   * HMAC sur req.rawBody s'il est exposé (core futur), sinon sur JSON.stringify(body) : re-sérialisation
-   * canonique qui, pour le JSON compact envoyé par Meta, redonne les octets signés. Toute divergence →
-   * rejet (fail-closed) : un body signé dont la re-sérialisation différerait ne passerait pas. */
+  /* M7 + S8 — vérification de X-Hub-Signature-256 (jamais de log du secret ni de la signature).
+   * Le core (src/core/httpd.js, S8) pose req.rawBody = Buffer brut du corps AVANT JSON.parse :
+   * le HMAC est calculé sur ces octets exacts — Meta échappe les caractères non ASCII (« é »)
+   * et les « / » (« \/ ») dans ses payloads, une re-sérialisation du JSON parsé ne redonnerait
+   * PAS les octets signés. FAIL-CLOSED : si l'app secret est défini et que req.rawBody est absent,
+   * la vérification échoue (403) — on ne retombe jamais sur une signature calculée sur du JSON
+   * re-sérialisé quand un secret est configuré. */
   function verifyHubSignature(req, body) {
     if (!waAppSecret) return true; // secret non configuré → vérification non requise (S1b : impossible si allowlist whatsapp définie, le POST est déjà refusé 403 avant)
     const sig = String((req && req.headers && req.headers['x-hub-signature-256']) || '');
     const m = /^sha256=([0-9a-f]{64})$/i.exec(sig);
     if (!m) return false;
-    let raw;
-    if (req && req.rawBody !== undefined && req.rawBody !== null) {
-      raw = Buffer.isBuffer(req.rawBody) ? req.rawBody : Buffer.from(String(req.rawBody), 'utf8');
-    } else {
-      raw = Buffer.from(JSON.stringify(body === undefined ? {} : body), 'utf8');
-    }
+    // S8 — HMAC sur le corps BRUT ; fail-closed si rawBody absent (app secret défini → 403)
+    if (!req || req.rawBody === undefined || req.rawBody === null) return false;
+    const raw = Buffer.isBuffer(req.rawBody) ? req.rawBody : Buffer.from(String(req.rawBody), 'utf8');
     const expectedHex = crypto.createHmac('sha256', waAppSecret).update(raw).digest('hex');
     // hachage des deux hex (longueur fixe) puis timingSafeEqual → comparaison en temps constant
     const ha = crypto.createHash('sha256').update(expectedHex).digest();
@@ -1728,7 +1729,7 @@ export function register(ctx) {
     }
     auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:get', 'verify-failed');
     sendJson(res, 403, { error: 'forbidden', message: 'vérification échouée' });
-  });
+  }, { public: true }); // S5 — route publique (handshake GET Meta : ni auth ni X-Requested-With)
 
   ctx.app.post('/api/gateway/whatsapp/webhook/:secret', async (c) => {
     const { res, params, body, req, ip } = c;
@@ -1776,7 +1777,7 @@ export function register(ctx) {
     }
     auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:post', `messages:${n}`); // jamais de contenu
     sendJson(res, 200, { ok: true, processed: n });
-  });
+  }, { public: true }); // S5 — route publique (POST Meta : ni auth ni X-Requested-With)
 
   // §24 — notification cross-feature : les jobs cron (champ deliver) envoient leur résultat à une room
   // S1d — gate de livraison AVANT tout sendReply (isRoomAllowed + isApproved si pairing actif +
