@@ -7,6 +7,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'">
 <title>Skiron — chat Vibe</title>
 <link rel="icon" type="image/png" href="/assets/favicon.png">
+<link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -31,7 +32,7 @@
   <!-- §45 « Atelier » : la top bar devient un rail vertical à icônes (SVG inline, aucun emoji).
        Ids inchangés (#topbar, #nav a[data-route], #settings-btn, #logout-btn). -->
   <header id="topbar" class="rail">
-    <span class="brand" title="Skiron"><span class="brand-mark" aria-hidden="true"></span><span class="brand-word">Skiron</span></span>
+    <span class="brand" title="Skiron"><img class="brand-mark-img" src="/assets/voilier.png" alt="" aria-hidden="true"><span class="brand-word">Skiron</span></span>
     <nav id="nav" aria-label="Navigation principale">
       <a href="#/chat" data-route="#/chat" title="Chat">
         <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 11.5a8 8 0 0 1-11.7 7.1L4 19.8l1.2-4.5a8 8 0 1 1 15.3-3.8z"/></svg>
