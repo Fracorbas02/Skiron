@@ -100,6 +100,16 @@ import { readDoc, writeDoc, addEntry, patchEntry, removeEntry, maxCharsForKind, 
 // P5.3/P5.4 — cron depuis le chat (parseur FR/EN, store partagé data/cron.json) + envoi de
 // messages vers une room gateway (outbox data/gateway-outbox.json livrée par le serveur)
 import { parseSchedule, parseScheduleText, parseCronExpr, nextRunFor, validateDelivery, validateTimezone } from './core/cron.js';
+// P5.5 — PAS d'import de core/runopts.js ici : runopts.js importe NATIVE_TOOLS de CE fichier
+// (cycle). Sanitizer de budget local, mêmes bornes que runopts.js (V9_BUDGET_MAX_PRICE_MAX=1000,
+// V9_BUDGET_MAX_TOKENS_MAX=1e9) :
+function sanitizeJobBudget(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const out = {};
+  if (typeof v.maxPrice === 'number' && Number.isFinite(v.maxPrice) && v.maxPrice >= 0 && v.maxPrice <= 1000) out.maxPrice = v.maxPrice;
+  if (typeof v.maxTokens === 'number' && Number.isFinite(v.maxTokens) && v.maxTokens >= 0 && v.maxTokens <= 1_000_000_000) out.maxTokens = v.maxTokens;
+  return Object.keys(out).length > 0 ? out : null;
+}
 import { PAIRING_PLATFORMS, normalizePairingState, gateApplies, isApproved } from './core/pairing.js'; // P5.4 — gate « room approuvée » côté pont (miroir de gateway.js)
 // v9 — self-improvement : vcw_skill_write ; P4.5 : validateSkillName/MAX_SKILL_CONTENT à l'enfilage
 import { writeSkillFile, validateSkillName, MAX_SKILL_CONTENT } from './core/skillsmd.js';
@@ -1344,6 +1354,14 @@ async function nativeCronCreate(args) {
   }
   const del = await resolveCronDelivery(args);
   if (del.error) return { isError: true, text: del.error };
+  // P5.5 — budget du job (verify-p5 F2) : maxPrice/maxTokens acceptés ici aussi (comme POST /api/cron)
+  for (const k of ['maxPrice', 'maxTokens']) {
+    const v = args && args[k];
+    if (v !== undefined && v !== null && !(typeof v === 'number' && Number.isFinite(v) && v >= 0)) {
+      return { isError: true, text: `${k} invalide (nombre fini >= 0 ou null)` };
+    }
+  }
+  const jb = sanitizeJobBudget({ maxPrice: args && args.maxPrice, maxTokens: args && args.maxTokens });
   const enabled = args && args.enabled !== undefined ? Boolean(args.enabled) : true;
   return mutateCron(() => {
     const jobs = loadCronJobs();
@@ -1360,6 +1378,8 @@ async function nativeCronCreate(args) {
       delivery: del.delivery,
       freshSession: true, // F16/B13
       timezone: tz,
+      maxPrice: jb && jb.maxPrice !== undefined ? jb.maxPrice : null, // P5.5 — budget du job
+      maxTokens: jb && jb.maxTokens !== undefined ? jb.maxTokens : null,
       enabled,
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -1426,6 +1446,15 @@ async function nativeCronUpdate(args) {
       }
     }
     if (args.enabled !== undefined) job.enabled = Boolean(args.enabled);
+    // P5.5 — budget du job (verify-p5 F2) : maxPrice/maxTokens modifiables ici aussi
+    for (const k of ['maxPrice', 'maxTokens']) {
+      const v = args[k];
+      if (v !== undefined && v !== null && !(typeof v === 'number' && Number.isFinite(v) && v >= 0)) {
+        return { isError: true, text: `${k} invalide (nombre fini >= 0 ou null pour effacer)` };
+      }
+    }
+    if (args.maxPrice !== undefined) job.maxPrice = args.maxPrice === null ? null : (sanitizeJobBudget({ maxPrice: args.maxPrice }) || {}).maxPrice ?? null;
+    if (args.maxTokens !== undefined) job.maxTokens = args.maxTokens === null ? null : (sanitizeJobBudget({ maxTokens: args.maxTokens }) || {}).maxTokens ?? null;
     job.updatedAt = new Date().toISOString();
     try {
       job.nextRunAt = job.enabled ? nextRunFor(parseSchedule(job.schedule), Date.now(), job.timezone || null) : null;

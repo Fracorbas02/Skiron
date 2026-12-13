@@ -461,6 +461,8 @@ export function resolveSessionRunOptions(args = {}) {
  *   uniquement, valeurs sanitizeBudget) ; budgets : { maxPrice?, maxTokens? } (défaut global).
  * - P5.6 — approvals : { approvers: [id ^[A-Za-z0-9_.-]{1,64}$ max 50 dédoublonnés],
  *   timeoutSec: int 30..3600 } (approbateurs gateway + timeout des demandes de permission).
+ * - P5.3/P5.4 — cron : { allowAgentScheduling (bool) } ; sendMessage : { allowAnyRoom (bool),
+ *   maxPerRun (int 1..100, défaut 10) }.
  */
 export function sanitizeV9(v9) {
   if (v9 === null) return null;
@@ -573,6 +575,21 @@ export function sanitizeV9(v9) {
       m.timeoutSec = ap.timeoutSec;
     }
     if (Object.keys(m).length > 0) out.approvals = m;
+  }
+  // P5.3 — v9.cron.allowAgentScheduling (bool) : autorise vcw_cron_* depuis une session cron
+  const cr = asObj(src.cron);
+  if (cr) {
+    const m = {};
+    if (typeof cr.allowAgentScheduling === 'boolean') m.allowAgentScheduling = cr.allowAgentScheduling;
+    if (Object.keys(m).length > 0) out.cron = m;
+  }
+  // P5.4 — v9.sendMessage : { allowAnyRoom (bool), maxPerRun (int 1..100) } pour vcw_send_message
+  const sm = asObj(src.sendMessage);
+  if (sm) {
+    const m = {};
+    if (typeof sm.allowAnyRoom === 'boolean') m.allowAnyRoom = sm.allowAnyRoom;
+    if (Number.isInteger(sm.maxPerRun) && sm.maxPerRun >= 1 && sm.maxPerRun <= 100) m.maxPerRun = sm.maxPerRun;
+    if (Object.keys(m).length > 0) out.sendMessage = m;
   }
   return out;
 }

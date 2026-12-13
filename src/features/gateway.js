@@ -3130,6 +3130,9 @@ export function register(ctx) {
     const sig = String((req.headers && req.headers['x-signature-ed25519']) || '');
     const ts = String((req.headers && req.headers['x-signature-timestamp']) || '');
     if (!/^[0-9a-f]{128}$/i.test(sig) || !ts || !Buffer.isBuffer(req.rawBody)) return false;
+    // verify-p5 F3 — fraîcheur du timestamp (±5 min, comme Slack) : anti-rejeu d'une interaction signée
+    const tsNum = Number(ts);
+    if (!Number.isFinite(tsNum) || Math.abs(Date.now() - tsNum * 1000) > 300_000) return false;
     try {
       if (!dcKeyObj) {
         const raw = Buffer.from(dcPublicKey, 'hex');
