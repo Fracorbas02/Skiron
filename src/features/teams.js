@@ -44,16 +44,24 @@
  *   - membre vibe    → spawn `vibe --workdir <wd> --agent <a> [-p prompt]
  *                       [--resume sid] --output streaming --max-turns <team.memberMaxTurns ?? 25>
  *                       --approval-policy <p> [--model m]`
- *                     (vibeSessionId du membre persisté dans team.members[i])
+ *                     (vibeSessionId du membre persisté dans team.members[i] ; workdir = dossier
+ *                     courant persisté dans team.members[i].workdir — s'il change, reprise
+ *                     impossible : tour neuf)
  *   - membre mistral → POST {base}/v1/agents/completions non-stream {agent_id, messages:[{role:'system',content:prompt}]}
+ *   Prompt (§2.5, T3) : tour neuf → buildFreshPrompt (SOUL + bloc mémoire via resolveRunOptions,
+ *   skill vcw-team-collab, objectif/livrable, dossier du projet en absolu, AGENTS.md seulement
+ *   pour les membres Mistral, roster, transcript fenêtré §2.6) ; tour repris (--resume) →
+ *   buildResumePrompt (uniquement les entrées nouvelles hors membre). lastSeen persisté après
+ *   chaque tour. La politique d'approbation du spawn reste celle du membre.
  * La réponse finale est ajoutée au transcript (mentions = handoff), diffusée en SSE team-entry,
  * et la team est persistée à chaque étape. [TERMINÉ] en dernière ligne (et file vide) ou
  * maxRounds atteint → done.
  *
  * Sécurité : validations (name ^[A-Za-z0-9_ .-]{1,80}$, task ≤ 4000 car., 1..8 membres,
- * maxRounds 1..20 défaut 6, agent vibe existant dans ~/.vibe/agents, agentId mistral ^ag_…$),
+ * maxRounds 1..20 défaut 6, memberMaxTurns 1..100 défaut 25, agent vibe existant dans
+ * ~/.vibe/agents, agentId mistral ^ag_…$),
  * auth/CSRF via le kit (wrap), audit de chaque mutation, spawn args tableau uniquement.
- * Zéro dépendance externe — Node >= 20, stdlib uniquement. Voir CONTRACT.md §12.5.
+ * Zéro dépendance externe — Node >= 22.13, stdlib uniquement. Voir CONTRACT.md §12.5.
  */
 
 import { spawn } from 'node:child_process';
@@ -80,9 +88,19 @@ import {
   createReplyTracker,
   parseMemberReply,
   memberHandles,
+  transcriptWindow,
+  buildFreshPrompt,
+  buildResumePrompt,
   DEFAULT_MEMBER_MAX_TURNS,
   MAX_MEMBER_MAX_TURNS,
+  TRANSCRIPT_WINDOW_CHARS,
+  ENTRY_WINDOW_CHARS,
 } from './team-turn.js';
+// T3 — prompt « façon chat » : SOUL + bloc mémoire via resolveRunOptions (comme src/core/vibe.js),
+// snapshot mémoire lu à ce moment-là (readDoc/maxCharsForKind), SOUL du profil (readProfileSoul)
+import { resolveRunOptions } from '../core/runopts.js';
+import { readDoc, maxCharsForKind } from '../core/memory.js';
+import { readProfileSoul } from './profiles.js';
 
 /* ================= Constantes ================= */
 
@@ -344,15 +362,9 @@ function elidePrompt(args) {
   return args.map((a, i) => (args[i - 1] === '-p' ? `<texte:${a.length} car.>` : a));
 }
 
-/* ---------- Prompt commun §12.5 ---------- */
-function formatTranscript(team) {
-  if (!team.transcript || !team.transcript.length) return '(vide)';
-  return team.transcript.map((e) => `${e.label}: ${e.text}`).join('\n');
-}
-
-/* ---------- Skill embarquée vcw-team-collab (addendum v7 §16.3) ----------
+/* ---------- Skill embarquée vcw-team-collab (addendum v7 §16.3, contrat v2 §2.5) ----------
  * <repo>/skills/vcw-team-collab/SKILL.md (chemin relatif à ce module : src/features/ → racine).
- * Lu à CHAQUE appel de buildPrompt (pas de cache) : le fichier peut être édité à chaud.
+ * Lu à CHAQUE tour neuf (pas de cache) : le fichier peut être édité à chaud.
  * Jamais loggué (seule sa présence/longueur importe). */
 const SKILL_COLLAB_PATH = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'skills', 'vcw-team-collab', 'SKILL.md'
@@ -371,39 +383,6 @@ function readTeamCollabSkill() {
   } catch {
     return ''; // skill absente : prompt inchangé
   }
-}
-
-export function buildPrompt(team, label, roster) {
-  // contexte du projet (AGENTS.md du dossier projet) injecté en tête de prompt
-  const ctxBlock = typeof team.projectContext === 'string' && team.projectContext.trim()
-    ? `Contexte du projet « ${team.projectName || 'projet'} » (AGENTS.md) :\n${team.projectContext}\n\n`
-    : '';
-  // addendum v7 §16.3 : skill embarquée de collaboration d'équipe (toujours injectée,
-  // même sans skill cochée côté profil)
-  const skillRaw = readTeamCollabSkill().trim();
-  const skillBlock = skillRaw
-    ? `\n## Collaboration d'équipe (skill vcw-team-collab)\n\n${skillRaw}\n`
-    : '';
-  // addendum v6 §15.2 : liste des handles des membres pour le mécanisme de mentions @handle
-  const handles = teamHandles(team);
-  const membersLine = (team.members || [])
-    .map((m, i) => `@${handles[i]} (${memberLabel(m)})`)
-    .join(', ');
-  // roster : chaque membre connaît les autres (handle + rôle/descrip­tion du profil)
-  const rosterBlock = typeof roster === 'string' && roster.trim()
-    ? `\n## Membres du groupe — tu les connais tous\n${roster}\n` +
-      `Pour adresser la parole à un membre (ex: @neo), écris @handle dans ta réponse ; il répondra juste après.\n\n`
-    : `Membres du projet : ${membersLine}. Pour adresser la parole à un membre, écris @handle dans ta réponse ; ce membre répondra juste après.\n\n`;
-  return (
-    ctxBlock +
-    skillBlock +
-    `Objectif du projet : ${team.task}\n` +
-    (team.deliverable ? `Livrable attendu : ${team.deliverable}\n` : '') +
-    `\nTranscript :\n${formatTranscript(team)}\n\n` +
-    rosterBlock +
-    `Tu es ${label}, membre du projet. Contribue à l'objectif. ` +
-    `Si le projet est terminé, termine ta réponse par [TERMINÉ].`
-  );
 }
 
 /* ================= Routes + orchestration ================= */
@@ -457,42 +436,128 @@ export function register(ctx) {
   }
   stopRunFn = stopRun;
 
+  /* ---------- T3 — dossier de travail d'un membre ----------
+   * Équipe liée à un projet → <homeDir>/projects/<projectId> (realpath, via teamWorkdirRoot) ;
+   * sinon <homeDir>/agents/<agent> (créé + realpath, addendum v4 §13.3 — homeDir est dans
+   * allowedDirs donc le chemin reste autorisé ; member.agent / agentId déjà validés par
+   * validateTeamPayload → pas de traversée). Le dossier courant est comparé à member.workdir :
+   * s'il est absent ou différent, la reprise de session est impossible (tour neuf). */
+  function memberWorkdir(team, member) {
+    const raw = team.projectId && RE_ID.test(team.projectId)
+      ? teamWorkdirRoot(team)
+      : path.join(config.homeDir, 'agents', member.kind === 'vibe' ? member.agent : member.agentId);
+    try {
+      fs.mkdirSync(raw, { recursive: true });
+    } catch { /* ignore */ }
+    try {
+      return fs.realpathSync(raw);
+    } catch {
+      return raw;
+    }
+  }
+
+  /* ---------- T3 — snapshot mémoire du profil ----------
+   * Même forme que ensureMemorySnapshot (src/core/vibe.js) : { memory, user, at, limits? },
+   * lu À CE MOMENT (tour neuf uniquement, jamais mis en cache entre les tours). */
+  function readMemorySnapshot(profile) {
+    let memory = '';
+    let user = '';
+    try {
+      const m = readDoc(ctx, profile, 'memory');
+      if (typeof m === 'string') memory = m; // null (profil inconnu) → ''
+    } catch { /* profil illisible → mémoire vide, le tour n'est pas bloqué */ }
+    try {
+      const u = readDoc(ctx, profile, 'user');
+      if (typeof u === 'string') user = u;
+    } catch { /* idem */ }
+    let limits;
+    try { limits = { memory: maxCharsForKind('memory'), user: maxCharsForKind('user') }; } catch { limits = undefined; }
+    return { memory, user, at: new Date().toISOString(), ...(limits ? { limits } : {}) };
+  }
+
+  /* ---------- T3 — prompt d'un membre (§2.5, construit avec le module pur team-turn.js) ----------
+   * Tour neuf (!resume) : buildFreshPrompt avec promptPrefix (SOUL) + memoryPrefix (bloc mémoire)
+   * obtenus via resolveRunOptions comme le chat — pseudo-session { id: team.id, agent, profile,
+   * source: 'team:<id>', memorySnapshot }, runSource 'team:<id>', snapshot lu maintenant, SOUL via
+   * readProfileSoul, settings via store.getSettings() — puis skill, objectif/livrable, dossier du
+   * projet en absolu, AGENTS.md UNIQUEMENT pour les membres Mistral (vibe lit déjà l'AGENTS.md de
+   * son workdir), roster { label, description, handle }, transcript fenêtré (§2.6).
+   * Tour repris (resume, --resume) : buildResumePrompt — uniquement les entrées d'indice ≥
+   * member.lastSeen hors celles du membre lui-même, fenêtrées, + rappel de la règle. */
+  function buildMemberPrompt(team, member, memberIndex, workdir, resume) {
+    const handles = teamHandles(team);
+    const label = memberLabel(member);
+    if (!resume) {
+      const profile = member.kind === 'vibe' ? member.agent : member.agentId;
+      const memorySnapshot = readMemorySnapshot(profile);
+      const pseudoSession = {
+        id: team.id,
+        agent: profile,
+        profile,
+        source: `team:${team.id}`,
+        memorySnapshot,
+      };
+      const soul = readProfileSoul(ctx, profile);
+      const runOpts = resolveRunOptions({
+        session: pseudoSession,
+        settings: store.getSettings(),
+        config,
+        soul,
+        memorySnapshot,
+        runSource: `team:${team.id}`,
+      });
+      // la politique d'approbation du spawn reste celle du membre (jamais celle de resolveRunOptions)
+      return buildFreshPrompt({
+        promptPrefix: runOpts.promptPrefix,
+        memoryPrefix: runOpts.memoryPrefix,
+        skill: readTeamCollabSkill(),
+        task: team.task,
+        deliverable: team.deliverable || '',
+        projectDir: team.projectId ? workdir : '', // dossier du projet en absolu (« c'est ton dossier de travail »)
+        projectName: team.projectName || '',
+        projectContext: member.kind === 'mistral' ? (team.projectContext || '') : '',
+        members: buildRoster(team),
+        transcript: transcriptWindow(team.transcript),
+        label,
+      });
+    }
+    return buildResumePrompt({
+      entries: team.transcript,
+      lastSeen: Number.isInteger(member.lastSeen) && member.lastSeen > 0 ? member.lastSeen : 0,
+      selfIndex: memberIndex,
+      handles,
+      maxChars: TRANSCRIPT_WINDOW_CHARS,
+      maxEntryChars: ENTRY_WINDOW_CHARS,
+    });
+  }
+
   /* ---------- Membre vibe : spawn CLI ----------
    * Renvoie { text, entryId, interrupted, partial } (§2.2) : la réponse finale = dernier message
    * assistant après lequel aucune entrée NOUVELLE de type reasoning/effect/outil n'est apparue,
    * ET le process sort code 0 ou 3. Sinon le tour est interrompu : text='' (l'appelant construit
-   * le texte de remplacement fixe), partial = dernière narration tronquée à 2 000 car. */
-  function runVibeMember(team, member, prompt, run, runId, memberIndex) {
+   * le texte de remplacement fixe), partial = dernière narration tronquée à 2 000 car.
+   * opts = { workdir, resume } : dossier de travail courant (T3) et reprise de session. */
+  function runVibeMember(team, member, prompt, run, runId, memberIndex, opts) {
+    const { workdir, resume } = opts || {};
     return new Promise((resolve, reject) => {
       const outDir = path.join(config.runsDir, `team-${team.id}-${runId}-m${memberIndex}`);
       try {
         fs.mkdirSync(outDir, { recursive: true });
-      } catch { /* ignore */ }
-      // addendum v4 §13.3 — workdir du membre = <homeDir>/agents/<agent> (créé + realpath,
-      // homeDir est dans allowedDirs donc le chemin reste autorisé ; member.agent est
-      // déjà validé ^[A-Za-z0-9_-]{1,64}$ par validateTeamPayload → pas de traversée)
-      const memberWorkdirRaw = path.join(config.homeDir, 'agents', member.agent);
-      try {
-        fs.mkdirSync(memberWorkdirRaw, { recursive: true });
-      } catch { /* ignore */ }
-      let memberWorkdir = memberWorkdirRaw;
-      try {
-        memberWorkdir = fs.realpathSync(memberWorkdirRaw);
       } catch { /* ignore */ }
       // §2.1 — --max-turns relu à chaque appel (team.memberMaxTurns ou défaut 25)
       const maxTurns = Number.isInteger(team.memberMaxTurns) && team.memberMaxTurns >= 1
         ? team.memberMaxTurns
         : DEFAULT_MEMBER_MAX_TURNS;
       const args = [
-        '--workdir', memberWorkdir,
+        '--workdir', workdir,
         '--agent', member.agent,
         '-p', prompt,
         '--output', 'streaming',
         '--max-turns', String(maxTurns),
-        '--approval-policy', member.approvalPolicy || config.defaultApproval,
+        '--approval-policy', member.approvalPolicy || config.defaultApproval, // politique du membre, inchangée
       ];
-      if (member.model && !member.vibeSessionId) args.push('--model', member.model);
-      if (member.vibeSessionId) args.push('--resume', member.vibeSessionId);
+      if (member.model && !resume) args.push('--model', member.model);
+      if (resume && member.vibeSessionId) args.push('--resume', member.vibeSessionId);
       args.push('--output-dir', outDir);
       logger.info('team spawn membre vibe', member.agent, JSON.stringify(elidePrompt(args)));
 
@@ -598,13 +663,13 @@ export function register(ctx) {
     return r.text || '';
   }
 
-  /* ---------- Boucle d'orchestration §12.5 + §15.2 (mentions, tours) ----------
-   * Chaque parole d'un membre = 1 tour ; maxRounds = nb max de tours AU TOTAL.
-   * File mentionQueue (memberIndex, sur l'objet run) : si non vide, le premier membre de la
-   * file prend la parole ; sinon round-robin (membre suivant). Après chaque entrée ajoutée au
-   * transcript, on scanne ses @handle et on pousse les memberIndex dans la file (dedup, ordre
-   * d'apparition). team.pendingMentions (handles des messages humains, persisté) initialise
-   * la file au démarrage du run. */
+  /* ---------- Boucle d'orchestration §12.5 + §15.2 + contrat v2 §2 (handoff, tours) ----------
+   * Chaque parole d'un membre = 1 tour ; maxRounds = nb max de tours AU TOTAL (rel u à chaque
+   * itération). File mentionQueue (memberIndex, sur l'objet run) : si non vide, le premier membre
+   * de la file prend la parole ; sinon round-robin (membre suivant). La file n'est alimentée que
+   * par le handoff de parseMemberReply (§2.3). team.pendingMentions (handles canoniques des
+   * messages humains, persisté) initialise la file au démarrage du run. Prompt du membre : T3
+   * (buildMemberPrompt — tour neuf ou repris, dossier de travail, mémoire). */
   // Roster du groupe : handle + description du profil de chaque membre vibe
   function buildRoster(team) {
     const handles = teamHandles(team);
@@ -625,7 +690,6 @@ export function register(ctx) {
 
   async function orchestrate(team, runId, run, ip) {
     const mentionQueue = run.mentionQueue;
-    const roster = buildRoster(team);
     // init de la file depuis team.pendingMentions (handles canoniques des derniers messages
     // humains reçus hors run ; comparaison insensible à la casse §2.3)
     if (Array.isArray(team.pendingMentions) && team.pendingMentions.length) {
@@ -649,18 +713,43 @@ export function register(ctx) {
       run.spoken.add(i); // ce membre a pris la parole
       const member = team.members[i];
       const label = memberLabel(member);
-      const prompt = buildPrompt(team, label, roster);
-      run.lastEntryId = null; // remis à zéro à chaque appel (détection de reprise échouée, T3)
+      // T3 — dossier de travail courant du membre ; reprise de session possible seulement si
+      // member.workdir est renseigné ET identique au dossier actuel (sinon : tour neuf)
+      const workdir = memberWorkdir(team, member);
+      let resume = member.kind === 'vibe' && Boolean(member.vibeSessionId) && member.workdir === workdir;
+      if (member.kind === 'vibe' && !resume) {
+        member.vibeSessionId = null; // workdir absent/changé ou pas de session → tour neuf
+        member.lastSeen = 0;
+      }
+      let prompt = buildMemberPrompt(team, member, i, workdir, resume);
+      run.lastEntryId = null; // remis à zéro à chaque appel (détection de reprise échouée)
       hub.broadcast(team.id, 'team-member-start', { runId, memberIndex: i, label, turn: turn + 1, maxRounds: team.maxRounds });
       let outcome;
       try {
         if (member.kind === 'vibe') {
-          outcome = await runVibeMember(team, member, prompt, run, runId, i);
+          outcome = await runVibeMember(team, member, prompt, run, runId, i, { workdir, resume });
         } else {
+          // membre Mistral : toujours un tour « neuf » (pas de session), AGENTS.md inclus
           outcome = { text: await runMistralMember(member, prompt), entryId: null, interrupted: false, partial: '' };
         }
       } catch (err) {
-        outcome = { error: err };
+        // T3 — reprise échouée (--resume en erreur avant tout message assistant : run.lastEntryId
+        // resté null) → UNE nouvelle tentative en tour neuf avant de compter une erreur
+        if (resume && member.kind === 'vibe' && run.lastEntryId == null && !run.stopRequested) {
+          member.vibeSessionId = null;
+          member.lastSeen = 0;
+          resume = false;
+          prompt = buildMemberPrompt(team, member, i, workdir, false);
+          run.lastEntryId = null;
+          hub.broadcast(team.id, 'team-member-start', { runId, memberIndex: i, label, turn: turn + 1, maxRounds: team.maxRounds });
+          try {
+            outcome = await runVibeMember(team, member, prompt, run, runId, i, { workdir, resume: false });
+          } catch (err2) {
+            outcome = { error: err2 };
+          }
+        } else {
+          outcome = { error: err };
+        }
       }
       // §2.1 — erreur d'un membre : PAS de throw, une entrée error:true est ajoutée, diffusée,
       // et le run continue au tour suivant
@@ -678,6 +767,7 @@ export function register(ctx) {
         team.transcript.push(entry);
         team.updatedAt = new Date().toISOString();
         member.lastSeen = team.transcript.length; // §2.5 — même en erreur
+        member.workdir = workdir; // T3 — dossier utilisé pour ce tour (persisté)
         persistTeam(team);
         hub.broadcast(team.id, 'team-entry', entry);
         hub.broadcast(team.id, 'team-member-end', { runId, memberIndex: i, label, ok: false, interrupted: false });
@@ -728,6 +818,7 @@ export function register(ctx) {
       team.transcript.push(entry);
       team.updatedAt = new Date().toISOString();
       member.lastSeen = team.transcript.length; // §2.5 — après chaque tour, même interrompu
+      member.workdir = workdir; // T3 — dossier utilisé pour ce tour (persisté)
       persistTeam(team); // persist à chaque étape
       hub.broadcast(team.id, 'team-entry', entry);
       auditCall(ctx, ip, 'team.entry', `${team.id}/${runId}#${i}`, `len:${entry.text.length}`);
@@ -957,7 +1048,7 @@ export function register(ctx) {
   // « Vous » au transcript (diffusée en SSE comme les autres) puis relance l'équipe si aucun run
   // n'est actif — permet de piloter/réorienter une conversation d'équipe comme un chat, pas seulement
   // « Lancer/Stop ». Si un run est déjà actif, l'entrée est simplement lue par les membres à leur
-  // prochain tour (buildPrompt relit team.transcript à chaque appel, pas de redémarrage nécessaire).
+  // prochain tour (le prompt du membre relit team.transcript à chaque tour, pas de redémarrage nécessaire).
   // §39 — attachments optionnel : fichiers écrits dans le workdir de la salle, taggés dans le texte.
   app.post('/api/teams/:id/messages', wrap(ctx, 'POST', '/api/teams/:id/messages', async (c) => {
     const { res, params, body, ip } = c;
@@ -1026,8 +1117,6 @@ export function register(ctx) {
 export const __test = {
   RE_TEAM_NAME,
   validateTeamPayload,
-  buildPrompt,
-  formatTranscript,
   memberLabel,
   teamHandles,
   handleIndex,
@@ -1039,6 +1128,11 @@ export const __test = {
   createReplyTracker,
   parseMemberReply,
   memberHandles,
+  transcriptWindow,
+  buildFreshPrompt,
+  buildResumePrompt,
   DEFAULT_MEMBER_MAX_TURNS,
   MAX_MEMBER_MAX_TURNS,
+  TRANSCRIPT_WINDOW_CHARS,
+  ENTRY_WINDOW_CHARS,
 };
