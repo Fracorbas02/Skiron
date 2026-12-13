@@ -15,6 +15,7 @@ import { assertWorkdir, RE_ID } from './paths.js';
 import { saveSessionMeta } from './store.js'; // P2.2c — saves meta-only (aucun resync d'entries ; store.js n'importe pas vibe-acp, aucun cycle)
 import { parseToml } from '../features/mcp.js'; // parseur TOML du kit (même import que vibeconfig.js, aucun cycle)
 import { resolveSessionRunOptions, APPROVAL_POLICIES } from './runopts.js'; // addendum v9 §48.5 (B5) — options de run façon Hermes (module pur) ; APPROVAL_POLICIES = whitelist des policies connues (F2b)
+import { readDoc } from './memory.js'; // P4.4 — lecture seule de MEMORY.md/USER.md d'un profil (aucun cycle : memory.js n'importe que paths.js)
 import { readProfileSoul } from '../features/profiles.js'; // §48.5 — SOUL du profil de l'agent (lecture seule ; aucun cycle : profiles.js n'importe que mcp.js → core/config.js)
 
 const STDERR_MAX = 64 * 1024;
@@ -485,7 +486,38 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
   const readSoul = (name) => {
     try { return readProfileSoul({ config }, name); } catch { return ''; }
   };
+  // P4.4 — snapshot mémoire GELÉ au premier run : pour une session ayant un profil
+  // (session.profile || session.agent) et sans vibeSessionId (1er run, détecté ici avant
+  // session/new), on lit UNE FOIS MEMORY.md + USER.md via readDoc (src/core/memory.js,
+  // lecture seule) et on stocke le snapshot sur la session (champ memorySnapshot
+  // { memory, user, at }, persisté via la colonne meta de state.db). Les runs suivants
+  // RÉUTILISENT ce snapshot tel quel — JAMAIS relu depuis le disque. Fonctionne quel que
+  // soit le workdir (web, gateway, cron) : l'injection passe par le préfixe du prompt
+  // (runopts), pas par AGENTS.md du workdir.
+  function ensureMemorySnapshot(session) {
+    const sess = session || {};
+    const profile =
+      typeof sess.profile === 'string' && RE_ID.test(sess.profile) ? sess.profile
+        : typeof sess.agent === 'string' && RE_ID.test(sess.agent) ? sess.agent
+          : '';
+    if (!profile) return;
+    if (sess.memorySnapshot || sess.vibeSessionId) return; // snapshot déjà gelé, ou run pas premier
+    let memory = '';
+    let user = '';
+    try {
+      const m = readDoc({ config }, profile, 'memory');
+      if (typeof m === 'string') memory = m; // null (profil inconnu) → ''
+    } catch { /* profil illisible → mémoire vide, le run n'est pas bloqué */ }
+    try {
+      const u = readDoc({ config }, profile, 'user');
+      if (typeof u === 'string') user = u;
+    } catch { /* idem */ }
+    sess.memorySnapshot = { memory, user, at: new Date().toISOString() };
+    sess.updatedAt = new Date().toISOString();
+    try { saveSessionMeta(store, sess); } catch { /* persisté au prochain flush meta de toute façon */ }
+  }
   function runOptsFor(session, opts = {}) {
+    ensureMemorySnapshot(session); // P4.4 — capture une fois au 1er run, puis snapshot gelé
     return resolveSessionRunOptions({ config, store, session, gateway: opts.gateway, readSoul });
   }
 
@@ -619,8 +651,9 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
       'source=' + runOpts.source,
       'policy=' + runOpts.approvalPolicy,
       'toolsets=' + runOpts.toolGlobs.length,
-      'soul=' + (runOpts.promptPrefix ? runOpts.promptPrefix.length + ' car.' : 'non')
-    ); // jamais de contenu (SOUL, prompt, globs) loggué
+      'soul=' + (runOpts.promptPrefix ? runOpts.promptPrefix.length + ' car.' : 'non'),
+      'memory=' + (runOpts.memoryPrefix ? runOpts.memoryPrefix.length + ' car.' : 'non')
+    ); // jamais de contenu (SOUL, mémoire, prompt, globs) loggué
     // §16.1.3 — premier run d'une session neuve : le prompt sera préfixé des skills préchargées
     // (capturé ici car session.vibeSessionId est renseigné juste après session/new)
     const firstRun = !session.vibeSessionId;
@@ -940,13 +973,17 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
         // §16.1.3 + §48.5 — au premier session/prompt d'une session neuve, préfixe le prompt
         // du bloc skills ET du bloc SOUL (injecté au premier message du run uniquement)
         const textWithSoul = (firstRun && runOpts.promptPrefix) ? runOpts.promptPrefix + text : text;
+        // P4.4 — bloc [MEMORY]/[USER] du snapshot gelé : injecté à CHAQUE run de la session
+        // (snapshot réutilisé tel quel, jamais relu) — quel que soit le workdir (web, gateway,
+        // cron), puisque l'injection passe par le préfixe du prompt et non par AGENTS.md
+        const textWithMemory = runOpts.memoryPrefix ? runOpts.memoryPrefix + textWithSoul : textWithSoul;
         // v9 vision — mentionne les images dans le texte + blocs image ACP (vibe-acp les projette)
         const imgMention = (Array.isArray(opts.images) && opts.images.length)
           ? '\n\n[Images jointes : ' + opts.images.map((i) => i.name).join(', ') + ']'
           : '';
         // v9.2 — hint de profil au 1er run (comme le SOUL) : l'agent connaît sa clé de profil
         const hint = (firstRun && runOpts.profileHint) ? runOpts.profileHint : '';
-        const promptText = applySkillsPrefix(session, config, textWithSoul + imgMention + hint, firstRun, logger);
+        const promptText = applySkillsPrefix(session, config, textWithMemory + imgMention + hint, firstRun, logger);
         const res = await request('session/prompt', { sessionId: acpSessionId, prompt: buildPromptBlocks(promptText, opts.images) });
         // fermeture propre : libère la session dans le catalogue (évite « Session is already open » au run suivant)
         try { await request('session/close', { sessionId: acpSessionId }); } catch {}

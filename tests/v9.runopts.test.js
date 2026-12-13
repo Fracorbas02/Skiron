@@ -28,7 +28,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 test('resolveRunOptions — défauts (source web, policy config, pas de toolsets ni SOUL)', () => {
   const r = resolveRunOptions({ session: {}, settings: {}, config: { defaultApproval: 'smart-approve' }, soul: '' });
-  assert.deepEqual(r, { source: 'web', approvalPolicy: 'smart-approve', toolGlobs: [], promptPrefix: '', profileHint: '', toolsetFailClosed: false });
+  assert.deepEqual(r, { source: 'web', approvalPolicy: 'smart-approve', toolGlobs: [], promptPrefix: '', memoryPrefix: '', profileHint: '', toolsetFailClosed: false });
 });
 
 test('resolveRunOptions — matrice des sources', () => {
@@ -42,8 +42,8 @@ test('resolveRunOptions — matrice des sources', () => {
   assert.equal(resolveRunOptions({ session: { gateway: 'TELEGRAM' }, settings: {}, config: cfg, soul: '' }).source, 'web');
   assert.equal(resolveRunOptions({ session: { source: 'x'.repeat(40) }, settings: {}, config: cfg, soul: '' }).source, 'web');
   // entrées non objets → défauts sûrs
-  assert.deepEqual(resolveRunOptions({}), { source: 'web', approvalPolicy: 'smart-approve', toolGlobs: [], promptPrefix: '', profileHint: '', toolsetFailClosed: false });
-  assert.deepEqual(resolveRunOptions(null), { source: 'web', approvalPolicy: 'smart-approve', toolGlobs: [], promptPrefix: '', profileHint: '', toolsetFailClosed: false });
+  assert.deepEqual(resolveRunOptions({}), { source: 'web', approvalPolicy: 'smart-approve', toolGlobs: [], promptPrefix: '', memoryPrefix: '', profileHint: '', toolsetFailClosed: false });
+  assert.deepEqual(resolveRunOptions(null), { source: 'web', approvalPolicy: 'smart-approve', toolGlobs: [], promptPrefix: '', memoryPrefix: '', profileHint: '', toolsetFailClosed: false });
 });
 
 test('resolveRunOptions — approvalPolicy : session > platformApprovals[source] > config.defaultApproval', () => {

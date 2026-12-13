@@ -183,7 +183,10 @@ function api(method, pattern, handler, opts = {}) {
 }
 
 function stripEntries(s) {
-  const { entries, ...rest } = s;
+  const { entries, memorySnapshot, ...rest } = s;
+  // P4.4 — le snapshot mémoire gelé (jusqu'à ~32 Ko par session) est retiré des RÉSUMÉS de
+  // liste (GET /api/sessions) pour alléger la réponse ; il reste disponible en entier via
+  // GET /api/sessions/:id (détail de session).
   return rest;
 }
 

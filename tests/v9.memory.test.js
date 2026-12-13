@@ -269,9 +269,13 @@ test('intégration: routes /api/profiles/:name/memory — GET all/kind, PUT, 404
   const memFile = path.join(home, 'profiles', 'neo', 'memory', 'MEMORY.md');
   assert.equal(fs.readFileSync(memFile, 'utf8'), memContent);
   assert.equal(fs.statSync(memFile).mode & 0o777, 0o600);
-  // AGENTS.md du contexte régénéré avec la mémoire à jour
+  // AGENTS.md du contexte régénéré par le PUT — P4.4 : il ne contient PLUS la mémoire
+  // (injectée par Skiron dans le préfixe du prompt au 1er run, snapshot gelé), juste un
+  // pointeur ; la mémoire reste sur disque dans MEMORY.md (assertions ci-dessus)
   const agentsMd = fs.readFileSync(path.join(home, 'profiles', 'neo', 'context', 'AGENTS.md'), 'utf8');
-  assert.match(agentsMd, /décision importante/);
+  assert.ok(!agentsMd.includes('décision importante'), 'P4.4 : AGENTS.md ne contient plus le contenu mémoire (pas de double injection)');
+  assert.ok(!agentsMd.includes('## Mémoire'), 'P4.4 : plus de section « ## Mémoire » dans AGENTS.md');
+  assert.ok(agentsMd.includes('vcw_sessions_search'), 'pointeur présent dans AGENTS.md');
 
   // PUT user + soul
   r = await api('PUT', '/api/profiles/neo/memory/user', { content: '- préfère le thème sombre\n' });
@@ -489,7 +493,10 @@ test('MCP: vcw_memory_read / vcw_soul_read / vcw_memory_write sur chaque kind + 
   assert.equal(fs.readFileSync(soulFile, 'utf8'), 'Tu es Neo, v3.\n', 'SOUL.md remplacé (kind=soul)');
   // prompt vibe resynchronisé (agent neo synchronisé par la création du profil)
   assert.equal(fs.readFileSync(path.join(vibeHomeDir, '.vibe', 'prompts', 'neo.md'), 'utf8'), 'Tu es Neo, v3.\n');
-  // AGENTS.md régénéré avec la nouvelle mémoire
+  // AGENTS.md régénéré avec la nouvelle mémoire (par le pont MCP vcw_memory_write —
+  // src/mcp-tools-server.js, hors périmètre P4.4 : la régénération via l'UI/HTTP
+  // (refreshProfileContext, src/features/profiles.js) ne contient PLUS la mémoire, voir
+  // le test « routes /api/profiles/:name/memory » ci-dessus)
   assert.match(fs.readFileSync(path.join(home, 'profiles', 'neo', 'context', 'AGENTS.md'), 'utf8'), /info MCP append/);
 
   // relecture après écriture

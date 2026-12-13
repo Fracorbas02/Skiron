@@ -250,7 +250,7 @@ const activeRunId = async (api, sid) => (await api('GET', `/api/sessions/${sid}`
 
 /* ================= (a) F17(a)/B14 — hook mémoire : dernier entry user headless ≠ Réponse ================= */
 
-test('F17(a)/B14 — sessionMemoryHook : en headless, le dernier message user (type "message") n\'est PAS pris comme Réponse', async (t) => {
+test('F17(a)/B14 + P4.7 — sessionMemoryHook : en fin de run, AUCUNE écriture de SESSIONS.md (le passé passe par la recherche FTS)', async (t) => {
   const h = await setup(t);
   const prof = await h.api('POST', '/api/profiles', { name: 'f17a', displayName: 'F17A' });
   assert.equal(prof.status, 201, prof.text);
@@ -263,13 +263,14 @@ test('F17(a)/B14 — sessionMemoryHook : en headless, le dernier message user (t
   const m = await h.api('POST', `/api/sessions/${sid}/messages`, { text: 'HOOKA question profil' });
   assert.equal(m.status, 202, m.text);
 
+  // P4.7 — fin de SESSIONS.md : le hook de fin de run n'écrit PLUS rien, quel que soit le
+  // transcript (même avec un dernier entry user de type 'message'). On attend la fin du run
+  // (activeRunId retombe à null) puis on vérifie qu'aucun SESSIONS.md n'a été créé.
+  const done = await waitFor(async () => (await activeRunId(h.api, sid)) == null, 20000);
+  assert.ok(done, 'run terminé');
+  await sleep(300); // laisse le hook onRunFinished s'exécuter
   const sessionsMd = path.join(h.base, 'home', 'profiles', 'f17a', 'memory', 'SESSIONS.md');
-  const ok = await waitFor(() => fs.existsSync(sessionsMd) && fs.readFileSync(sessionsMd, 'utf8').includes('REPONSE-F17A'), 20000);
-  assert.ok(ok, `SESSIONS.md indexé avec la réponse assistant — contenu: ${fs.existsSync(sessionsMd) ? fs.readFileSync(sessionsMd, 'utf8') : '(absent)'}`);
-  const content = fs.readFileSync(sessionsMd, 'utf8');
-  assert.ok(content.includes('- Question : QUESTION-DEUX-F17A'), 'le dernier message user est bien la Question');
-  assert.ok(content.includes('- Réponse : REPONSE-F17A'), 'la Réponse est le dernier entry ASSISTANT');
-  assert.ok(!content.includes('Réponse : QUESTION-DEUX-F17A'), 'le message user final n\'est PAS retenu comme Réponse (B14 corrigé)');
+  assert.ok(!fs.existsSync(sessionsMd), `P4.7 : aucune écriture de SESSIONS.md en fin de run (${fs.existsSync(sessionsMd) ? fs.readFileSync(sessionsMd, 'utf8') : 'absent'})`);
 });
 
 /* ================= (b) F17(b)/B14 — titre fixé APRÈS le 409 ; workdir supprimé → 400 ================= */

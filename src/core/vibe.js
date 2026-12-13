@@ -13,6 +13,7 @@ import { assertWorkdir, RE_ID } from './paths.js';
 import { saveSessionMeta } from './store.js'; // P2.2c — saves meta-only (aucun resync d'entries ; store.js n'importe pas vibe, aucun cycle)
 import { createAcpBridge, applySkillsPrefix, runContextEnv } from './vibe-acp.js'; // §16.1.3 — skills préchargées + F6 : contexte du run (env VCW_RUN_*) posé au spawn (helper partagé, aucun cycle : vibe-acp n'importe pas vibe)
 import { resolveSessionRunOptions } from './runopts.js'; // addendum v9 §48.5 (B5) — options de run façon Hermes (module pur)
+import { readDoc } from './memory.js'; // P4.4 — lecture seule de MEMORY.md/USER.md d'un profil (aucun cycle : memory.js n'importe que paths.js)
 import { readProfileSoul } from '../features/profiles.js'; // §48.5 — SOUL du profil de l'agent (lecture seule ; aucun cycle : profiles.js n'importe que mcp.js → core/config.js)
 
 const STDERR_MAX = 64 * 1024;
@@ -47,7 +48,38 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
   const readSoul = (name) => {
     try { return readProfileSoul({ config }, name); } catch { return ''; }
   };
+  // P4.4 — snapshot mémoire GELÉ au premier run : pour une session ayant un profil
+  // (session.profile || session.agent) et sans vibeSessionId (1er run), on lit UNE FOIS
+  // MEMORY.md + USER.md via readDoc (src/core/memory.js, lecture seule) et on stocke le
+  // snapshot sur la session (champ memorySnapshot { memory, user, at }, persisté via la
+  // colonne meta de state.db). Les runs suivants RÉUTILISENT ce snapshot tel quel — la
+  // mémoire écrite en cours de session n'est JAMAIS relue ni réinjectée (elle n'apparaît
+  // que dans la session suivante). Fonctionne quel que soit le workdir (web, gateway,
+  // cron) : l'injection passe par le préfixe du prompt (runopts), pas par AGENTS.md.
+  function ensureMemorySnapshot(session) {
+    const sess = session || {};
+    const profile =
+      typeof sess.profile === 'string' && RE_ID.test(sess.profile) ? sess.profile
+        : typeof sess.agent === 'string' && RE_ID.test(sess.agent) ? sess.agent
+          : '';
+    if (!profile) return;
+    if (sess.memorySnapshot || sess.vibeSessionId) return; // snapshot déjà gelé, ou run pas premier
+    let memory = '';
+    let user = '';
+    try {
+      const m = readDoc({ config }, profile, 'memory');
+      if (typeof m === 'string') memory = m; // null (profil inconnu) → ''
+    } catch { /* profil illisible → mémoire vide, le run n'est pas bloqué */ }
+    try {
+      const u = readDoc({ config }, profile, 'user');
+      if (typeof u === 'string') user = u;
+    } catch { /* idem */ }
+    sess.memorySnapshot = { memory, user, at: new Date().toISOString() };
+    sess.updatedAt = new Date().toISOString();
+    try { saveSessionMeta(store, sess); } catch { /* persisté au prochain save meta du run de toute façon */ }
+  }
   function runOptsFor(session, opts = {}) {
+    ensureMemorySnapshot(session); // P4.4 — capture une fois au 1er run, puis snapshot gelé
     return resolveSessionRunOptions({ config, store, session, gateway: opts.gateway, readSoul });
   }
 
@@ -127,6 +159,10 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
     let prompt = text;
     // §48.5 — injection du SOUL au premier message du run (session neuve) uniquement
     if (firstRun && runOpts.promptPrefix) prompt = runOpts.promptPrefix + prompt;
+    // P4.4 — bloc [MEMORY]/[USER] du snapshot gelé : injecté à CHAQUE run de la session
+    // (snapshot réutilisé tel quel, jamais relu) — quel que soit le workdir (web, gateway,
+    // cron), puisque l'injection passe par le préfixe du prompt et non par AGENTS.md
+    if (runOpts.memoryPrefix) prompt = runOpts.memoryPrefix + prompt;
     // §16.1.3 — premier run d'une session (!vibeSessionId) : préfixe le prompt des skills
     // préchargées (contenu jamais loggué : elideArgs ne loggue que la longueur du -p)
     prompt = applySkillsPrefix(session, config, prompt, firstRun, logger);
@@ -186,8 +222,9 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
       'source=' + runOpts.source,
       'policy=' + runOpts.approvalPolicy,
       'toolsets=' + runOpts.toolGlobs.length,
-      'soul=' + (runOpts.promptPrefix ? runOpts.promptPrefix.length + ' car.' : 'non')
-    ); // jamais de contenu (SOUL, prompt, globs) loggué — le spawn loggue le -p élidé
+      'soul=' + (runOpts.promptPrefix ? runOpts.promptPrefix.length + ' car.' : 'non'),
+      'memory=' + (runOpts.memoryPrefix ? runOpts.memoryPrefix.length + ' car.' : 'non')
+    ); // jamais de contenu (SOUL, mémoire, prompt, globs) loggué — le spawn loggue le -p élidé
     const runId = crypto.randomUUID();
     const runDir = path.join(config.runsDir, runId);
     fs.mkdirSync(runDir, { recursive: true, mode: 0o700 }); // M5 — répertoire run en 0700

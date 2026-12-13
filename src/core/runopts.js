@@ -2,8 +2,9 @@
 // Module PUREMENT FONCTIONNEL (aucune I/O ; un seul import, sans cycle : NATIVE_TOOLS, les noms
 // des outils natifs du pont MCP depuis src/mcp-tools-server.js — le graphe d'imports de
 // mcp-tools-server.js n'atteint ni runopts.js ni store.js) → testable à l'unité :
-//   - resolveRunOptions({ session, settings, config, soul, logger? })
-//       → { source, approvalPolicy, toolGlobs:[], promptPrefix, profileHint, toolsetFailClosed }
+//   - resolveRunOptions({ session, settings, config, soul, memorySnapshot?, logger? })
+//       → { source, approvalPolicy, toolGlobs:[], promptPrefix, memoryPrefix, profileHint,
+//           toolsetFailClosed }
 //       (`logger` est optionnel et purement injecté — le module reste sans I/O : quand un
 //        toolset est défini pour la source mais que TOUS ses globs sont invalides, on retombe
 //        en FAIL-CLOSED sur NATIVE_READONLY_TOOLS et on loggue l'événement via logger.warn)
@@ -38,6 +39,14 @@
 //                     ? ("\n\n[SOUL]\n" + soul + "\n[/SOUL]\n").slice(0, 8000) : ''
 //                     → injecté sur le PREMIER message du run uniquement (même pattern que
 //                       applySkillsPrefix : 1er run de la session, !session.vibeSessionId).
+//   memoryPrefix    = bloc P4.4 construit depuis `memorySnapshot` ({ memory, user, at } — snapshot
+//                     GELÉ capturé une fois au premier run et stocké sur la session par les ponts
+//                     vibe.js / vibe-acp.js via readDoc) :
+//                     "[MEMORY]\n…\n[/MEMORY]" + "[USER]\n…\n[/USER]" (tronqué à
+//                     MEMORY_SNAPSHOT_MAX_CHARS), '' si aucune des deux mémoires n'est non vide.
+//                     → injecté dans le préfixe du prompt à CHAQUE run de la session (le snapshot
+//                       gelé est réutilisé, JAMAIS relu depuis le disque) : la mémoire écrite en
+//                       cours de session n'apparaît que dans la session suivante.
 //
 // Sécurité : validation stricte partout (whitelists, regex), aucune confiance dans les
 // settings lus sur disque (ils peuvent être édités à la main ou restaurés d'un backup) :
@@ -56,6 +65,9 @@ export const RE_SOURCE = /^[a-z][a-z0-9-]{0,19}$/;
 export const APPROVAL_POLICIES = ['ask', 'accept-edits', 'smart-approve', 'auto-approve'];
 // plafond du prefix SOUL injecté dans le prompt (§48.5 : tronqué à 8 000 car.)
 export const SOUL_MAX_CHARS = 8000;
+// P4.4 — plafond du bloc mémoire (snapshot gelé) injecté dans le prompt : MEMORY.md (plafond
+// 20 000 car. côté profil) + USER.md (8 000) + balises → tronqué à 32 000 car.
+export const MEMORY_SNAPSHOT_MAX_CHARS = 32000;
 // glob d'outils autorisé dans platformToolsets (noms d'outils vibe : file_system.bash,
 // mcp__serveur__outil, fs_*…) — pas d'espace, pas de /, pas de contrôle, et PAS de crochets
 // '[' / ']' (relecteur verify-wave7, fix-globs : côté vibe, fnmatch interprète '[a-z]' comme
@@ -145,12 +157,14 @@ function asObj(v) {
  * @param {object}  args.settings réglages persistés (data/settings.json) — clé `v9` optionnelle
  * @param {object}  args.config   config serveur (champ lu : defaultApproval)
  * @param {string}  args.soul     contenu du SOUL.md de l'agent de la session ('' si aucun)
+ * @param {object}  [args.memorySnapshot] snapshot mémoire gelé { memory, user, at } (P4.4) — lu
+ *                                        sur la session par resolveSessionRunOptions
  * @param {object}  [args.logger] logger optionnel (méthode warn) — fail-closed toolset uniquement
  * @returns {{ source:string, approvalPolicy:string, toolGlobs:string[], promptPrefix:string,
- *             profileHint:string, toolsetFailClosed:boolean }}
+ *             memoryPrefix:string, profileHint:string, toolsetFailClosed:boolean }}
  */
 export function resolveRunOptions(args = {}) {
-  const { session, settings, config, soul, logger } = args || {}; // null safe
+  const { session, settings, config, soul, memorySnapshot, logger } = args || {}; // null safe
   const sess = asObj(session) || {};
   const st = asObj(settings) || {};
   const cfg = asObj(config) || {};
@@ -222,6 +236,22 @@ export function resolveRunOptions(args = {}) {
     promptPrefix = ('\n\n[SOUL]\n' + s + '\n[/SOUL]\n').slice(0, SOUL_MAX_CHARS);
   }
 
+  // P4.4 — memoryPrefix : bloc [MEMORY]/[USER] construit depuis le snapshot gelé
+  // (memorySnapshot = { memory, user, at }, capturé UNE FOIS au premier run par les ponts
+  // vibe.js / vibe-acp.js via readDoc et stocké sur la session) ; tronqué à
+  // MEMORY_SNAPSHOT_MAX_CHARS. La mémoire écrite en cours de session n'apparaît que dans
+  // la session suivante : le snapshot est réutilisé tel quel, JAMAIS relu depuis le disque.
+  let memoryPrefix = '';
+  const snap = asObj(memorySnapshot);
+  if (snap) {
+    const mem = typeof snap.memory === 'string' ? snap.memory : '';
+    const usr = typeof snap.user === 'string' ? snap.user : '';
+    const parts = [];
+    if (mem.trim()) parts.push('[MEMORY]\n' + mem + '\n[/MEMORY]');
+    if (usr.trim()) parts.push('[USER]\n' + usr + '\n[/USER]');
+    if (parts.length) memoryPrefix = ('\n\n' + parts.join('\n\n') + '\n').slice(0, MEMORY_SNAPSHOT_MAX_CHARS);
+  }
+
   // v9.2 — hint de profil : l'agent connaît sa clé de profil sans appeler vcw_profiles_list
   // (injecté au premier run uniquement, comme le SOUL)
   let profileHint = '';
@@ -230,7 +260,7 @@ export function resolveRunOptions(args = {}) {
     profileHint = `\n\n[Profil Skiron : « ${agent} » — pour vcw_memory_read / vcw_memory_write / vcw_soul_read / vcw_profile_memory, passe profile="${agent}".]`;
   }
 
-  return { source, approvalPolicy, toolGlobs, promptPrefix, profileHint, toolsetFailClosed };
+  return { source, approvalPolicy, toolGlobs, promptPrefix, memoryPrefix, profileHint, toolsetFailClosed };
 }
 
 /**
@@ -240,11 +270,13 @@ export function resolveRunOptions(args = {}) {
  *   (readProfileSoul de profiles.js ; toute erreur → '' — un SOUL illisible ne bloque pas le run) ;
  * - gateway : opts.gateway du startRun (ex. gateway.js passe la plateforme) sert de source
  *   seulement si la session n'a ni `gateway` ni `source` (la session persistée reste prioritaire).
+ * - memorySnapshot : P4.4 — snapshot gelé lu sur la session (champ `memorySnapshot` posé par le
+ *   pont au premier run), sauf si un `memorySnapshot` explicite est passé en argument.
  * - logger  : optionnel, passé à resolveRunOptions (fail-closed toolset uniquement).
  * Toujours pure (readSoul/logger injectés) : aucun import, aucune I/O directe.
  */
 export function resolveSessionRunOptions(args = {}) {
-  const { config, store, settings, session, gateway, readSoul, logger } = args || {}; // null safe
+  const { config, store, settings, session, gateway, readSoul, memorySnapshot, logger } = args || {}; // null safe
   const st = settings !== undefined ? settings : (store && typeof store.getSettings === 'function' ? store.getSettings() : {});
   const sess = asObj(session) || {};
 
@@ -264,7 +296,11 @@ export function resolveSessionRunOptions(args = {}) {
     eff = { ...sess, gateway };
   }
 
-  return resolveRunOptions({ session: eff, settings: st, config, soul, logger });
+  // P4.4 — snapshot mémoire gelé de la session (posé par le pont au premier run) ; un
+  // memorySnapshot explicite en argument prime (utile pour les tests unitaires)
+  const snap = memorySnapshot !== undefined ? memorySnapshot : eff.memorySnapshot;
+
+  return resolveRunOptions({ session: eff, settings: st, config, soul, memorySnapshot: snap, logger });
 }
 
 /**

@@ -5,7 +5,9 @@
  *   profile.toml   métadonnées (display_name, description, kind, model, approval_policy,
  *                  mistral_agent_id, skills[], tools[]) — source de vérité éditable
  *   SOUL.md        personnalité → synchronisée vers ~/.vibe/prompts/<nom>.md (system_prompt_id)
- *   memory/        MEMORY.md + USER.md → copiés dans context/AGENTS.md (lu par vibe à chaque session)
+ *   memory/        MEMORY.md + USER.md → PAS dans context/AGENTS.md : snapshot gelé injecté par
+ *                  Skiron dans le préfixe du prompt au 1er run de chaque session (P4.4) ;
+ *                  SESSIONS.md conservé en lecture seule, jamais réécrit (P4.7)
  *   skills/        skills.txt = manifeste des skills actifs (les skills vivent dans ~/.vibe/skills)
  *   context/       workdir de l'agent (home de travail) + AGENTS.md généré
  *
@@ -285,29 +287,40 @@ function vibePromptMd(p) {
     `Réponds en français, de façon concise et sourcée.\n\n` +
     `## Mémoire persistante (façon Hermes)\n` +
     `Ce profil a une mémoire sur disque : ~/.vibecodeweb/profiles/${p.name}/memory/.\n` +
-    `- Ta mémoire (MEMORY.md + USER.md + SESSIONS.md) est injectée dans chaque session via AGENTS.md.\n` +
+    `- Ta mémoire (MEMORY.md + USER.md) est injectée par Skiron dans le prompt au premier run de chaque\n` +
+    `  session (instantané gelé, réutilisé tel quel pour tous les runs de la session : ce que tu écris en\n` +
+    `  cours de session n'apparaît que dans la session suivante). Elle n'est PAS dans context/AGENTS.md.\n` +
     `- Quand un échange contient une info importante (décision, config, préférence, procédure, URL),\n` +
     `  résume-la et ajoute-la toi-même avec l'outil MCP \`vcw_memory_write\` (params : profile="${p.name}", content="…", kind="memory"|"user"|"soul", kind optionnel = "memory").\n` +
     `- \`vcw_memory_read\` (params : profile="${p.name}", kind?) et \`vcw_soul_read\` (param profile) relisent la mémoire / la persona.\n` +
-    `- \`vcw_sessions_search\` (param q) retrouve le plein texte des conversations passées.\n` +
+    `- \`vcw_sessions_search\` (param q, filtre profile) retrouve le plein texte des conversations passées\n` +
+    `  (SESSIONS.md n'est plus alimenté automatiquement : le passé vit dans la recherche FTS).\n` +
     `- Self-improvement (façon Hermes) : quand tu établis une procédure réutilisable (debug,\n  déploiement, revue de code…), écris-la TOI-MÊME en skill avec \`vcw_skill_write\`\n  (params : name, description, content) dans ~/.vibe/skills/<name>/SKILL.md.\n` +
-    `- Skiron indexe aussi automatiquement chaque session terminée dans memory/SESSIONS.md.\n`
+    `- Le passé des sessions se retrouve avec \`vcw_sessions_search\` (pas de résumé auto en SESSIONS.md).\n`
   );
 }
 
 function contextAgentsMd(p) {
+  // P4.4 — ce fichier ne contient PLUS la mémoire (MEMORY.md / USER.md / SESSIONS.md) :
+  // Skiron injecte le snapshot mémoire gelé dans le préfixe du prompt au premier run de
+  // chaque session (réutilisé tel quel ensuite), quel que soit le workdir — le recopier
+  // ici provoquerait une double injection. SESSIONS.md reste consultable en lecture seule
+  // (affichage profil, vcw_profile_memory) ; le passé est interrogeable via
+  // vcw_sessions_search (recherche FTS filtrable par profil).
   return (
     `# Contexte du profil « ${p.displayName || p.name} » — généré par Skiron\n\n` +
     `## Outils MCP vcw_* disponibles dans chaque session (serveur « vcw-tools »)\n\n` +
     `- Mémoire : \`vcw_memory_write {profile, content, kind?}\` (écris toi-même les infos importantes ; kind = memory|user|soul, défaut memory),\n` +
     `  \`vcw_memory_read {profile, kind?}\`, \`vcw_soul_read {profile}\`, \`vcw_memory_search {q}\`, \`vcw_profile_memory {name}\`, \`vcw_profiles_list\`.\n` +
-    `- Sessions : \`vcw_sessions_search {q}\`, \`vcw_sessions_read {sessionId}\`, \`vcw_sessions_fork {sessionId}\`.\n` +
+    `- Sessions : \`vcw_sessions_search {q}\` (filtrable par profil), \`vcw_sessions_read {sessionId}\`, \`vcw_sessions_fork {sessionId}\`.\n` +
     `- Kanban : \`vcw_kanban_list/next/add/claim/move/read\`. Skills : \`vcw_skills_list/read\`.\n` +
     `- Cron : \`vcw_cron_list\`. Délégation : \`vcw_delegate {task}\`.\n` +
     `- Détail : skill \`vcw-tools\` (voir ~/.vibe/skills/vcw-tools/SKILL.md).\n\n` +
-    `## Mémoire de l'agent (MEMORY.md)\n\n${(p.memory || '').trim() || '(vide)'}\n\n` +
-    `## Profil utilisateur (USER.md)\n\n${(p.user || '').trim() || '(vide)'}\n\n` +
-    `## Sessions récentes (SESSIONS.md)\n\n${(p.sessions || '').trim() || '(vide)'}\n`
+    `## Note sur la mémoire\n\n` +
+    `La mémoire du profil (MEMORY.md / USER.md) n'est PAS recopiée dans ce fichier : Skiron\n` +
+    `l'injecte dans le préfixe du prompt au premier run de chaque session (snapshot gelé,\n` +
+    `réutilisé tel quel pour tous les runs de la session). Le passé des sessions se retrouve\n` +
+    `avec \`vcw_sessions_search\` ; un éventuel SESSIONS.md reste lisible en lecture seule.\n`
   );
 }
 
@@ -350,9 +363,11 @@ async function writeProfile(ctx, p) {
 
 /* ================= v9 §48.1 — régénération du contexte après édition mémoire =================
  * Utilisé par src/features/memory.js (PUT /api/profiles/:name/memory/:kind) : régénère
- * profiles/<name>/context/AGENTS.md depuis l'état courant du profil (mémoire à jour, injectée
- * par vibe à la prochaine session). Option withVibeSync:true (kind 'soul') → resynchronise aussi
- * le TOML agent + le prompt vibe (~/.vibe/prompts/<name>.md = SOUL.md). */
+ * profiles/<name>/context/AGENTS.md depuis l'état courant du profil. P4.4 : AGENTS.md ne
+ * contient PLUS la mémoire (elle est injectée par Skiron dans le préfixe du prompt au
+ * premier run de chaque session — snapshot gelé) → simple pointeur à la place.
+ * Option withVibeSync:true (kind 'soul') → resynchronise aussi le TOML agent + le prompt
+ * vibe (~/.vibe/prompts/<name>.md = SOUL.md). */
 export async function refreshProfileContext(ctx, name, { withVibeSync = false } = {}) {
   const p = readProfile(ctx, name); // 404 si profil absent
   const dir = profileDir(ctx, name);
@@ -570,57 +585,15 @@ function createSessionForProfile(ctx, p) {
 }
 
 /* ================= mémoire auto des sessions (façon Hermes) =================
- * À chaque run terminé en "done" sur une session liée à un profil, on indexe la session dans
- * profiles/<nom>/memory/SESSIONS.md (date, titre, extrait question/réponse) et on régénère
- * context/AGENTS.md → la mémoire est de nouveau injectée dans la PROCHAINE session du profil. */
-const SESSIONS_MAX = 200_000;
-
+ * P4.7 — FIN de SESSIONS.md : à chaque run terminé en "done" sur une session liée à un
+ * profil, le hook n'écrit PLUS aucun résumé dans profiles/<nom>/memory/SESSIONS.md et ne
+ * régénère plus context/AGENTS.md (qui ne contient de toute façon plus la mémoire, P4.4).
+ * Le passé est consultable par la recherche FTS vcw_sessions_search (filtrable par profil).
+ * Un SESSIONS.md existant est CONSERVÉ tel quel (lecture seule : affichage profil,
+ * vcw_profile_memory) — jamais supprimé, jamais réécrit. */
 function sessionMemoryHook(ctx) {
-  return (session, state) => {
-    if (state !== 'done' || !session || !session.profile) return;
-    const name = session.profile;
-    if (!RE_ID.test(name)) return;
-    let dir;
-    try { dir = profileDir(ctx, name); } catch { return; }
-    if (!dir) return;
-    // P2.10b — le transcript est lu VIA LE STORE (state.db = source unique) : l'objet session
-    // passé au hook peut être meta-only (sans `entries`) en mode db → lecture partielle bornée
-    // (lastEntries) d'abord, repli sur le transcript complet (getEntries) si rien trouvé.
-    const store = ctx.store;
-    let entries = [];
-    if (session && session.id != null && store && typeof store.getEntries === 'function') {
-      if (typeof store.lastEntries === 'function') entries = store.lastEntries(session.id, 200);
-      if (!entries.length) entries = store.getEntries(session.id);
-    }
-    if (!entries.length && session && Array.isArray(session.entries)) entries = session.entries;
-    const lastUser = [...entries].reverse().find((e) => e && (e.role === 'user' || e.type === 'user'));
-    // B14 — ne garder QUE role/type assistant : en headless, les messages USER ont aussi
-    // type === 'message' (avec role 'user') → l'ancien critère e.type === 'message' pouvait
-    // retenir le message utilisateur comme « dernière réponse » (ex. run arrêté juste après
-    // l'écho du prompt). On ne garde donc que les entrées explicitement assistant.
-    const lastAssistant = [...entries].reverse().find((e) => e && (e.role === 'assistant' || e.type === 'assistant'));
-    const txt = (e) => String((e && (e.text || e.content)) || '').replace(/\s+/g, ' ').trim();
-    const when = new Date().toISOString().slice(0, 16).replace('T', ' ');
-    const line =
-      `\n## ${when} — ${String(session.title || 'sans titre').slice(0, 80)}\n` +
-      `- Question : ${(txt(lastUser) || '(—)').slice(0, 200)}\n` +
-      `- Réponse : ${(txt(lastAssistant) || '(—)').slice(0, 300)}\n`;
-    try {
-      const memDir = path.join(dir, 'memory');
-      fs.mkdirSync(memDir, { recursive: true });
-      const f = path.join(memDir, 'SESSIONS.md');
-      let cur = '';
-      try { cur = fs.readFileSync(f, 'utf8'); } catch { /* absent */ }
-      let next = cur + line;
-      if (next.length > SESSIONS_MAX) next = next.slice(next.length - SESSIONS_MAX);
-      fs.writeFileSync(f, next, { mode: 0o600 });
-      // régénère context/AGENTS.md avec la mémoire à jour (lu par vibe à la prochaine session)
-      const p = readProfile(ctx, name);
-      fs.mkdirSync(path.join(dir, 'context'), { recursive: true });
-      fs.writeFileSync(path.join(dir, 'context', 'AGENTS.md'), contextAgentsMd(p), { mode: 0o600 });
-    } catch (e) {
-      ctx.logger.warn('mémoire session profil', name, ':', String((e && e.message) || e).slice(0, 150));
-    }
+  return () => {
+    // P4.7 — no-op volontaire : aucune écriture de SESSIONS.md en fin de run.
   };
 }
 
@@ -639,7 +612,8 @@ export function register(ctx) {
 
   ensureBundledSkills(ctx); // v9.2 — skills bundled du repo (vcw-tools…) installées si absentes
 
-  // hook mémoire : indexe chaque session terminée dans la mémoire du profil
+  // hook mémoire de fin de run : P4.7, no-op (plus d'écriture de SESSIONS.md — le passé est
+  // consultable via la recherche FTS vcw_sessions_search filtrable par profil)
   if (ctx.vibe && typeof ctx.vibe.onRunFinished === 'function') {
     ctx.vibe.onRunFinished(sessionMemoryHook(ctx));
   }
