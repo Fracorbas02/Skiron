@@ -9,7 +9,9 @@ import { loadConfig } from './src/core/config.js';
 import { createLogger } from './src/core/logger.js';
 import { createAuth } from './src/core/auth.js';
 import { createApp, sendJson, httpError } from './src/core/httpd.js';
-import { createStore } from './src/core/store.js';
+import { createStore, migrateSessionsJson, saveSessionMeta } from './src/core/store.js'; // P2.5/P2.7 — store hybride + migration douce ; P2.2c — saveSessionMeta (saves meta-only, aucun resync d'entries)
+// P2.5 — db.js importe STATISTIQUEMENT node:sqlite : import dynamique APRÈS le garde-fou ci-dessous,
+// sinon un Node sans sqlite mourrait sur l'import statique avant le message clair du garde-fou.
 import { sanitizeV9 } from './src/core/runopts.js'; // addendum v9 §48.5 — normalisation de settings.v9 (GET/PUT /api/settings)
 import { createSseHub } from './src/core/sse.js';
 import { createVibeBridge } from './src/core/vibe.js';
@@ -17,6 +19,41 @@ import { scanSubagents } from './src/core/vibe-acp.js';
 import { loadFeatures } from './src/core/features.js';
 import { searchSessions, sessionToMarkdown } from './src/core/search.js'; // addendum v8 — recherche/export de sessions
 import { createMistralBridge } from './src/features/mistral.js'; // addendum v3 §12.4
+
+// P2.1 — garde-fou boot : la persistance (phase 2, data/state.db) s'appuie sur le module
+// intégré node:sqlite, disponible SANS flag depuis Node 22.13 (voir engines dans package.json).
+// Import dynamique au tout premier plan du boot : si le module est absent (Node trop ancien
+// ou build sans SQLite), message explicite + exit 1 — on ne démarre pas « à moitié ».
+try {
+  await import('node:sqlite');
+} catch {
+  console.error(
+    '[démarrage] ERREUR : module node:sqlite introuvable — Node >= 22.13 requis ' +
+      '(module node:sqlite intégré, utilisable sans flag). Mettez à jour Node ' +
+      '(voir "engines" dans package.json).'
+  );
+  process.exit(1);
+}
+// P2.5 — import dynamique de db.js (qui importe node:sqlite en statique) une fois le garde-fou passé
+const { openStateDb, assertFts5Available } = await import('./src/core/db.js');
+// P5.1 — snapshots automatiques (data/state-snapshots/<ts>/) : import dynamique comme db.js,
+// car backup.js importe node:sqlite en statique → placé APRÈS le garde-fou node:sqlite ci-dessus.
+// Le core (db.js) n'importe PAS la feature : il reçoit le hook onBeforeMigrate en option.
+const { createSnapshot, latestSnapshotManifest } = await import('./src/features/backup.js');
+// P2.2b — smoke test FTS5 au boot, juste après le garde-fou node:sqlite : crée une table FTS5 en
+// :memory:, indexe, MATCH, drop (assertFts5Available, src/core/db.js). Si ce Node embarque un
+// SQLite compilé SANS FTS5 — entries_fts en dépend — message clair + exit 1 : on ne démarre pas
+// « à moitié » avec une recherche plein texte cassée.
+try {
+  assertFts5Available();
+} catch (err) {
+  console.error(
+    '[démarrage] ERREUR : FTS5 indisponible dans node:sqlite (CREATE VIRTUAL TABLE … USING fts5 a échoué) — ' +
+      'la recherche plein texte (entries_fts, data/state.db) est requise. ' +
+      (err && err.message ? `Détail : ${err.message}` : '')
+  );
+  process.exit(1);
+}
 
 // M5 — umask restrictif posé AU PREMIER OCTET du boot : tout fichier/répertoire créé
 // ensuite par le process (dataDir, runsDir, store, logs, pièces jointes, runs) naît
@@ -53,7 +90,43 @@ process.on('uncaughtException', (err) => {
   logger.error('uncaughtException', err && err.stack ? err.stack : String(err));
 });
 
-const store = createStore(config.dataDir, logger);
+// P2.5/P2.7 — persistance phase 2 : sessions + entries dans data/state.db (SQLite WAL via openStateDb,
+// migrations appliquées), source UNIQUE (plus aucun sessions.json écrit). teams/projects/settings
+// restent en JSON dans le store. Garde-fou P2.1 ci-dessus : node:sqlite est forcément présent ici.
+// P5.1(a) — option onBeforeMigrate : un snapshot (createSnapshot, VACUUM INTO hors transaction)
+// est pris AVANT chaque migration de schéma d'une base pré-existante. Un échec du hook annule la
+// migration (fail-closed, db.js) : jamais de changement de schéma sans filet.
+const stateDb = openStateDb(config.dataDir, {
+  onBeforeMigrate: ({ fromVersion, toVersion }) => {
+    const s = createSnapshot({ config, logger }, `pre-migrate-${fromVersion}-to-${toVersion}`);
+    logger.info(`P5.1: migration schéma v${fromVersion}→v${toVersion} — snapshot ${s.dir} pris avant`);
+  },
+});
+const store = createStore(config.dataDir, { db: stateDb, logger });
+// P2.7 — migration douce au boot : si la table sessions est vide ET data/sessions.json existe →
+// import en UNE transaction puis renommage en sessions.json.migrated-<ts> (jamais supprimé) ;
+// JSON corrompu → préservé en .corrupt-<ts> + log. 2e boot = aucune réimportation.
+const legacyMigration = migrateSessionsJson(config.dataDir, stateDb, logger);
+if (legacyMigration.migrated > 0) {
+  logger.info(`P2.7 : ${legacyMigration.migrated} session(s), ${legacyMigration.entries || 0} entrée(s) importée(s) de sessions.json vers state.db (${legacyMigration.backup ? path.basename(legacyMigration.backup) : 'renommé'})`);
+} else if (legacyMigration.corrupt) {
+  logger.error('P2.7 : sessions.json illisible/corrompu — préservé (.corrupt-<ts>), aucune importation');
+}
+
+// P5.1(c) — au boot, si la version de l'app (package.json) diffère de celle du DERNIER snapshot
+// (manifest), un snapshot 'app-upgrade' est posé : filet avant qu'une nouvelle version de Skiron
+// ne touche au schéma ou aux données. Premier boot sans aucun snapshot : rien (pas de « changement »
+// détectable). Un échec ici ne bloque PAS le boot (logué) — seul le hook pre-migrate est
+// fail-closed (la migration elle-même est en jeu).
+try {
+  const lastSnap = latestSnapshotManifest({ config, logger });
+  if (lastSnap && lastSnap.appVersion !== pkg.version) {
+    const s = createSnapshot({ config, logger }, 'app-upgrade');
+    logger.info(`P5.1: version app ${lastSnap.appVersion || '?'} → ${pkg.version} — snapshot 'app-upgrade' ${s.dir}`);
+  }
+} catch (err) {
+  logger.error(`P5.1: snapshot app-upgrade impossible: ${String((err && err.message) || err).slice(0, 200)}`);
+}
 
 // addendum v7 §16.1.1 — runs fantômes au boot : les process fils meurent avec le serveur,
 // les activeRunId persistés deviennent fantômes (UI bloquée « run en cours » impossible à stopper)
@@ -63,7 +136,7 @@ for (const s of store.listSessions()) {
   if (s && s.activeRunId) {
     s.activeRunId = null;
     s.updatedAt = new Date().toISOString();
-    store.saveSession(s);
+    saveSessionMeta(store, s); // P2.2c — meta-only (listSessions ne renvoie pas les entries, saveSessionMeta rend l'invariant explicite)
     ghostRuns++;
   }
 }
@@ -81,7 +154,24 @@ logger.info('runs actifs perdus au redémarrage:', ghostRuns);
 const sse = createSseHub(logger);
 const audit = (ip, action, target, status) => logger.audit(ip, action, target, status);
 const auth = createAuth(config, logger);
-const vibe = createVibeBridge({ config, store, logger, sse, audit });
+// P5.6 — timeout effectif des approbations : lu dans les settings persistées à CHAQUE demande.
+// La persistance (store.saveSettings → sanitizeV9) borne timeoutSec à 30..3600 ; la LECTURE
+// ici est défensive (entier 1..3600, défaut 300) car le fichier settings.json peut être édité
+// à la main — un timeout court est fail-closed (décision 'cancelled' = refus), jamais l'inverse.
+function approvalsTimeoutSec() {
+  try {
+    const v9 = (store.getSettings() && store.getSettings().v9) || {};
+    const ap = v9 && typeof v9 === 'object' && !Array.isArray(v9) ? v9.approvals : null;
+    const t = ap && typeof ap === 'object' ? ap.timeoutSec : undefined;
+    if (Number.isInteger(t) && t >= 1 && t <= 3600) return t;
+  } catch { /* ignore */ }
+  return 300;
+}
+// P5.6 — registre d'approbations installé sur le ctx : passé au pont vibe (createVibeBridge →
+// createAcpBridge) pour résoudre les session/request_permission, et exposé aux features
+// (ctx.approvals, ex. gateway pour les boutons Telegram/Discord/Slack).
+const approvals = createApprovalsRegistry({ sse, audit, logger, timeoutSec: approvalsTimeoutSec });
+const vibe = createVibeBridge({ config, store, logger, sse, audit, approvals });
 // addendum v3 §12.4 — pont agents managés Mistral (runs des sessions kind=mistral + équipes)
 const mistral = createMistralBridge({ config, store, logger, sse, audit });
 const { app, handle } = createApp({ publicDir: config.publicDir, logger, auth }); // S5 : `auth` → barrière AVANT lecture du corps dans httpd.handle()
@@ -136,8 +226,152 @@ function api(method, pattern, handler, opts = {}) {
   }, { maxBody: opts.maxBody, public: opts.public }); // public exposé au core (S5 : auth avant corps sinon)
 }
 
+// P5.6 — registre d'approbations interactives (contrat vague 5d, audit ligne 336) : map
+// in-memory des demandes de permission ACP en attente de décision humaine (web SSE +
+// boutons gateway via onRequest). API :
+//   request(payload) → Promise<'allow_once'|'cancelled'>  payload = { id?, sessionId, runId,
+//     toolTitle, options, source, room: {platform, chatId}|null } — enregistre la demande,
+//     émet 'permission-request' sur le stream SSE de la session, appelle les handlers
+//     onRequest (gateway), retourne une Promise résolue par decide() ;
+//   decide(id, decision, by) → bool — false si inconnu ou déjà décidé (la route distingue
+//     404 vs 409 via get()) ; émet 'permission-resolved' + résout la Promise ;
+//   onRequest(fn) — fn(approval) à chaque demande ;
+//   emit(event, data, sessionId) — broadcast SSE sur /api/sessions/:id/stream (event: <type>) ;
+//   listPending(sessionId?) → [...] ; get(id) → vue publique ou undefined.
+// Timeout (settings.v9.approvals.timeoutSec, défaut 300 s, lu à chaque demande) → décision
+// automatique 'cancelled' (timer unref). AUDIT SANS CONTENU : jamais toolTitle/options/room,
+// uniquement id/sessionId/decision/by.
+function createApprovalsRegistry({ sse, audit, logger, timeoutSec }) {
+  const pending = new Map(); // id -> demande { id, sessionId, runId, toolTitle, options, source, room, createdAt, timer, decided, decision, by, decidedAt, resolve }
+  // Décisions résolues conservées (plafonnées) : un second decide sur le même id → 409
+  // (et non 404 « inconnu ») tant que la décision reste mémorisée.
+  const decided = new Map(); // id -> vue publique { …, decided: true, decision, by, decidedAt }
+  const DECIDED_MAX = 500;
+  const requestHandlers = [];
+
+  // Vue publique d'une demande (sans les champs internes timer/resolve)
+  function publicView(a) {
+    return {
+      id: a.id,
+      sessionId: a.sessionId,
+      runId: a.runId,
+      toolTitle: a.toolTitle,
+      options: a.options,
+      source: a.source,
+      room: a.room,
+      createdAt: a.createdAt,
+      decided: a.decided,
+      decision: a.decision || null,
+      by: a.by || null,
+      decidedAt: a.decidedAt || null,
+    };
+  }
+
+  function emit(event, data, sessionId) {
+    if (sessionId && ID_RE.test(String(sessionId))) sse.broadcast(String(sessionId), event, data);
+  }
+
+  function decide(id, decision, by) {
+    const a = pending.get(id);
+    if (!a || a.decided) return false;
+    if (decision !== 'allow_once' && decision !== 'cancelled') return false;
+    a.decided = true;
+    a.decision = decision;
+    a.by = typeof by === 'string' && by ? by.replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 64) : 'unknown';
+    a.decidedAt = new Date().toISOString();
+    if (a.timer) { clearTimeout(a.timer); a.timer = null; }
+    pending.delete(id);
+    // décision mémorisée (plafond DECIDED_MAX, eviction FIFO) → re-decide = 409, pas 404
+    decided.set(id, publicView(a));
+    if (decided.size > DECIDED_MAX) decided.delete(decided.keys().next().value);
+    emit('permission-resolved', { id: a.id, sessionId: a.sessionId, decision: a.decision, by: a.by, decidedAt: a.decidedAt }, a.sessionId);
+    a.resolve(decision);
+    return true;
+  }
+
+  function request(payload) {
+    const p = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+    const id = typeof p.id === 'string' && ID_RE.test(p.id) ? p.id : crypto.randomUUID();
+    const sessionId = typeof p.sessionId === 'string' ? p.sessionId.slice(0, 64) : '';
+    const timeout = timeoutSec(); // lu à chaque demande (settings.v9.approvals.timeoutSec)
+    return new Promise((resolve) => {
+      const a = {
+        id,
+        sessionId,
+        runId: typeof p.runId === 'string' ? p.runId.slice(0, 64) : null,
+        toolTitle: typeof p.toolTitle === 'string' ? p.toolTitle.slice(0, 200) : '',
+        options: Array.isArray(p.options) ? p.options.filter((o) => o && typeof o === 'object').slice(0, 16) : [],
+        source: typeof p.source === 'string' ? p.source.slice(0, 160) : 'web',
+        room: p.room && typeof p.room === 'object' && !Array.isArray(p.room)
+          ? {
+            platform: String(p.room.platform || '').replace(/[^a-z0-9-]/gi, '_').slice(0, 20),
+            chatId: String(p.room.chatId || '').slice(0, 128),
+          }
+          : null,
+        createdAt: new Date().toISOString(),
+        timer: null,
+        decided: false,
+        decision: null,
+        by: null,
+        decidedAt: null,
+        resolve,
+      };
+      a.timer = setTimeout(() => {
+        // timeout → décision automatique 'cancelled' (fail-closed : jamais d'auto-approve)
+        audit('-', 'approval.timeout', `${id}/${sessionId}`, 'cancelled'); // ids uniquement
+        logger.info('approbation expirée (timeout ' + timeout + ' s)', id, 'session=' + sessionId);
+        decide(id, 'cancelled', 'timeout');
+      }, timeout * 1000);
+      if (typeof a.timer.unref === 'function') a.timer.unref();
+      pending.set(id, a);
+      audit('-', 'approval.request', `${id}/${sessionId}`, 'pending'); // JAMAIS toolTitle/options/room
+      emit('permission-request', publicView(a), sessionId);
+      for (const fn of requestHandlers) {
+        try { fn(publicView(a)); } catch (e) {
+          logger.warn('onRequest approbation:', String((e && e.message) || e).slice(0, 150));
+        }
+      }
+    });
+  }
+
+  function onRequest(fn) {
+    if (typeof fn === 'function') requestHandlers.push(fn);
+  }
+
+  // Fin d'un run : ses demandes encore ouvertes sont annulées (décision 'cancelled', by
+  // 'run-ended') → carte retirée côté UI via 'permission-resolved'. @returns nb annulées.
+  function cancelRun(runId) {
+    if (!runId) return 0;
+    let n = 0;
+    for (const a of [...pending.values()]) {
+      if (a.runId === String(runId) && decide(a.id, 'cancelled', 'run-ended')) n++;
+    }
+    return n;
+  }
+
+  function listPending(sessionId) {
+    const out = [];
+    for (const a of pending.values()) {
+      if (sessionId && a.sessionId !== sessionId) continue;
+      out.push(publicView(a));
+    }
+    return out;
+  }
+
+  function get(id) {
+    const a = pending.get(id);
+    if (a) return publicView(a);
+    return decided.get(id); // décision résolue (decided: true) ou undefined (inconnu → 404)
+  }
+
+  return { request, decide, onRequest, emit, listPending, get, cancelRun };
+}
+
 function stripEntries(s) {
-  const { entries, ...rest } = s;
+  const { entries, memorySnapshot, ...rest } = s;
+  // P4.4 — le snapshot mémoire gelé (jusqu'à ~32 Ko par session) est retiré des RÉSUMÉS de
+  // liste (GET /api/sessions) pour alléger la réponse ; il reste disponible en entier via
+  // GET /api/sessions/:id (détail de session).
   return rest;
 }
 
@@ -273,12 +507,38 @@ api('GET', '/api/sessions', ({ res }) => {
 // addendum v8 — recherche plein texte dans les discussions (façon Hermes « sessions search »).
 // ENREGISTRÉE AVANT /api/sessions/:id : le routeur prend la 1re route qui match, et « search »
 // validerait sinon RE_ID comme id de session.
+// P2.8 — FTS5 (bm25 + snippet, repli LIKE < 3 car.) directement sur state.db via
+// searchSessions(stateDb, q, …) : plus de rechargement de toutes les sessions en mémoire.
+// Filtres optionnels whitelistés : limit (défaut 20, max 100), profile (ID_RE), gateway.
 api('GET', '/api/sessions/search', ({ res, query, ip }) => {
   const q = typeof query.q === 'string' ? query.q : '';
   if (q.trim().length < 2) {
     return httpError(res, 400, 'bad_request', 'paramètre q requis (>= 2 caractères)');
   }
-  const result = searchSessions(store.listSessions(), q);
+  let limit;
+  if (query.limit !== undefined && query.limit !== '') {
+    if (typeof query.limit !== 'string' || !/^\d+$/.test(query.limit)) {
+      return httpError(res, 400, 'bad_request', 'limit invalide (entier >= 1 attendu)');
+    }
+    limit = Number(query.limit);
+    if (limit < 1) return httpError(res, 400, 'bad_request', 'limit invalide (entier >= 1 attendu)');
+    if (limit > 100) limit = 100; // max 100 (SEARCH_LIMIT_MAX, search.js)
+  }
+  let profile;
+  if (query.profile !== undefined && query.profile !== '') {
+    if (typeof query.profile !== 'string' || !ID_RE.test(query.profile)) {
+      return httpError(res, 400, 'bad_request', 'profile invalide (attendu ^[A-Za-z0-9_-]{1,64}$)');
+    }
+    profile = query.profile;
+  }
+  let gateway;
+  if (query.gateway !== undefined && query.gateway !== '') {
+    if (typeof query.gateway !== 'string' || !/^[A-Za-z0-9_:.-]{1,160}$/.test(query.gateway)) {
+      return httpError(res, 400, 'bad_request', 'gateway invalide (attendu ^[A-Za-z0-9_:.-]{1,160}$)');
+    }
+    gateway = query.gateway;
+  }
+  const result = searchSessions(stateDb, q, { limit, profile, gateway }); // limit undefined → défaut 20
   audit(ip, 'sessions.search', `len:${q.trim().length}`, `hits:${result.hits.length}`); // jamais la requête elle-même
   sendJson(res, 200, result);
 });
@@ -592,7 +852,10 @@ api('POST', '/api/sessions/:id/fork', ({ res, params, body, ip }) => {
     updatedAt: now,
     activeRunId: null,
     entries,
-    ...(src.gateway ? { gateway: src.gateway } : {}),
+    // B14 — gateway/source NON copiés sur le fork : la copie est une session WEB neuve
+    // (vibeSessionId remis à zéro ci-dessus) ; hériter de `gateway` (room d'origine) ou
+    // `source` ('cron') la ferait apparaître comme session de gateway/cron (filtres de
+    // recherche, résolution de la source des run options) alors qu'aucun chat/job ne la pilote.
   };
   store.insertSession(forked);
   audit(ip, 'session.fork', forked.id, `from:${src.id},entries:${entries.length}`);
@@ -622,7 +885,7 @@ api('PATCH', '/api/sessions/:id', ({ res, params, body, ip }) => {
   }
   if (changed) {
     s.updatedAt = new Date().toISOString();
-    store.saveSession(s);
+    saveSessionMeta(store, s); // P2.2c — meta-only (title/pinned/updatedAt) : pas de resync complet des entries
     audit(ip, 'session.update', s.id, 'updated');
   }
   sendJson(res, 200, { session: s });
@@ -657,7 +920,15 @@ api('POST', '/api/sessions/:id/messages', async ({ res, params, body, ip }) => {
     if (rawImages.length > MAX_IMAGES_PER_MSG) {
       return httpError(res, 400, 'bad_request', `trop d'images (max ${MAX_IMAGES_PER_MSG} par message)`);
     }
-    const workdirReal = fs.realpathSync(s.workdir);
+    // B14 — realpathSync protégé : workdir supprimé entre-temps → 400 propre (pas un 500 ENOENT)
+    let workdirReal;
+    try {
+      workdirReal = fs.realpathSync(s.workdir);
+    } catch {
+      return httpError(res, 400, 'bad_request', 'workdir de la session supprimé ou illisible');
+    }
+    // F14 (B9) — noms déjà pris dans CE lot (le serveur ne fait pas confiance au dédup client)
+    const claimed = new Set();
     // 1re passe : validation de TOUT le lot (aucune écriture partielle sur 400/413)
     for (const im of rawImages) {
       const name = im && typeof im.name === 'string' ? im.name : '';
@@ -677,26 +948,34 @@ api('POST', '/api/sessions/:id/messages', async ({ res, params, body, ip }) => {
       }
       const buf = Buffer.from(dataBase64, 'base64');
       if (buf.length > MAX_IMAGE_BYTES) return httpError(res, 413, 'too_large', `image trop lourde (max ${MAX_IMAGE_BYTES} octets décodés)`);
-      const file = path.join(workdirReal, name);
-      const real = fs.realpathSync(path.dirname(file)) + path.sep + name;
+      // F14 (B9) — nom unique côté serveur, JAMAIS d'écrasement (collage « image.png » répété
+      // ou vrai fichier du projet « logo.png » préservé) : le nom retenu part dans le prompt,
+      // l'écriture disque et l'annotation d'entrée (vignettes).
+      const uniq = uniqueImageName(workdirReal, name, claimed);
+      claimed.add(uniq);
+      const file = path.join(workdirReal, uniq);
+      const real = fs.realpathSync(path.dirname(file)) + path.sep + uniq;
       if (!real.startsWith(workdirReal + path.sep)) return httpError(res, 403, 'forbidden', 'hors workdir');
-      prepared.push({ name, mimeType, dataBase64, buf, file });
-      images.push({ name, mimeType, dataBase64 });
+      prepared.push({ name: uniq, mimeType, dataBase64, buf, file });
+      images.push({ name: uniq, mimeType, dataBase64 });
     }
-  }
-  // addendum §11.3 — titre automatique depuis le premier message (§27 : titleAuto → titre LLM ensuite)
-  if (!s.title) {
-    s.title = text.trim().slice(0, 60);
-    s.titleAuto = true;
-    s.updatedAt = new Date().toISOString();
-    store.saveSession(s);
   }
   // addendum v3 §12.4 — dispatch selon le kind de la session
   const isMistral = s.kind === 'mistral';
   const active = isMistral ? mistral.hasActiveRun(s) : vibe.hasActiveRun(s);
-  // 409 AVANT toute écriture disque : une requête refusée ne doit laisser aucun fichier orphelin
+  // 409 AVANT toute écriture disque ET avant toute mutation de la session : une requête refusée
+  // ne doit laisser aucun fichier orphelin NI fixer le titre (B14 : le titre auto passait avant
+  // ce contrôle — un 2e message refusé modifiait quand même le titre de la session)
   if (active || vibe.hasActiveRun(s)) {
     return httpError(res, 409, 'conflict', 'un run est déjà actif sur cette session');
+  }
+  // addendum §11.3 — titre automatique depuis le premier message (§27 : titleAuto → titre LLM ensuite)
+  // B14 — posé APRÈS le contrôle 409 : un message refusé (409) ne change pas le titre
+  if (!s.title) {
+    s.title = text.trim().slice(0, 60);
+    s.titleAuto = true;
+    s.updatedAt = new Date().toISOString();
+    saveSessionMeta(store, s); // P2.2c — meta-only (titre auto) : pas de resync complet des entries
   }
   // 2e passe : écriture des images validées (atomique tmp+rename 0600) ; en cas d'erreur
   // d'écriture on nettoie ce qui a déjà été écrit (pas de fichier partiel)
@@ -734,7 +1013,10 @@ api('POST', '/api/sessions/:id/messages', async ({ res, params, body, ip }) => {
     const lastUser = [...(s.entries || [])].reverse().find((e) => e && (e.role === 'user' || e.type === 'user' || e.type === 'user_message'));
     if (lastUser && !Array.isArray(lastUser.images)) {
       lastUser.images = meta;
-      store.saveSession(s);
+      // P2.2c — l'annotation (métadonnées d'images) de l'entrée user est persistée par
+      // upsertEntry (update in place, seq conservé), PAS par saveSession(s) qui resync
+      // tout le transcript (DELETE FROM entries + réinsert O(n))
+      store.upsertEntry(s.id, lastUser, { runId });
     }
   }
   audit(ip, 'message.send', s.id, `accepted:${runId}` + (images.length ? `+${images.length}img` : ''));
@@ -745,6 +1027,31 @@ api('POST', '/api/sessions/:id/messages', async ({ res, params, body, ip }) => {
 // extensions image uniquement, taille plafonnée, jamais de contenu loggué.
 const IMAGE_MIME_EXT = { 'image/png': ['.png'], 'image/jpeg': ['.jpg', '.jpeg'], 'image/webp': ['.webp'], 'image/gif': ['.gif'] };
 const IMAGE_EXT_MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' };
+
+// F14 (audit B9) — nom d'image UNIQUE côté serveur, jamais d'écrasement : un collage
+// s'appelle presque toujours « image.png », donc sans suffixe chaque nouveau collage
+// écraserait le précédent (et pourrait écraser un vrai fichier du projet, ex. logo.png).
+// Si le nom existe déjà dans le workdir (ou est déjà pris dans ce lot), on suffixe -2, -3…
+// (uuid8 au-delà de 100), tronqué pour rester dans RE_ATTACH_SEGMENT (≤ 80 car.). Le nom final
+// alimente l'écriture disque, le prompt du run ET l'annotation d'entrée → les vignettes UI
+// (/api/sessions/:id/files/:name) pointent vers le nouveau chemin.
+function uniqueImageName(workdirReal, name, claimed) {
+  const ext = path.extname(name).toLowerCase();
+  const base = name.slice(0, name.length - ext.length);
+  let cand = name;
+  let n = 1;
+  while ((claimed.has(cand) || fs.existsSync(path.join(workdirReal, cand))) && n <= 100) {
+    n++;
+    const suffix = `-${n}`;
+    const maxBase = 80 - ext.length - suffix.length; // RE_ATTACH_SEGMENT : 1..80 car.
+    const b = base.length > maxBase ? base.slice(0, maxBase) : base;
+    cand = b + suffix + ext;
+  }
+  if (claimed.has(cand) || fs.existsSync(path.join(workdirReal, cand))) {
+    cand = `img-${crypto.randomUUID().slice(0, 8)}${ext}`; // repli sûr, jamais d'écrasement
+  }
+  return cand;
+}
 const MAX_IMAGES_PER_MSG = 8; // = MAX_IMAGES_PER_MESSAGE de vibe-acp
 const MAX_IMAGE_B64_LEN = 10 * 1024 * 1024; // = MAX_ENCODED_IMAGE_BYTES de vibe-acp (10 MiB encodés)
 const MAX_IMAGE_BYTES = ((10 * 1024 * 1024) * 3) / 4 | 0; // = MAX_IMAGE_BYTES de vibe-acp (décodés)
@@ -891,6 +1198,42 @@ api('GET', '/api/sessions/:id/stream', ({ res, params }) => {
   sse.add(s.id, res); // prend la réponse en charge (hello + events + heartbeat)
 });
 
+// P5.6 — approbations interactives : liste des demandes en attente d'une session.
+// Les événements 'permission-request' / 'permission-resolved' sont diffusés sur le stream
+// SSE ci-dessus (event: permission-request / permission-resolved).
+api('GET', '/api/sessions/:id/approvals', ({ res, params }) => {
+  const s = getSessionOrError(params, res);
+  if (!s) return;
+  sendJson(res, 200, { approvals: approvals.listPending(s.id) });
+});
+
+// P5.6 — décision d'une approbation (Approuver une fois / Refuser côté web). Web authentifié
+// = approbateur : même si settings.v9.approvals.approvers est non vide (il ne concerne que la
+// gateway), le décideur web est accepté — le web est admin. 404 si id inconnu (ou hors de la
+// session), 409 si déjà décidé, 400 si decision invalide. Audit sans contenu :
+// id/sessionId/decision/by uniquement (jamais toolTitle/options).
+api('POST', '/api/sessions/:id/approvals/:approvalId', ({ res, params, body, ip }) => {
+  const s = getSessionOrError(params, res);
+  if (!s) return;
+  const approvalId = params.approvalId;
+  if (!ID_RE.test(approvalId)) {
+    return httpError(res, 400, 'bad_request', 'approvalId invalide (^[A-Za-z0-9_-]{1,64}$)');
+  }
+  const decision = body && body.decision;
+  if (decision !== 'allow_once' && decision !== 'cancelled') {
+    return httpError(res, 400, 'bad_request', "decision invalide (attendu 'allow_once'|'cancelled')");
+  }
+  const existing = approvals.get(approvalId);
+  if (!existing || existing.sessionId !== s.id) {
+    return httpError(res, 404, 'not_found', 'approbation inconnue');
+  }
+  if (existing.decided || !approvals.decide(approvalId, decision, 'web')) {
+    return httpError(res, 409, 'conflict', 'approbation déjà décidée');
+  }
+  audit(ip, 'approval.decide', `${approvalId}/${s.id}`, `${decision}/web`); // ids + décision uniquement
+  sendJson(res, 200, { ok: true, approval: approvals.get(approvalId) || { id: approvalId, sessionId: s.id, decision, by: 'web' } });
+});
+
 api('GET', '/api/audit', ({ res, query }) => {
   let limit = Number.parseInt(query.limit || '200', 10);
   if (!Number.isInteger(limit) || limit < 1) limit = 200;
@@ -900,7 +1243,9 @@ api('GET', '/api/audit', ({ res, query }) => {
 
 // ---------- Features (auto-load src/features/*.js, ordre alphabétique) ----------
 // addendum v3 — ctx enrichi : sse (hub §4.1) + mistral (pont §12.4, aussi utilisé par teams.js)
-const ctx = { app, config, store, logger, vibe, auth, sse, mistral };
+// P5.6 — approvals (registre d'approbations) exposé aux features : gateway s'y branche via
+// onRequest pour poster les boutons d'approbation dans la room d'origine de la session.
+const ctx = { app, config, store, logger, vibe, auth, sse, mistral, approvals };
 const loadedFeatures = await loadFeatures(ctx, config.featuresDir, logger);
 if (loadedFeatures.length > 0) logger.info('features chargées :', loadedFeatures.join(', '));
 

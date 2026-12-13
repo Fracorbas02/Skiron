@@ -125,6 +125,68 @@
  *     figé) : la policy est résolue au run (resolveRunOptions : platformApprovals[gateway] > défaut).
  *   - S1d — TOCTOU commandes : handleCommand re-vérifie gateDeniesAtDrain juste avant CHAQUE reply()
  *     → révocation/allowlist entre le check initial et l'envoi = aucune réponse envoyée (audité).
+ *
+ * Correctif F11 (audit §5, B3+B4+B11) :
+ *   - (a) curseur PAR SALON pour Discord (lastMessageId) et Slack (lastTs) : stocké par chat dans
+ *     gateway.json (chats[roomId].cursor), jamais global — un salon ne fait plus avancer le curseur
+ *     des autres (B3). Les rooms non encore mappées ont une entrée « tombstone » { cursor }.
+ *     p4c (relecteur verify-p3d, LOW) : chats[room].cursor est VALIDÉ à la lecture de
+ *     gateway.json (parseFile → normalizeChats/validRoomCursor : discord /^(0|\d{17,20})$/,
+ *     slack /^\d+\.\d{6}$/, telegram|whatsapp /^\d+$/) — invalide → null, ignoré par le max de
+ *     mergeChatsCursors.
+ *   - P4.5 — commandes « /memory pending|approve <id>|reject <id> » (handleCommand), réservées
+ *     aux approbateurs (isMemoryApprover : allowlist userGate, sinon settings approvals.approvers,
+ *     sinon refus fail-closed) : file de validation memory_pending (state.db) des écritures
+ *     mémoire/skill soumises à validation. Audit sans contenu (ids/kind/action seulement).
+ *   - (b) garde de réentrance sur pollOnce : si un poll est en cours, le suivant est sauté (B4).
+ *   - (c) première activation d'une plateforme (toggle on, ou boot avec enabled déjà true) : snapshot
+ *     des curseurs à « maintenant » (dernier message de chaque salon) — l'historique des 100/200
+ *     derniers messages n'est PAS traité comme nouveau (B11).
+ *   - (d) WhatsApp : dédup par message.id (data/gateway-seen.json, purge 48 h) + réponse 200
+ *     IMMÉDIATE au webhook, le traitement (PJ, runs) étant async (B11).
+ *   - (e) réponses longues DÉCOUPÉES en plusieurs messages (Telegram 4096, Discord 2000, Slack
+ *     4000, WhatsApp 4096) au lieu d'être tronquées silencieusement (B11).
+ *   - (f) indicateur « écrit… » renvoyé toutes les 4 s pendant le run (B11).
+ * Correctif F9 (audit §5, B6) : lastRunAssistantText ne considère que les entrées DU RUN qui vient de
+ *   finir (run_id posé au startRun et porté par les entrées en base ; repli afterSeq) ; aucun texte →
+ *   message neutre « run terminé sans réponse » au lieu de la réponse précédente.
+ * Correctif F12 (audit §5, B5) : session gateway avec profil actif → workdir = profiles/<p>/context
+ *   (même logique que POST /api/sessions) pour que la mémoire du profil soit injectée.
+ *
+ * Addendum P5.6 (approbations interactives côté gateway) — si server.js installe le registre
+ * ctx.approvals (request/decide/onRequest/emit/listPending, timeout 300 s géré par le registre),
+ * la gateway s'y branche via onRequest :
+ *   - à chaque demande, si la room d'origine de la session est résolvable (approval.room, sinon
+ *     résolution session → data/gateway.json chats[roomId].sessionId, même logique que P5.4
+ *     vcw_send_message) → un message de demande est ENVOYÉ à cette room, après re-vérification du
+ *     gate de livraison S1d (room non approuvée/hors allowlist → aucun envoi, audité) ;
+ *   - boutons : Telegram inline_keyboard (callback_data « appr:<id>:allow_once|cancelled »),
+ *     Discord components (custom_id idem), Slack blocks (action_id idem) ; WhatsApp : texte
+ *     « répondre oui/non » (les boutons interactifs WhatsApp exigent des modèles approuvés) ;
+ *   - callbacks entrants : Telegram callback_query intercepté DANS LE POLL (getUpdates
+ *     allowed_updates=message,callback_query → answerCallbackQuery 200 + editMessageText
+ *     « ✅ Approuvé par <by> » / « ❌ Refusé par <by> ») ; Discord interactions via la route publique
+ *     POST /api/gateway/discord/interactions (vérification ed25519 X-Signature-Ed25519 sur
+ *     req.rawBody, DISCORD_PUBLIC_KEY requis sinon 503, PING → PONG) ; Slack via
+ *     POST /api/gateway/slack/interactions (HMAC v0 X-Slack-Signature sur req.rawBody,
+ *     SLACK_SIGNING_SECRET requis sinon 503 ; content-type JSON accepté — le parser de corps du
+ *     core (httpd.js) n'accepte que application/json, donc un payload Slack form-encoded est
+ *     refusé 400 : pour Slack le chemin FIABLE est la réponse texte) ;
+ *   - réponse TEXTE « oui »/« non » (« approve »/« deny », FR/EN, insensible à la casse) dans la
+ *     room pendant le timeout → decide — CHEMIN COUVERT PAR TOUTES LES PLATEFORMES (poll
+ *     Telegram/Discord/Slack + webhook WhatsApp) ; le message verdict ne déclenche jamais de run ;
+ *   - approbateur = allowlist utilisateurs existante (VIBECODEWEB_GATEWAY_ALLOWED_USERS /
+ *     VIBECODEWEB_<PLATFORM>_ALLOWED_USERS, mécanisme userGate) PUIS settings
+ *     v9.approvals.approvers (lu à chaud via ctx.store.getSettings, sanitizeV9) — et
+ *     settings.approvals.approvers (chemin P4.5 historique) ; rien de configuré → refus
+ *     fail-closed côté chat (le web authentifié reste approbateur côté serveur). Non-approbateur
+ *     → ignoré silencieusement (audit « gateway.approval.ignored » SANS contenu) ;
+ *   - decide : ctx.approvals.decide(id, decision, by=`<platform>:<userId>`) ; le registre gère le
+ *     timeout (settings.v9.approvals.timeoutSec, défaut 300 s) → 'cancelled' automatique ;
+ *   - AUDIT : id + decision + by uniquement, JAMAIS le toolTitle ni le contenu du message.
+ * Couverture par plateforme : Telegram = boutons + callback_query + texte (complet) ; Discord =
+ * composants + route interactions (ed25519) + texte ; Slack = blocs + route interactions (JSON) +
+ * texte (fiable) ; WhatsApp = texte uniquement (webhook existant).
  */
 
 import fs from 'node:fs';
@@ -134,8 +196,17 @@ import https from 'node:https';
 import net from 'node:net';
 import crypto, { randomUUID } from 'node:crypto';
 import { isBlockedIp, safeLookup } from '../core/netguard.js'; // CWE-918 — même denylist que le pont MCP
-import { HttpError, RE_ID, wrap, auditCall, sendJson, dataDir } from './mcp.js';
+import { openStateDb } from '../core/db.js'; // F9 — lecture du run_id des entrées (state.db, WAL : 2e connexion OK)
+import { HttpError, RE_ID, wrap, auditCall, sendJson, dataDir, validateWorkdir } from './mcp.js';
+// P4.5 — file de validation memory_pending : helpers partagés avec les routes web
+// (features/memory.js n'importe pas gateway.js → aucun cycle)
+// P4.8 — consumeMemoryTouched : marqueur « mémoire touchée pendant le run » (notification fin de run)
+// F5-gateway (vague 5a) — claimPendingRow/releasePendingClaim : claim atomique des pendings depuis
+// le chat aussi (commandes /memory approve|reject → 409 si déjà claimé, comme la route web)
+import { listPendingRows, getPendingRow, deletePendingRow, applyPendingRow, consumeMemoryTouched, claimPendingRow, releasePendingClaim } from './memory.js';
+import { withLockSync } from '../core/lock.js'; // P5.4 — verrou cross-process de l'outbox gateway-outbox.json (écrit par le pont MCP)
 import { entryText, entryRole } from '../core/search.js';
+import { saveSessionMeta } from '../core/store.js'; // P2.2c — helper meta-only partagé (store.js n'importe pas gateway, aucun cycle)
 import {
   PAIRING_PLATFORMS,
   RE_PAIRING_CODE,
@@ -155,6 +226,7 @@ import {
   revokeApproved,
   migrateFromGateway,
   defaultIsPrivateChat,
+  normalizePairingState,
   applyConfigPatch,
   resolveAllowedUsers,
   isUserAllowed,
@@ -176,6 +248,9 @@ const MAX_QUEUE_PER_ROOM = 5; // M8 — plafond de la file par room (au-delà, l
 const MIN_RUN_INTERVAL_MS = 3_000; // M8 — délai minimum entre deux runs d'une même room
 const WA_WEBHOOK_RL_WINDOW_MS = 60_000; // M8 — fenêtre du rate-limit webhook WhatsApp par IP
 const WA_WEBHOOK_RL_MAX = 30; // M8 — 30 requêtes/min/IP sur le webhook WhatsApp → 429 au-delà
+const TYPING_INTERVAL_MS = 4_000; // F11(f) — « écrit… » renvoyé toutes les 4 s pendant le run
+const SEEN_TTL_MS = 48 * 3600 * 1000; // F11(d) — purge des message.id WhatsApp vus (48 h)
+const MAX_SEND_TEXT = 100_000; // F11(e) — plafond dur d'un envoi (au-delà → 400) ; sinon découpé en plusieurs messages
 
 /* ================= B2 §48.2 — export sendToPlatform (importé en lecture seule par B3) ================= */
 
@@ -215,7 +290,13 @@ export async function sendToPlatform(ctx, platform, chatId, text, opts = {}) {
   if (!pf.validateRoomId(roomId)) throw new HttpError(400, 'bad_request', `chatId invalide pour ${pf.key}`);
   const t = String(text ?? '');
   const maxLen = Number.isInteger(opts.maxLen) && opts.maxLen > 0 ? opts.maxLen : pf.textMax;
-  if (!t.trim() || t.length > maxLen) throw new HttpError(400, 'bad_request', `text requis (1..${maxLen} car.)`);
+  if (!t.trim() || t.length > MAX_SEND_TEXT) throw new HttpError(400, 'bad_request', `text requis (1..${MAX_SEND_TEXT} car.)`);
+  // F11(e) — maxLen EXPLICITE (opts.maxLen) = plafond strict → 400 au-delà (contrat) ; sinon un
+  // texte long est DÉCOUPÉ en plusieurs messages de pf.textMax (via sendText dans deliverySend),
+  // jamais tronqué silencieusement
+  if (Number.isInteger(opts.maxLen) && opts.maxLen > 0 && t.length > maxLen) {
+    throw new HttpError(400, 'bad_request', `text requis (1..${maxLen} car.)`);
+  }
   try {
     // S1d — re-check du gate de livraison avant tout sendReply (voir rt.deliverySend dans register) :
     // si le gate refuse (room hors allowlist H2, chat non approuvé avec pairing actif, user hors
@@ -242,36 +323,179 @@ export async function sendToPlatform(ctx, platform, chatId, text, opts = {}) {
 /* ================= Persistance data/gateway.json (0600, atomique) ================= */
 
 function defaultState() {
-  return { enabled: false, lastUpdateId: null, lastMessageId: null, lastTs: null, chats: {} };
+  // F11(c) — initialized : true quand les curseurs ont été « snapshottés à maintenant » (première
+  // activation) ; tant que false, le premier poll fait le snapshot et ne traite aucun historique
+  return { enabled: false, initialized: false, lastUpdateId: null, lastMessageId: null, lastTs: null, chats: {} };
 }
 
 const PLATFORM_KEYS = ['telegram', 'discord', 'slack', 'whatsapp'];
+
+/* p3d — comparaison de curseurs, MÊMES sémantiques que les pollers (réutilisée par le reload
+ * fusionné du store) : Discord snowflake via BigInt, Slack ts lexicographique
+ * ("1234567890.123456" — partie entière de même longueur), Telegram update_id numérique ;
+ * repli lexicographique sinon. */
+function cursorGreater(pfKey, a, b) {
+  const sa = String(a);
+  const sb = String(b);
+  if (pfKey === 'discord' && /^\d+$/.test(sa) && /^\d+$/.test(sb)) {
+    try { return BigInt(sa) > BigInt(sb); } catch { /* repli lexicographique */ }
+  }
+  if (pfKey === 'telegram') {
+    const x = Number(sa);
+    const y = Number(sb);
+    if (Number.isFinite(x) && Number.isFinite(y)) return x > y;
+  }
+  return sa > sb; // Slack ts : comparaison lexicographique sûre
+}
+
+/* p4c (relecteur verify-p3d, finding LOW) — validation des curseurs PAR SALON à la lecture de
+ * gateway.json, mêmes formats que les globaux/pollers : Discord snowflake /^(0|\d{17,20})$/,
+ * Slack ts /^\d+\.\d{6}$/ (« 1234567890.123456 »), Telegram update_id /^\d+$/, WhatsApp id
+ * numérique /^\d+$/. Un curseur invalide vaut null → ignoré par le max de mergeChatsCursors
+ * (jamais de régression de curseur, donc jamais de re-traitement d'historique, à cause d'un
+ * curseur corrompu/forgé sur disque). */
+const RE_ROOM_CURSOR = {
+  discord: /^(0|\d{17,20})$/,
+  slack: /^\d+\.\d{6}$/,
+  telegram: /^\d+$/,
+  whatsapp: /^\d+$/,
+};
+function validRoomCursor(pfKey, c) {
+  if (c === undefined || c === null) return null;
+  const s = String(c);
+  const re = RE_ROOM_CURSOR[pfKey] || /^\d+$/;
+  return re.test(s) ? s : null;
+}
+// Normalise chats = { "<roomId>": {...} } lu depuis le disque : entrées non-objet ignorées,
+// curseur de chaque salon validé (invalide → null, ignoré ensuite par mergeChatsCursors).
+function normalizeChats(pfKey, chats) {
+  const out = {};
+  if (!chats || typeof chats !== 'object' || Array.isArray(chats)) return out;
+  for (const [room, entry] of Object.entries(chats)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    out[String(room)] = { ...entry, cursor: validRoomCursor(pfKey, entry.cursor) };
+  }
+  return out;
+}
+
+/* p3d — max de deux curseurs globaux (null = aucun curseur posé) : lastUpdateId (entier JSON) et
+ * lastMessageId (snowflake string) via BigInt comme les pollers (Telegram/Discord), lastTs (string
+ * Slack) via comparaison lexicographique. */
+function maxCursorNumeric(a, b) {
+  if (a === null || a === undefined) return (b === null || b === undefined) ? null : b;
+  if (b === null || b === undefined) return a;
+  const sa = String(a);
+  const sb = String(b);
+  if (/^\d+$/.test(sa) && /^\d+$/.test(sb)) {
+    try { return BigInt(sa) > BigInt(sb) ? a : b; } catch { /* repli ci-dessous */ }
+  }
+  const x = Number(sa);
+  const y = Number(sb);
+  if (Number.isFinite(x) && Number.isFinite(y)) return x > y ? a : b;
+  return sa > sb ? a : b;
+}
+function maxCursorStr(a, b) {
+  if (a === null || a === undefined) return (b === null || b === undefined) ? null : b;
+  if (b === null || b === undefined) return a;
+  return String(a) > String(b) ? a : b;
+}
+
+/* p3d — fusion des chats par salon entre l'état mémoire et l'état disque (restore backup) :
+ * le disque reste maître pour les métadonnées (sessionId, title, profile…), mais le curseur
+ * chats[room].cursor vaut max(mémoire, disque) (cursorGreater) pour ne JAMAIS régresser. Une
+ * room connue en mémoire mais absente du disque ne conserve qu'une tombstone { cursor }. */
+function mergeChatsCursors(pfKey, memChats, diskChats) {
+  const out = {};
+  for (const [room, d] of Object.entries(diskChats || {})) {
+    if (d && typeof d === 'object' && !Array.isArray(d)) out[room] = { ...d };
+  }
+  for (const [room, m] of Object.entries(memChats || {})) {
+    if (!m || typeof m !== 'object' || Array.isArray(m)) continue;
+    const mc = m.cursor;
+    const hasMemCursor = mc !== undefined && mc !== null;
+    if (out[room]) {
+      const dc = out[room].cursor;
+      if (hasMemCursor && (dc === undefined || dc === null || cursorGreater(pfKey, mc, dc))) {
+        out[room] = { ...out[room], cursor: String(mc) };
+      }
+    } else if (hasMemCursor) {
+      // room mémoire absente du disque : tombstone { cursor } (mapping = disque, curseur conservé)
+      out[room] = { cursor: String(mc) };
+    }
+    // sinon : room mémoire sans curseur → le disque reste maître (rien à fusionner)
+  }
+  return out;
+}
 
 function createGatewayStore(ctx) {
   const file = path.join(dataDir(ctx), 'gateway.json');
   let data = Object.fromEntries(PLATFORM_KEYS.map((k) => [k, defaultState()]));
 
-  function load() {
-    try {
-      const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-      if (raw && typeof raw === 'object') {
-        for (const key of PLATFORM_KEYS) {
-          const p = raw[key];
-          if (p && typeof p === 'object') {
-            data[key] = {
-              enabled: Boolean(p.enabled),
-              lastUpdateId: Number.isInteger(p.lastUpdateId) ? p.lastUpdateId : null,
-              lastMessageId: typeof p.lastMessageId === 'string' && /^\d+$/.test(p.lastMessageId) ? p.lastMessageId : null,
-              lastTs: typeof p.lastTs === 'string' && /^[\d.]+$/.test(p.lastTs) ? p.lastTs : null,
-              chats: p.chats && typeof p.chats === 'object' && !Array.isArray(p.chats) ? p.chats : {},
-            };
-          }
-        }
+  // Parse le fichier disque → objet d'état normalisé, ou null si absent/illisible
+  function parseFile() {
+    let raw;
+    try { raw = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+    if (!raw || typeof raw !== 'object') return null;
+    const out = Object.fromEntries(PLATFORM_KEYS.map((k) => [k, defaultState()]));
+    for (const key of PLATFORM_KEYS) {
+      const p = raw[key];
+      if (p && typeof p === 'object') {
+        out[key] = {
+          enabled: Boolean(p.enabled),
+          initialized: Boolean(p.initialized),
+          lastUpdateId: Number.isInteger(p.lastUpdateId) ? p.lastUpdateId : null,
+          lastMessageId: typeof p.lastMessageId === 'string' && /^\d+$/.test(p.lastMessageId) ? p.lastMessageId : null,
+          lastTs: typeof p.lastTs === 'string' && /^[\d.]+$/.test(p.lastTs) ? p.lastTs : null,
+          // chats = { "<roomId>": { sessionId?, title?, createdAt?, profile?, isPrivate?, cursor? } }
+          // F11(a) — chats[roomId].cursor = curseur PAR SALON (Discord lastMessageId / Slack lastTs) ;
+          // une room pas encore mappée n'a qu'une entrée « tombstone » { cursor }
+          // p4c — curseur de chaque salon VALIDÉ à la lecture (validRoomCursor : invalide → null,
+          // ignoré par le max de mergeChatsCursors)
+          chats: normalizeChats(key, p.chats),
+        };
       }
+    }
+    return out;
+  }
+
+  function load() {
+    const fresh = parseFile();
+    if (fresh) {
+      for (const key of PLATFORM_KEYS) data[key] = fresh[key];
       try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
-    } catch {
+    } else {
       data = Object.fromEntries(PLATFORM_KEYS.map((k) => [k, defaultState()]));
     }
+  }
+
+  // p3c (contrat inter-agents, restore backup) — recharge data/gateway.json depuis le disque
+  // EN MÉMOIRE, SANS persist() : mutation IN PLACE de `data` pour que les références externes
+  // (gatewayRuntime.store.data, closures du register) voient immédiatement le nouvel état.
+  // p3d (relecteur verify-p3c finding 1) — FUSION au lieu d'écraser : un restore d'un backup
+  // ANCIEN ne doit JAMAIS faire régresser les curseurs (sinon les prochains polls re-traiteraient
+  // les messages entre le curseur du backup et maintenant → runs dupliqués ; la dédup waSeen
+  // n'existe que pour WhatsApp). Le disque reste maître pour enabled/initialized et les
+  // métadonnées des chats (sessionId, title…), mais chaque curseur vaut max(mémoire, disque) :
+  // globaux (lastUpdateId, lastMessageId, lastTs) et par salon (chats[room].cursor, même
+  // sémantique de comparaison que les pollers via cursorGreater). Retourne true si un état a
+  // été rechargé, false si le fichier est absent/illisible (l'état courant est conservé).
+  function reload() {
+    const fresh = parseFile();
+    if (!fresh) return false;
+    for (const key of PLATFORM_KEYS) {
+      const mem = data[key] || defaultState();
+      const disk = fresh[key];
+      data[key] = {
+        enabled: disk.enabled,
+        initialized: disk.initialized,
+        lastUpdateId: maxCursorNumeric(mem.lastUpdateId, disk.lastUpdateId),
+        lastMessageId: maxCursorNumeric(mem.lastMessageId, disk.lastMessageId),
+        lastTs: maxCursorStr(mem.lastTs, disk.lastTs),
+        chats: mergeChatsCursors(key, mem.chats, disk.chats),
+      };
+    }
+    try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
+    return true;
   }
 
   function persist() {
@@ -289,8 +513,90 @@ function createGatewayStore(ctx) {
   }
 
   load();
-  return { file, data, persist };
+  return { file, data, persist, reload };
 }
+
+/* ================= F11(d) — data/gateway-seen.json : id de messages déjà traités (dédup webhook
+ * WhatsApp par message.id), purge 48 h, 0600 atomique. Clé = "<platform>:<msg_id>" → iso. ================ */
+
+function createSeenStore(ctx) {
+  const file = path.join(dataDir(ctx), 'gateway-seen.json');
+  let seen = {};
+  const purge = (nowMs) => {
+    for (const [k, iso] of Object.entries(seen)) {
+      const t = Date.parse(iso);
+      if (!Number.isFinite(t) || nowMs - t > SEEN_TTL_MS) delete seen[k];
+    }
+  };
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (raw && raw.seen && typeof raw.seen === 'object' && !Array.isArray(raw.seen)) seen = raw.seen;
+    try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
+  } catch {
+    seen = {};
+  }
+  purge(Date.now()); // purge au chargement
+  function persist() {
+    try { fs.mkdirSync(path.dirname(file), { recursive: true }); } catch { /* ignore */ }
+    const tmp = `${file}.tmp-${randomUUID()}`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify({ seen }, null, 2), { mode: 0o600 });
+      fs.chmodSync(tmp, 0o600);
+      fs.renameSync(tmp, file);
+      try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
+    } catch {
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    }
+  }
+  // p3d (relecteur verify-p3c finding 1) — recharge data/gateway-seen.json depuis le disque et
+  // fusionne les clés par UNION avec celles déjà en mémoire : JAMAIS supprimer une clé (un restore
+  // de backup ancien ne doit pas faire oublier un id déjà traité → sinon rejeu de webhook Meta →
+  // run dupliqué). SANS persist() : le disque reste maître tel quel. Retourne true si le fichier
+  // a été lu et fusionné, false sinon (l'état mémoire est alors conservé tel quel).
+  function mergeFromDisk() {
+    let raw;
+    try { raw = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return false; }
+    if (!raw || !raw.seen || typeof raw.seen !== 'object' || Array.isArray(raw.seen)) return false;
+    for (const [k, iso] of Object.entries(raw.seen)) {
+      if (!Object.prototype.hasOwnProperty.call(seen, k)) {
+        seen[k] = typeof iso === 'string' ? iso : new Date().toISOString();
+      }
+    }
+    try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
+    return true;
+  }
+  return {
+    file,
+    has: (k) => Object.prototype.hasOwnProperty.call(seen, k),
+    mark(k) {
+      seen[k] = new Date().toISOString();
+      purge(Date.now()); // purge lazy à chaque marquage (48 h)
+    },
+    persist,
+    mergeFromDisk,
+    size: () => Object.keys(seen).length,
+  };
+}
+
+/* p3c — dédup WhatsApp fail-closed quand message.id est absent : clé stable dérivée du payload
+ * BRUT du message, sérialisé de façon canonique (clés triées récursivement — un JSON re-sérialisé
+ * naïf dépendrait de l'ordre des clés) puis haché en sha256 → « whatsapp:sha256:<hex> ». Un webhook
+ * rejoué par Meta sans id ne re-déclenche ainsi AUCUN run. */
+function canonicalJson(v) {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v);
+  if (Array.isArray(v)) return `[${v.map(canonicalJson).join(',')}]`;
+  const keys = Object.keys(v).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(v[k])}`).join(',')}}`;
+}
+function fallbackSeenHash(rawMessage) {
+  return crypto.createHash('sha256').update(canonicalJson(rawMessage), 'utf8').digest('hex');
+}
+/* p3d (doc, relecteur verify-p3c finding 5) — collision de hash : deux payloads DIFFÉRS ayant
+ * le même sha256 canonique est hors de portée (sha256) ; une « collision » n'est possible que sur
+ * rejeu du payload IDENTIQUE (même sérialisation canonique → même hash → même clé
+ * « whatsapp:sha256:<hex> »), et dans ce cas la dédup est exactement le comportement fail-closed
+ * voulu : aucun run en double sur rejeu Meta, jamais de run manqué. */
+
 
 /* ================= Client HTTP générique (node:http/https, AUCUN fetch, secrets jamais loggués) ================= */
 
@@ -437,17 +743,131 @@ function effectiveDefaults(ctx) {
   };
 }
 
-// Dernière réponse assistant d'une session (texte non vide)
-function lastAssistantText(session, maxLen) {
-  const entries = (session && session.entries) || [];
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const e = entries[i];
-    if (entryRole(e) === 'assistant') {
-      const t = entryText(e);
-      if (t && t.trim()) return t.slice(0, maxLen);
+/* F9 (B6) — dernière réponse assistant DU RUN qui vient de finir.
+ * Priorité : les entrées taguées run_id = runId EN BASE (state.db, lu en 2e connexion WAL) —
+ * robuste aux upserts (un entry_id réutilisé écrase l'ancienne entrée sans changer le run_id).
+ * Repli (pas de state.db / runId inconnu) : entrées d'index >= afterSeq (nombre d'entrées avant le
+ * run), puis lastEntries(200), puis tout le transcript (comportement historique hors gateway).
+ * P2.10 — lecture via le store (getEntries/lastEntries) quand pas de db directe.
+ * Quand runId est connu et la base répond, on ne retombe JAMAIS sur les autres runs : aucun texte
+ * assistant dans CE run → '' (l'appelant enverra le message neutre « run terminé sans réponse »). */
+let cachedStateDb; // undefined = pas encore tenté ; null = indisponible ; handle = ouvert
+function stateDbHandle(ctx) {
+  if (cachedStateDb !== undefined) return cachedStateDb;
+  try {
+    const dir = dataDir(ctx);
+    if (!fs.existsSync(path.join(dir, 'state.db'))) { cachedStateDb = null; return null; }
+    cachedStateDb = openStateDb(dir);
+    return cachedStateDb;
+  } catch {
+    cachedStateDb = null;
+    return null;
+  }
+}
+
+export function lastRunAssistantText(ctx, store, sessionId, runId, afterSeq = 0) {
+  if (!store || sessionId == null) return '';
+  const scan = (entries) => {
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i];
+      if (entryRole(e) === 'assistant') {
+        const t = entryText(e);
+        if (t && t.trim()) return t;
+      }
+    }
+    return '';
+  };
+  // 1) entrées DU run par run_id en base (source de vérité)
+  if (runId) {
+    const db = stateDbHandle(ctx);
+    if (db) {
+      try {
+        const rows = db
+          .prepare('SELECT data FROM entries WHERE session_id = ? AND run_id = ? ORDER BY seq')
+          .all(String(sessionId), String(runId));
+        const parsed = [];
+        for (const r of rows) {
+          try { parsed.push(JSON.parse(r.data)); } catch { /* ignore */ }
+        }
+        return scan(parsed); // '' si aucun texte assistant DANS CE RUN — pas de repli hors run
+      } catch { /* repli ci-dessous */ }
     }
   }
-  return '';
+  // 2) repli : entrées d'index >= afterSeq (nombre d'entrées avant le run)
+  const n = Number.isInteger(afterSeq) && afterSeq > 0 ? afterSeq : 0;
+  if (n > 0 && typeof store.getEntries === 'function') {
+    return scan(store.getEntries(sessionId).slice(n));
+  }
+  if (typeof store.lastEntries === 'function') {
+    const t = scan(store.lastEntries(sessionId, 200));
+    if (t) return t;
+  }
+  return scan(typeof store.getEntries === 'function' ? store.getEntries(sessionId) : []);
+}
+
+/* F11(e) — découpe un texte long en plusieurs messages (limite de la plateforme) au lieu de le
+ * tronquer silencieusement : coupure préférée sur un saut de ligne, puis un espace, sinon dure. */
+function splitText(text, maxLen) {
+  const t = String(text ?? '');
+  const max = Number.isInteger(maxLen) && maxLen > 0 ? maxLen : 4000;
+  if (!t) return [];
+  if (t.length <= max) return [t];
+  const out = [];
+  let rest = t;
+  while (rest.length > max) {
+    let cut = rest.lastIndexOf('\n', max);
+    if (cut < Math.floor(max / 2)) cut = rest.lastIndexOf(' ', max);
+    if (cut < Math.floor(max / 2)) cut = max; // coupure dure
+    out.push(rest.slice(0, cut));
+    rest = rest.slice(cut).replace(/^[\r\n ]+/, '');
+  }
+  if (rest) out.push(rest);
+  return out;
+}
+
+// F11(e) — envoi d'un texte vers une room, DÉCOUPÉ en plusieurs messages si > pf.textMax
+async function sendText(pf, roomId, text) {
+  const chunks = splitText(text, pf.textMax);
+  for (const chunk of chunks) await pf.sendReply(roomId, chunk);
+}
+
+// P2.10/P2.2c — persiste les métadonnées d'une session SANS resynchroniser les entries :
+// saveSessionMeta (exporté par core/store.js, P2.2c) appelle saveSession avec un objet sans la
+// clé entries — saveSession ne resync les entries que si `entries` est un tableau. L'objet vient
+// de getSession et porte le transcript en mémoire ; un resync écraserait les ajouts concurrents
+// faits via appendEntry/upsertEntry.
+
+/* p3c — pré-validation LEXICALE d'un chemin de workdir contre allowedDirs, AVANT toute création
+ * de répertoire (validateWorkdir exige un répertoire EXISTANT : un mkdirSync préalable pouvait
+ * créer un dossier hors zone — ex. via un composant symlinké — avant que validateWorkdir ne le
+ * rejette). Même logique que validateWorkdir (mcp.js) : le realpath du parent le plus proche
+ * existant est comparé aux racines autorisées (elles-mêmes résolues). */
+function realpathNearestExisting(p) {
+  let cur = path.resolve(String(p));
+  const tail = [];
+  while (!fs.existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    tail.unshift(path.basename(cur));
+    cur = parent;
+  }
+  let real = cur;
+  try { real = fs.realpathSync(cur); } catch { /* parent illisible : on garde le chemin résolu */ }
+  return tail.length ? path.join(real, ...tail) : real;
+}
+function lexicalWorkdirAllowed(ctx, candidate) {
+  const c = ctx.config || {};
+  let roots = Array.isArray(c.allowedDirs) && c.allowedDirs.length ? c.allowedDirs.map(String) : null;
+  if (!roots) {
+    // même repli que defaultAllowedRoots (mcp.js) : VIBECODEWEB_ALLOWED_DIRS (':' séparé) ou $HOME
+    const env = process.env.VIBECODEWEB_ALLOWED_DIRS;
+    roots = env ? env.split(':').filter(Boolean) : [process.env.HOME || '/'];
+  }
+  const realCandidate = realpathNearestExisting(candidate);
+  return roots.some((r) => {
+    const rootReal = realpathNearestExisting(r);
+    return realCandidate === rootReal || realCandidate.startsWith(rootReal + path.sep);
+  });
 }
 
 /* ================= register ================= */
@@ -506,6 +926,23 @@ export function register(ctx) {
 
   const platforms = {};
 
+  /* F11(a)/B3 — curseur PAR SALON, persisté dans gateway.json (chats[roomId].cursor) : Discord
+   * (lastMessageId snowflake) et Slack (lastTs) ne partagent PLUS de curseur global. Une room pas
+   * encore mappée (pas de sessionId) a une entrée « tombstone » { cursor } — filtrée hors de
+   * GET /chats (qui ne liste que les rooms mappées) et préservée par ensureRoom / DELETE. */
+  function roomCursor(pfKey, roomId) {
+    const c = store.data[pfKey] && store.data[pfKey].chats && store.data[pfKey].chats[roomId];
+    return c && c.cursor != null ? String(c.cursor) : null;
+  }
+  function setRoomCursor(pfKey, roomId, cursor) {
+    const chats = store.data[pfKey].chats;
+    if (!chats[roomId] || typeof chats[roomId] !== 'object' || Array.isArray(chats[roomId])) chats[roomId] = {};
+    chats[roomId].cursor = String(cursor);
+  }
+  function mappedChats(pfKey) {
+    return Object.values(store.data[pfKey].chats).filter((m) => m && m.sessionId);
+  }
+
   // --- Telegram ---
   platforms.telegram = (() => {
     const key = 'telegram';
@@ -525,16 +962,54 @@ export function register(ctx) {
       if (!filePath) throw new Error('getFile sans file_path');
       return httpBuffer(`${base}/file/bot${token}/${filePath}`);
     }
+    // F11(c) + p3c fail-closed — snapshot à la première activation : lastUpdateId = max des
+    // update_id EN ATTENTE à ce moment (l'historique n'est PAS traité comme nouveau).
+    // initialized = true UNIQUEMENT si le snapshot a RÉUSSI : en cas d'échec (réseau/HTTP),
+    // initialized reste false → le tick suivant RETENTE le snapshot (pollOnce) et aucun
+    // historique n'est jamais traité comme nouveau.
+    async function snapshotTelegram() {
+      let ok = false;
+      try {
+        const r = await call('getUpdates', { query: { timeout: '0', allowed_updates: 'message' } });
+        if (r.json && r.json.ok === true) {
+          const updates = Array.isArray(r.json.result) ? r.json.result : [];
+          let max = state().lastUpdateId;
+          for (const u of updates) {
+            const id = Number(u && u.update_id);
+            if (Number.isInteger(id) && (max === null || id > max)) max = id;
+          }
+          state().lastUpdateId = max;
+          ok = true;
+        } else {
+          logger.warn('gateway telegram: snapshot initial du curseur a échoué (status HTTP', r.status + ')');
+        }
+      } catch (e) {
+        logger.warn('gateway telegram: snapshot initial du curseur impossible:', String((e && e.message) || e).slice(0, 120));
+      }
+      if (ok) {
+        state().initialized = true;
+        store.persist();
+      } else {
+        // fail-closed (p3c/B11) : initialized reste false, nouvel essai au prochain tick
+        logger.warn('gateway telegram: snapshot initial ÉCHOUÉ — initialized reste false (fail-closed), nouvel essai au prochain tick ; aucun historique traité comme nouveau');
+      }
+    }
     return {
       key,
       configured,
       textMax: TG_TEXT_MAX,
       validateRoomId: (id) => RE_TG_CHAT_ID.test(id),
       cursor: () => state().lastUpdateId,
-      status: () => ({ configured, enabled: state().enabled, polling: configured && state().enabled, chats: Object.keys(state().chats).length, lastUpdateId: state().lastUpdateId }),
+      status: () => ({ configured, enabled: state().enabled, initialized: state().initialized, polling: configured && state().enabled, chats: mappedChats(key).length, lastUpdateId: state().lastUpdateId }),
+      snapshot: () => snapshotTelegram(),
       async pollOnce(onIncoming) {
+        // F11(c) — plateforme jamais initialisée (boot avec enabled déjà true) : ce poll fait le
+        // snapshot à « maintenant » et ne traite AUCUN update (pas de runs sur l'historique)
+        if (!state().initialized) { await snapshotTelegram(); return; }
         const last = state().lastUpdateId;
-        const r = await call('getUpdates', { query: { timeout: '0', allowed_updates: 'message', ...(last === null ? {} : { offset: String(last + 1) }) } });
+        // P5.6 — allowed_updates inclut callback_query : les clics sur les boutons des demandes
+        // d'approbation arrivent ICI (poll), pas besoin de webhook entrant Telegram
+        const r = await call('getUpdates', { query: { timeout: '0', allowed_updates: 'message,callback_query', ...(last === null ? {} : { offset: String(last + 1) }) } });
         if (!r.json || r.json.ok !== true) {
           logger.warn('gateway telegram: getUpdates a échoué (status HTTP', r.status + ')');
           return;
@@ -546,6 +1021,31 @@ export function register(ctx) {
           if (Number.isInteger(id) && (state().lastUpdateId === null || id > state().lastUpdateId)) {
             state().lastUpdateId = id;
             changed = true;
+          }
+          // P5.6 — callback_query (clic sur un bouton « appr:<id>:… » d'une demande d'approbation) :
+          // transmis à onIncoming comme un entrant dédié kind:'callback' (jamais de run, jamais de
+          // commande bot) ; le curseur update_id avance comme pour un message (déjà fait ci-dessus)
+          const cq = u && u.callback_query;
+          if (cq) {
+            const cqChat = cq.message && cq.message.chat;
+            const cqRoom = cqChat && cqChat.id != null ? String(cqChat.id) : '';
+            if (RE_TG_CHAT_ID.test(cqRoom)) {
+              await onIncoming({
+                kind: 'callback',
+                roomId: cqRoom,
+                text: '',
+                label: (cqChat.title || [cq.from && cq.from.first_name, cq.from && cq.from.last_name].filter(Boolean).join(' ') || cqRoom),
+                attachments: [],
+                isPrivate: cqChat.type === 'private',
+                userId: cq.from && cq.from.id != null ? String(cq.from.id) : undefined,
+                callback: {
+                  id: cq.id != null ? String(cq.id) : '',
+                  data: typeof cq.data === 'string' ? cq.data : '',
+                  messageId: cq.message && cq.message.message_id != null ? String(cq.message.message_id) : null,
+                },
+              });
+            }
+            continue;
           }
           const message = u && u.message;
           if (!message || !message.chat) continue;
@@ -582,6 +1082,49 @@ export function register(ctx) {
         const r = await call('sendChatAction', { payload: { chat_id: roomId, action: 'typing' } });
         if (!r.json || r.json.ok !== true) logger.warn('gateway telegram: sendChatAction a échoué (status HTTP', r.status + ')');
       },
+      // P5.6 — envoi d'une demande d'approbation AVEC boutons inline_keyboard
+      // (callback_data « appr:<id>:allow_once » / « appr:<id>:cancelled »)
+      async sendApproval(roomId, text, approvalId) {
+        const r = await call('sendMessage', {
+          payload: {
+            chat_id: roomId,
+            text: String(text).slice(0, TG_TEXT_MAX),
+            disable_web_page_preview: true,
+            reply_markup: {
+              inline_keyboard: [[
+                { text: '✅ Approuver', callback_data: `appr:${approvalId}:allow_once` },
+                { text: '❌ Refuser', callback_data: `appr:${approvalId}:cancelled` },
+              ]],
+            },
+          },
+        });
+        if (!r.json || r.json.ok !== true) {
+          logger.warn('gateway telegram: sendMessage (approval) a échoué (status HTTP', r.status + ')');
+          return false;
+        }
+        return true;
+      },
+      // P5.6 — acquittement d'un callback_query (Telegram exige une réponse, sinon l'UI
+      // « spinner » reste bloquée côté client) : answerCallbackQuery → HTTP 200
+      async answerCallback(queryId, text) {
+        const r = await call('answerCallbackQuery', { payload: { callback_query_id: queryId, ...(text ? { text: String(text).slice(0, 200) } : {}) } });
+        if (!r.json || r.json.ok !== true) logger.warn('gateway telegram: answerCallbackQuery a échoué (status HTTP', r.status + ')');
+        return Boolean(r.json && r.json.ok === true);
+      },
+      // P5.6 — édite le message de demande après décision : « ✅ Approuvé par <by> » (clavier retiré)
+      async editApprovalMessage(roomId, messageId, text) {
+        const mid = Number(messageId);
+        const r = await call('editMessageText', {
+          payload: {
+            chat_id: roomId,
+            message_id: Number.isNaN(mid) ? messageId : mid, // l'API Telegram attend un entier
+            text: String(text).slice(0, TG_TEXT_MAX),
+            disable_web_page_preview: true,
+            reply_markup: { inline_keyboard: [] },
+          },
+        });
+        if (!r.json || r.json.ok !== true) logger.warn('gateway telegram: editMessageText (approval) a échoué (status HTTP', r.status + ')');
+      },
     };
   })();
 
@@ -617,7 +1160,9 @@ export function register(ctx) {
     // un id d'env commençant par « D » est aussi un DM (convention), même si /users/@me/channels échoue
     const isDmId = (ids, id) => ids.has(String(id)) || /^D/i.test(String(id));
 
-    async function discoverChannels() {
+    // strict:true (snapshot initial) → une erreur réseau de la découverte PROPAGE (le snapshot
+    // doit échouer fail-closed) ; sinon (pollOnce) best-effort comme avant (warn + liste vide)
+    async function discoverChannels({ strict = false } = {}) {
       const envList = String(process.env.VIBECODEWEB_DISCORD_CHANNELS || '').split(',').map((s) => s.trim()).filter(Boolean);
       const dmIds = await fetchDmChannelIds();
       if (envList.length) {
@@ -636,6 +1181,7 @@ export function register(ctx) {
           for (const c of arr) if (c && c.type === 0 && c.id) out.push({ id: String(c.id), name: c.name || c.id, type: 0 });
         }
       } catch (e) {
+        if (strict) throw e;
         logger.warn('gateway discord: découverte des salons impossible:', String((e && e.message) || e).slice(0, 120));
       }
       // S1b — les DM du bot (type 1) sont aussi des rooms adressables (isPrivate=true au poll)
@@ -644,14 +1190,57 @@ export function register(ctx) {
       return out;
     }
 
+    // F11(c) + p3c fail-closed — snapshot à la première activation : curseur de CHAQUE salon =
+    // dernier message présent à ce moment (l'historique des 100 derniers messages n'est PAS
+    // traité comme nouveau). initialized = true UNIQUEMENT si la découverte des salons ET la
+    // lecture de chaque salon ont RÉUSSI ; sinon initialized reste false et le prochain
+    // pollOnce retente le snapshot (guard ci-dessous) sans traiter d'historique comme nouveau.
+    async function snapshotDiscord() {
+      let ok = false;
+      try {
+        const channels = await discoverChannels({ strict: true });
+        ok = true;
+        for (const ch of channels) {
+          try {
+            const r = await get(`/channels/${ch.id}/messages?limit=100`);
+            if (r.status >= 400 || !Array.isArray(r.json)) throw new Error(`HTTP ${r.status}`);
+            const msgs = r.json;
+            let max = null;
+            for (const m of msgs) {
+              const id = m && m.id ? String(m.id) : null;
+              if (id && /^\d+$/.test(id) && (max === null || BigInt(id) > BigInt(max))) max = id;
+            }
+            if (max) setRoomCursor(key, ch.id, max);
+          } catch (e) {
+            ok = false; // salon illisible : « maintenant » inconnu pour ce salon → snapshot échoué
+            logger.warn('gateway discord: snapshot du salon', ch.id, 'impossible:', String((e && e.message) || e).slice(0, 100));
+          }
+        }
+      } catch (e) {
+        logger.warn('gateway discord: snapshot initial impossible (découverte des salons):', String((e && e.message) || e).slice(0, 120));
+      }
+      if (ok) {
+        state().initialized = true;
+        store.persist();
+      } else {
+        // fail-closed (p3c/B11) : initialized reste false, nouvel essai au prochain tick
+        logger.warn('gateway discord: snapshot initial ÉCHOUÉ — initialized reste false (fail-closed), nouvel essai au prochain tick ; aucun historique traité comme nouveau');
+      }
+    }
+
     return {
       key,
       configured,
       textMax: DC_TEXT_MAX,
       validateRoomId: (id) => RE_DC_ROOM_ID.test(id),
       cursor: () => state().lastMessageId,
-      status: () => ({ configured, enabled: state().enabled, polling: configured && state().enabled, chats: Object.keys(state().chats).length, lastMessageId: state().lastMessageId }),
+      status: () => ({ configured, enabled: state().enabled, initialized: state().initialized, polling: configured && state().enabled, chats: mappedChats(key).length, lastMessageId: state().lastMessageId }),
+      snapshot: () => snapshotDiscord(),
       async pollOnce(onIncoming) {
+        // F11(c) + p3c — plateforme jamais initialisée (boot avec enabled, ou snapshot initial
+        // échoué) : ce poll tente le snapshot à « maintenant » et ne traite AUCUN historique
+        // comme nouveau ; si le snapshot échoue, initialized reste false et le tick suivant retente
+        if (!state().initialized) { await snapshotDiscord(); return; }
         try {
           if (!botId) {
             const me = await get('/users/@me');
@@ -661,7 +1250,9 @@ export function register(ctx) {
         const channels = await discoverChannels();
         let changed = false;
         for (const ch of channels) {
-          const after = state().lastMessageId;
+          // F11(a)/B3 — curseur PAR SALON (chats[ch.id].cursor), pas le global : chaque salon repart
+          // de SON dernier message, aucun message d'un autre salon n'est sauté
+          const after = roomCursor(key, ch.id);
           let msgs;
           try {
             const r = await get(`/channels/${ch.id}/messages?limit=100${after ? `&after=${after}` : ''}`);
@@ -673,10 +1264,12 @@ export function register(ctx) {
           for (const m of msgs.slice().reverse()) { // ascending (snowflake)
             const id = m && m.id ? String(m.id) : null;
             if (!id || !/^\d+$/.test(id)) continue;
-            if (state().lastMessageId === null || BigInt(id) > BigInt(state().lastMessageId)) {
-              state().lastMessageId = id;
+            if (after === null || BigInt(id) > BigInt(after)) {
+              setRoomCursor(key, ch.id, id); // curseur du salon
               changed = true;
             }
+            // champ global lastMessageId conservé pour le status (observabilité uniquement)
+            if (state().lastMessageId === null || BigInt(id) > BigInt(state().lastMessageId)) state().lastMessageId = id;
             const author = m.author || {};
             if (author.bot || (botId && author.id === botId)) continue; // ignore tous les bots
             // §29 — pièces jointes Discord (m.attachments[].url, limite CDN)
@@ -707,6 +1300,26 @@ export function register(ctx) {
         const r = await post(`/channels/${roomId}/typing`, {});
         if (r.status < 200 || r.status >= 300) logger.warn('gateway discord: typing a échoué (status HTTP', r.status + ')');
       },
+      // P5.6 — envoi d'une demande d'approbation AVEC composants (boutons custom_id
+      // « appr:<id>:allow_once » / « appr:<id>:cancelled » — clics reçus via la route publique
+      // POST /api/gateway/discord/interactions, voir plus bas)
+      async sendApproval(roomId, text, approvalId) {
+        const r = await post(`/channels/${roomId}/messages`, {
+          content: String(text).slice(0, DC_TEXT_MAX),
+          components: [{
+            type: 1, // action row
+            components: [
+              { type: 2, style: 3, label: 'Approuver', custom_id: `appr:${approvalId}:allow_once` }, // style 3 = success
+              { type: 2, style: 4, label: 'Refuser', custom_id: `appr:${approvalId}:cancelled` }, // style 4 = danger
+            ],
+          }],
+        });
+        if (r.status < 200 || r.status >= 300) {
+          logger.warn('gateway discord: envoi message (approval) a échoué (status HTTP', r.status + ')');
+          return false;
+        }
+        return true;
+      },
     };
   })();
 
@@ -723,7 +1336,9 @@ export function register(ctx) {
     const get = (p) => httpJson(`${base}${p}`, { headers: auth });
     const post = (p, payload) => httpJson(`${base}${p}`, { method: 'POST', headers: auth, body: payload });
 
-    async function discoverChannels() {
+    // strict:true (snapshot initial) → une erreur réseau de la découverte PROPAGE (snapshot
+    // fail-closed) ; sinon (pollOnce) best-effort comme avant
+    async function discoverChannels({ strict = false } = {}) {
       const envList = String(process.env.VIBECODEWEB_SLACK_CHANNELS || '').split(',').map((s) => s.trim()).filter(Boolean);
       if (envList.length) return envList.map((id) => ({ id, name: id }));
       const now = Date.now();
@@ -736,10 +1351,48 @@ export function register(ctx) {
           if (c && c.id && c.is_member !== false) out.push({ id: String(c.id), name: c.name || c.id });
         }
       } catch (e) {
+        if (strict) throw e;
         logger.warn('gateway slack: découverte des salons impossible:', String((e && e.message) || e).slice(0, 120));
       }
       channelCache = { at: now, channels: out };
       return out;
+    }
+
+    // F11(c) + p3c fail-closed — snapshot à la première activation : curseur de CHAQUE salon =
+    // dernier ts présent à ce moment (l'historique des 200 derniers messages n'est PAS traité
+    // comme nouveau). initialized = true UNIQUEMENT si la découverte ET la lecture de chaque
+    // salon ont RÉUSSI ; sinon initialized reste false et le prochain pollOnce retente.
+    async function snapshotSlack() {
+      let ok = false;
+      try {
+        const channels = await discoverChannels({ strict: true });
+        ok = true;
+        for (const ch of channels) {
+          try {
+            const r = await get(`/conversations.history?channel=${encodeURIComponent(ch.id)}&limit=200`);
+            if (r.status >= 400 || !r.json || r.json.ok !== true || !Array.isArray(r.json.messages)) throw new Error(`HTTP ${r.status}`);
+            const msgs = r.json.messages;
+            let max = null;
+            for (const m of msgs) {
+              const ts = m && m.ts ? String(m.ts) : null;
+              if (ts && (max === null || ts > max)) max = ts;
+            }
+            if (max) setRoomCursor(key, ch.id, max);
+          } catch (e) {
+            ok = false; // salon illisible : « maintenant » inconnu pour ce salon → snapshot échoué
+            logger.warn('gateway slack: snapshot du salon', ch.id, 'impossible:', String((e && e.message) || e).slice(0, 100));
+          }
+        }
+      } catch (e) {
+        logger.warn('gateway slack: snapshot initial impossible (découverte des salons):', String((e && e.message) || e).slice(0, 120));
+      }
+      if (ok) {
+        state().initialized = true;
+        store.persist();
+      } else {
+        // fail-closed (p3c/B11) : initialized reste false, nouvel essai au prochain tick
+        logger.warn('gateway slack: snapshot initial ÉCHOUÉ — initialized reste false (fail-closed), nouvel essai au prochain tick ; aucun historique traité comme nouveau');
+      }
     }
 
     return {
@@ -748,8 +1401,13 @@ export function register(ctx) {
       textMax: 4000,
       validateRoomId: (id) => /^[A-Za-z0-9]{1,24}$/.test(id), // ids Slack C…/G…/D…
       cursor: () => state().lastTs,
-      status: () => ({ configured, enabled: state().enabled, polling: configured && state().enabled, chats: Object.keys(state().chats).length, lastTs: state().lastTs }),
+      status: () => ({ configured, enabled: state().enabled, initialized: state().initialized, polling: configured && state().enabled, chats: mappedChats(key).length, lastTs: state().lastTs }),
+      snapshot: () => snapshotSlack(),
       async pollOnce(onIncoming) {
+        // F11(c) + p3c — plateforme jamais initialisée (boot avec enabled, ou snapshot initial
+        // échoué) : ce poll tente le snapshot à « maintenant » et ne traite AUCUN historique
+        // comme nouveau ; si le snapshot échoue, initialized reste false et le tick suivant retente
+        if (!state().initialized) { await snapshotSlack(); return; }
         try {
           if (!botUserId) {
             const t = await post('/auth.test', {});
@@ -759,7 +1417,8 @@ export function register(ctx) {
         const channels = await discoverChannels();
         let changed = false;
         for (const ch of channels) {
-          const oldest = state().lastTs;
+          // F11(a)/B3 — curseur PAR SALON (chats[ch.id].cursor = lastTs du salon), pas le global
+          const oldest = roomCursor(key, ch.id);
           let msgs = [];
           try {
             const r = await get(`/conversations.history?channel=${encodeURIComponent(ch.id)}&limit=200${oldest ? `&oldest=${oldest}` : ''}`);
@@ -771,11 +1430,18 @@ export function register(ctx) {
           for (const m of msgs.slice().reverse()) { // du plus ancien au plus récent
             const ts = m && m.ts ? String(m.ts) : null;
             if (!ts) continue;
+            // p3c — l'API Slack conversations.history?oldest= est INCLUSIVE : le message avec
+            // ts === oldest a DÉJÀ été traité → on le saute (avant setRoomCursor ET avant
+            // onIncoming). Sans ce guard, ce message est re-traité à CHAQUE poll → boucle
+            // infinie de runs (le guard d'avance du curseur ci-dessous ne protège que le curseur).
+            if (oldest !== null && !(ts > oldest)) continue;
             // ts Slack "1234567890.123456" : comparaison lexicographique sûre (partie entière de même longueur)
-            if (state().lastTs === null || ts > state().lastTs) {
-              state().lastTs = ts;
+            if (oldest === null || ts > oldest) {
+              setRoomCursor(key, ch.id, ts); // curseur du salon
               changed = true;
             }
+            // champ global lastTs conservé pour le status (observabilité uniquement)
+            if (state().lastTs === null || ts > state().lastTs) state().lastTs = ts;
             if (m.bot_id || m.subtype === 'bot_message') continue; // ignore tous les bots
             if (botUserId && m.user === botUserId) continue;
             const text = String(typeof m.text === 'string' ? m.text : '')
@@ -804,6 +1470,31 @@ export function register(ctx) {
         const r = await post('/chat.postMessage', { channel: roomId, text: String(text).slice(0, 4000) });
         if (!r.json || r.json.ok !== true) logger.warn('gateway slack: chat.postMessage a échoué (status HTTP', r.status + ')');
       },
+      // P5.6 — envoi d'une demande d'approbation AVEC blocs (boutons action_id
+      // « appr:<id>:allow_once » / « appr:<id>:cancelled » — clics reçus via la route publique
+      // POST /api/gateway/slack/interactions, voir plus bas)
+      async sendApproval(roomId, text, approvalId) {
+        const t = String(text).slice(0, 3900);
+        const r = await post('/chat.postMessage', {
+          channel: roomId,
+          text: t,
+          blocks: [
+            { type: 'section', text: { type: 'mrkdwn', text: t } },
+            {
+              type: 'actions',
+              elements: [
+                { type: 'button', text: { type: 'plain_text', text: 'Approuver' }, action_id: `appr:${approvalId}:allow_once`, style: 'primary' },
+                { type: 'button', text: { type: 'plain_text', text: 'Refuser' }, action_id: `appr:${approvalId}:cancelled`, style: 'danger' },
+              ],
+            },
+          ],
+        });
+        if (!r.json || r.json.ok !== true) {
+          logger.warn('gateway slack: chat.postMessage (approval) a échoué (status HTTP', r.status + ')');
+          return false;
+        }
+        return true;
+      },
     };
   })();
 
@@ -828,8 +1519,13 @@ export function register(ctx) {
       textMax: 4096,
       validateRoomId: (id) => RE_WA_ROOM.test(id), // wa_id, ou JID de groupe « …@g.us » (N5)
       cursor: () => null,
-      status: () => ({ configured, enabled: state().enabled, polling: false, webhook: configured, chats: Object.keys(state().chats).length }),
+      status: () => ({ configured, enabled: state().enabled, initialized: state().initialized, polling: false, webhook: configured, chats: mappedChats(key).length }),
       async pollOnce() { /* WhatsApp ne se poll pas : messages entrants = webhook */ },
+      // F11(c) — pas de polling webhook : rien à snapshoter, on marque juste la plateforme initialisée
+      async snapshot() {
+        state().initialized = true;
+        store.persist();
+      },
       async sendReply(roomId, text) {
         const r = await httpJson(`${base}/${encodeURIComponent(phoneNumberId)}/messages`, {
           method: 'POST',
@@ -838,10 +1534,28 @@ export function register(ctx) {
         });
         if (r.status < 200 || r.status >= 300) logger.warn('gateway whatsapp: envoi message a échoué (status HTTP', r.status + ')');
       },
-      // Traite un payload webhook Meta (body déjà parsé) → onIncoming pour chaque message texte
-      async handleWebhookPayload(payload, onIncoming) {
+      // P5.6 — demande d'approbation WhatsApp : PAS de boutons (les messages interactifs exigent
+      // des modèles approuvés par Meta) → texte « répondre oui/non » ; le verdict texte arrive
+      // par le webhook existant et est traité par handleIncoming (chemin commun à toutes les plateformes)
+      async sendApproval(roomId, text, approvalId) {
+        const body = `${String(text).slice(0, 3800)}\nRépondez « oui » (approuver une fois) ou « non » (refuser).`;
+        const r = await httpJson(`${base}/${encodeURIComponent(phoneNumberId)}/messages`, {
+          method: 'POST',
+          headers: auth,
+          body: { messaging_product: 'whatsapp', recipient_type: 'individual', to: roomId, type: 'text', text: { body: body.slice(0, 4096) } },
+        });
+        if (r.status < 200 || r.status >= 300) {
+          logger.warn('gateway whatsapp: envoi message (approval) a échoué (status HTTP', r.status + ')');
+          return false;
+        }
+        return true;
+      },
+      // F11(d) — extraction SYNCHRONE des messages d'un payload webhook Meta (SANS traitement) :
+      // le handler webhook marque les message.id vus (dédup) puis répond 200 immédiatement ;
+      // c'est l'extraction qui décide quels messages sont nouveaux (msgId déjà vu → ignoré).
+      extractWebhookMessages(payload) {
+        const out = [];
         const entries = payload && Array.isArray(payload.entry) ? payload.entry : [];
-        let n = 0;
         for (const entry of entries) {
           const changes = entry && Array.isArray(entry.changes) ? entry.changes : [];
           for (const ch of changes) {
@@ -880,16 +1594,30 @@ export function register(ctx) {
                 text = cap;
               }
               if (!text && attachments.length === 0) continue;
-              n++;
               // B2 §48.2 + N5 — WhatsApp : chat privé (DM) par défaut, MAIS un roomId en
               // « …@g.us » est un GROUPE → isPrivate=false (sinon un groupe serait traité comme
               // un DM : avec dmOnly il ne serait pas refusé silencieusement, et la migration ne
               // l'auto-approuverait jamais — defaultIsPrivateChat refuse déjà tout id avec « @ »).
               // userId = wa_id (ou le JID de groupe).
               const isPrivate = !String(roomId).includes('@g.us');
-              await onIncoming({ roomId, text: text.slice(0, MAX_IN_TEXT), label: nameOf(roomId), attachments, isPrivate, userId: roomId });
+              out.push({
+                msgId: m.id != null ? String(m.id) : null, // F11(d) — id du message (dédup)
+                // p3c — sans id, hash canonique du payload brut du message (dédup fail-closed)
+                fallbackHash: m.id != null ? null : fallbackSeenHash(m),
+                inc: { roomId, text: text.slice(0, MAX_IN_TEXT), label: nameOf(roomId), attachments, isPrivate, userId: roomId },
+              });
             }
           }
+        }
+        return out;
+      },
+      // Traite un payload webhook Meta (body déjà parsé) → onIncoming pour chaque message texte
+      async handleWebhookPayload(payload, onIncoming) {
+        const list = extractWebhookMessages(payload);
+        let n = 0;
+        for (const { inc } of list) {
+          await onIncoming(inc);
+          n++;
         }
         return n;
       },
@@ -909,6 +1637,46 @@ export function register(ctx) {
   const lastRunAt = new Map(); // M8 — `${pf}:${roomId}` -> ts du dernier startRun (rate-limit par room)
   const pendingDrain = new Map(); // M8 — `${pf}:${roomId}` -> timer de drain différé (rate-limit par room)
   const runMsgAt = new Map(); // S1c — `${pf}:${roomId}` -> { text, userId, isPrivate } du run EN COURS (posé au startRun) pour re-vérifier le gate AVANT d'envoyer la réponse
+  // F9 (B6) — runScope : sessionId -> { runId, seqBefore } posé au startRun (les entrées du run
+  // portent run_id en base ; seqBefore = nb d'entrées avant le run, repli si pas de db)
+  const runScope = new Map();
+  // F11(f) — typing périodique : `${pf}:${roomId}` -> intervalle « écrit… » (toutes les 4 s)
+  const typingTimers = new Map();
+  function stopTyping(qk) {
+    const t = typingTimers.get(qk);
+    if (t) { clearInterval(t); typingTimers.delete(qk); }
+  }
+  function startTyping(pf, roomId) {
+    if (typeof pf.sendTyping !== 'function') return; // Slack n'a pas d'indicateur de frappe
+    const qk = `${pf.key}:${roomId}`;
+    stopTyping(qk);
+    const t = setInterval(() => { pf.sendTyping(roomId).catch(() => {}); }, TYPING_INTERVAL_MS);
+    if (typeof t.unref === 'function') t.unref();
+    typingTimers.set(qk, t);
+  }
+  // F11(d) — id de messages webhook déjà traités (dédup WhatsApp par message.id, purge 48 h)
+  const waSeen = createSeenStore(ctx);
+
+  // F11(b)/B4 — garde de réentrance sur pollOnce : si un poll est EN COURS, le suivant est SAUTÉ
+  // (un poll lent — PJ, runs — ne doit pas faire traiter les mêmes messages deux fois)
+  for (const pf of Object.values(platforms)) {
+    const orig = pf.pollOnce.bind(pf);
+    let busy = false;
+    pf.pollOnce = (onIncoming) => {
+      if (busy) return Promise.resolve(false);
+      busy = true;
+      return Promise.resolve()
+        .then(() => orig(onIncoming))
+        .then(() => true)
+        .finally(() => { busy = false; });
+    };
+  }
+  // F11(c) — boot avec une plateforme déjà active mais jamais initialisée → snapshot à « maintenant »
+  for (const pf of Object.values(platforms)) {
+    if (pf.configured && store.data[pf.key].enabled && !store.data[pf.key].initialized) {
+      Promise.resolve(pf.snapshot()).catch(() => {});
+    }
+  }
 
   /* ---------- H2 — allowlist des expéditeurs : VIBECODEWEB_GATEWAY_ALLOWED_CHATS ---------- */
   // CSV "platform:roomId,..." (ex. "telegram:-1001234,discord:123456789"). Non vide : seules ces rooms
@@ -948,6 +1716,32 @@ export function register(ctx) {
   function userGateDenies(pf, inc) {
     return !isUserAllowed(allowedUsers[pf.key], inc.userId);
   }
+
+  // P4.5 + P5.6 — approbateur côté chat (commandes « /memory … » ET demandes de permission) :
+  // réutilise le mécanisme userGate (allowlist VIBECODEWEB_GATEWAY_ALLOWED_USERS /
+  // VIBECODEWEB_<PF>_ALLOWED_USERS : si elle est définie, seuls ses membres sont approbateurs) ;
+  // sinon retombe sur la config « approvers » (settings.v9.approvals.approvers — mécanisme P5.6,
+  // sanitizeV9 — et settings.approvals.approvers, chemin P4.5 historique), liste d'ids lue À
+  // CHAUD via ctx.store.getSettings ; si RIEN n'est configuré → refus (fail-closed : aucune
+  // approbation depuis le chat ; le web authentifié reste approbateur côté serveur).
+  function isApprover(pf, userId) {
+    const allow = allowedUsers[pf.key];
+    if (allow !== null && allow !== undefined) return isUserAllowed(allow, userId);
+    try {
+      const st = typeof ctx.store.getSettings === 'function' ? ctx.store.getSettings() : {};
+      const lists = [];
+      const v9 = st && typeof st.v9 === 'object' && !Array.isArray(st.v9) ? st.v9 : {};
+      if (v9.approvals && Array.isArray(v9.approvals.approvers)) lists.push(v9.approvals.approvers);
+      if (st.approvals && Array.isArray(st.approvals.approvers)) lists.push(st.approvals.approvers);
+      if (lists.some((l) => l.length > 0)) {
+        if (userId === undefined || userId === null || userId === '') return false;
+        return lists.some((l) => l.some((x) => String(x).slice(0, 64) === String(userId).slice(0, 64)));
+      }
+    } catch { /* settings illisibles → fail-closed ci-dessous */ }
+    return false;
+  }
+  // P4.5 — alias historique (commandes « /memory … »)
+  const isMemoryApprover = isApprover;
 
   // S1b — TOCTOU : re-vérification du gate AU MOMENT DU DRAIN (juste avant startRun) et dans le
   // callback onRunFinished qui enchaîne. Si le chat a été révoqué (ou si la config a basculé, ou si
@@ -998,7 +1792,8 @@ export function register(ctx) {
       logger.warn(`gateway ${pf.key}: livraison vers la room ${roomId} REFUSÉE par le gate (${why}) — aucun envoi (delivery-gate)`);
       return Promise.resolve(false);
     }
-    return pf.sendReply(roomId, text).then(() => true).catch(() => false);
+    // F11(e) — réponse longue DÉCOUPÉE en plusieurs messages (pf.textMax) au lieu de tronquer
+    return sendText(pf, roomId, text).then(() => true).catch(() => false);
   }
 
   function roomForSession(sessionId) {
@@ -1008,6 +1803,169 @@ export function register(ctx) {
       }
     }
     return null;
+  }
+
+  /* ================= P5.6 — approbations interactives côté gateway =================
+   * Le registre ctx.approvals (installé par server.js) expose request/decide/onRequest/emit/
+   * listPending et gère LUI-MÊME le timeout (settings.v9.approvals.timeoutSec, défaut 300 s)
+   * → 'cancelled' automatique. La gateway ne fait que : (a) à onRequest, envoyer la demande
+   * à la room d'origine de la session AVEC boutons ; (b) sur callback bouton ou réponse texte
+   * « oui/non » d'un APPROBATEUR dans la room, appeler decide ; (c) auditer id+decision+by,
+   * jamais le toolTitle. Sans ctx.approvals (headless autonome) → rien n'est câblé ici, le pont
+   * ACP garde son comportement F2 (cancelled). */
+  const RE_APPR_CB = /^appr:([A-Za-z0-9_-]{1,64}):(allow_once|cancelled)$/;
+  const RE_VERDICT_ALLOW = /^(oui|yes|approve|approuver|allow|j['’]approuve)$/i;
+  const RE_VERDICT_DENY = /^(non|no|deny|refuser|reject|cancel|annuler)$/i;
+
+  // Verdict texte « oui »/« non » (« approve »/« deny », FR/EN, insensible à la casse) → decision
+  function parseApprovalVerdict(text) {
+    const t = String(text || '').trim();
+    if (!t || t.length > 40) return null;
+    if (RE_VERDICT_ALLOW.test(t)) return 'allow_once';
+    if (RE_VERDICT_DENY.test(t)) return 'cancelled';
+    return null;
+  }
+
+  // toolTitle reçu du fils ACP : nettoyé (caractères de contrôle retirés) et tronqué avant
+  // d'être affiché dans la room — et JAMAIS audité/loggué
+  function sanitizeApprovalTitle(t) {
+    return String(t || '')
+      .replace(/[\u0000-\u001f\u007f]/g, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim()
+      .slice(0, 140);
+  }
+
+  function approvalsApi() {
+    const ap = ctx.approvals;
+    return ap && typeof ap.request === 'function' && typeof ap.decide === 'function' ? ap : null;
+  }
+
+  // Room d'une demande : approval.room si présent, sinon résolution session → gateway.json
+  // (chats[roomId].sessionId), même logique que P5.4 vcw_send_message (roomForSession ci-dessus)
+  function approvalRoomOf(approval) {
+    const room = approval && approval.room;
+    if (room && typeof room === 'object' && !Array.isArray(room)
+      && PLATFORM_KEYS.includes(String(room.platform || ''))
+      && room.chatId !== undefined && room.chatId !== null && room.chatId !== '') {
+      return { platform: String(room.platform), chatId: String(room.chatId) };
+    }
+    const sid = approval && approval.sessionId;
+    if (sid) {
+      const hit = roomForSession(String(sid));
+      if (hit) return { platform: hit.pf.key, chatId: String(hit.roomId) };
+    }
+    return null;
+  }
+
+  // Demandes en attente résolues vers CETTE room (room du payload ou de la session)
+  function pendingApprovalsForRoom(pf, roomId) {
+    const ap = approvalsApi();
+    if (!ap || typeof ap.listPending !== 'function') return [];
+    let list;
+    try { list = ap.listPending() || []; } catch { return []; }
+    const out = [];
+    for (const a of list) {
+      if (!a || typeof a !== 'object') continue;
+      const room = approvalRoomOf(a);
+      if (room && room.platform === pf.key && room.chatId === String(roomId)) out.push(a);
+    }
+    return out;
+  }
+
+  // P5.6 — onRequest : envoie la demande d'approbation à la room (avec boutons si la plateforme
+  // le supporte). Gate de livraison S1d re-vérifié : room non approuvée → AUCUN envoi, audité.
+  async function handleApprovalRequest(approval) {
+    if (!approvalsApi() || !approval || typeof approval.id !== 'string' || !RE_ID.test(approval.id)) return;
+    const room = approvalRoomOf(approval);
+    if (!room) {
+      // session web (pas de room gateway) → aucun message côté messagerie (la carte reste côté web/SSE)
+      auditCall(ctx, 'gateway', 'gateway.approval.no-room', '-', `id:${approval.id}`); // jamais de contenu
+      return;
+    }
+    const pf = platforms[room.platform];
+    if (!pf || !pf.configured || !pf.validateRoomId(room.chatId)) return;
+    const why = deliveryGateDenies(pf, room.chatId, undefined);
+    if (why) {
+      auditCall(ctx, pf.key, 'gateway.approval.dropped', `${pf.key}:${room.chatId}`, `id:${approval.id} ${why}`); // jamais de contenu
+      logger.warn(`gateway ${pf.key}: demande d'approbation ${approval.id} non envoyée à la room ${room.chatId} — gate de livraison (${why})`);
+      return;
+    }
+    const title = sanitizeApprovalTitle(approval.toolTitle);
+    const text = `🔐 Demande d'approbation — session « ${String(approval.sessionId || '').slice(0, 8)} »\n`
+      + `Outil demandé : ${title || '(sans titre)'}\n`
+      + `Autoriser UNE FOIS ? Répondez « oui » / « non » ou utilisez les boutons.`;
+    try {
+      const send = typeof pf.sendApproval === 'function'
+        ? pf.sendApproval.bind(pf)
+        : (rid, t) => sendText(pf, rid, `${t}\nRépondez « oui » ou « non ».`).then(() => true);
+      const sent = await send(room.chatId, text, approval.id);
+      // audit : id + statut UNIQUEMENT — JAMAIS le toolTitle
+      auditCall(ctx, pf.key, 'gateway.approval.request', `${pf.key}:${room.chatId}`, `id:${approval.id} ${sent ? 'sent' : 'send-failed'}`);
+    } catch (e) {
+      auditCall(ctx, pf.key, 'gateway.approval.request', `${pf.key}:${room.chatId}`, `id:${approval.id} send-failed`);
+      logger.warn(`gateway ${pf.key}: envoi de la demande d'approbation impossible:`, String((e && e.message) || e).slice(0, 120));
+    }
+  }
+
+  // P5.6 — décide depuis le chat (callback bouton OU réponse texte) : approbateur requis
+  // (isApprover : allowlist userGate puis settings approvals.approvers, fail-closed) ; non
+  // approbateur → ignoré silencieusement (audit sans contenu). Retourne true si décidé.
+  // AUDIT : id + decision + by, JAMAIS le toolTitle.
+  function decideApprovalFromChat(pf, roomId, userId, approvalId, decision) {
+    const ap = approvalsApi();
+    if (!ap || typeof approvalId !== 'string' || !RE_ID.test(approvalId)
+      || (decision !== 'allow_once' && decision !== 'cancelled')) return false;
+    const by = `${pf.key}:${userId !== undefined && userId !== null && userId !== '' ? String(userId) : '-'}`;
+    if (!isApprover(pf, userId)) {
+      auditCall(ctx, pf.key, 'gateway.approval.ignored', `${pf.key}:${roomId}`, `id:${approvalId}`); // sans contenu
+      return false;
+    }
+    let ok = false;
+    try { ok = ap.decide(approvalId, decision, by) === true; } catch { ok = false; }
+    auditCall(ctx, pf.key, ok ? 'gateway.approval.decide' : 'gateway.approval.ignored', `${pf.key}:${roomId}`, `id:${approvalId} ${decision} by:${by}`); // jamais le toolTitle
+    return ok;
+  }
+
+  // P5.6 — callback bouton (Telegram callback_query ; Discord/Slack interactions routées ici
+  // aussi) : parse « appr:<id>:<decision> », decide si approbateur, acquitte la plateforme
+  // (Telegram : answerCallbackQuery 200 + editMessageText « approuvé par <by> »)
+  async function handleApprovalCallback(pf, inc) {
+    const cb = inc.callback || {};
+    const m = RE_APPR_CB.exec(String(cb.data || ''));
+    if (!m) return; // callback hors approbation → ignoré
+    const [, approvalId, decision] = m;
+    const ok = decideApprovalFromChat(pf, inc.roomId, inc.userId, approvalId, decision);
+    if (pf.key === 'telegram' && cb.id) {
+      // acquittement 200 (obligatoire côté Telegram) — sans rien révéler si non décidée
+      await pf.answerCallback(cb.id, ok ? (decision === 'allow_once' ? 'Approuvé' : 'Refusé') : '').catch(() => {});
+      if (ok && cb.messageId) {
+        const by = `${pf.key}:${inc.userId !== undefined && inc.userId !== null && inc.userId !== '' ? String(inc.userId) : '-'}`;
+        await pf.editApprovalMessage(inc.roomId, cb.messageId, `${decision === 'allow_once' ? '✅ Approuvé' : '❌ Refusé'} par ${by}`).catch(() => {});
+      }
+    }
+  }
+
+  // Câblage du registre (si présent) : chaque nouvelle demande part vers la room d'origine
+  if (approvalsApi() && typeof ctx.approvals.onRequest === 'function') {
+    ctx.approvals.onRequest((approval) => {
+      void handleApprovalRequest(approval).catch((e) => {
+        try { logger.warn('gateway: handleApprovalRequest a échoué:', String((e && e.message) || e).slice(0, 120)); } catch { /* ignore */ }
+      });
+    });
+  }
+
+  // P4.8 — réglage settings.v9.memory.notifications : 'off'|'on', défaut 'on' (lu à chaque fin
+  // de run — settings éditables à chaud). 'off' → aucune notification « Mémoire mise à jour ».
+  function memoryNotificationsOn() {
+    try {
+      const st = typeof ctx.store.getSettings === 'function' ? ctx.store.getSettings() : {};
+      const v9 = st && typeof st.v9 === 'object' && !Array.isArray(st.v9) ? st.v9 : {};
+      const mem = v9.memory && typeof v9.memory === 'object' && !Array.isArray(v9.memory) ? v9.memory : {};
+      return mem.notifications !== 'off';
+    } catch {
+      return true; // settings illisibles → défaut 'on'
+    }
   }
 
   // §30 — liste des profils disponibles (<homeDir>/profiles/<nom>/profile.toml)
@@ -1032,10 +1990,48 @@ export function register(ctx) {
     const eff = effectiveDefaults(ctx);
     const now = new Date().toISOString();
     const title = `${pf.key}: ${String(label || roomId).slice(0, 180)}`;
+    // F12 (B5) — profil actif → workdir = profiles/<p>/context (même logique que POST /api/sessions :
+    // la mémoire du profil MEMORY.md/USER.md/SESSIONS.md n'est injectée que via le workdir)
+    let workdir = ctx.config.homeDir;
+    if (profile) {
+      const ctxDir = path.join(ctx.config.homeDir, 'profiles', profile, 'context');
+      // p3d (relecteur verify-p3c finding 4) — TOCTOU résiduel du pré-check lexical : entre
+      // lexicalWorkdirAllowed et mkdirSync, un swap en symlink peut faire créer le dossier HORS
+      // zone (validateWorkdir le rejette ensuite → repli homeDir, mais le dossier vide RESTait
+      // créé hors zone). On trace la création (created) et, si la validation échoue après
+      // création, on NETTOIE le dossier vide créé avant le repli sur homeDir.
+      let created = false;
+      try {
+        // p3c — pré-check LEXICAL contre allowedDirs (realpath du parent existant) AVANT le
+        // mkdirSync : hors zone → on ne crée RIEN (pas de dossier hors allowedDirs, même via un
+        // composant symlinké) → warn + repli sur homeDir
+        if (!lexicalWorkdirAllowed(ctx, ctxDir)) {
+          throw new HttpError(400, 'bad_request', 'workdir hors des racines autorisées (pré-check lexical avant création)');
+        }
+        created = !fs.existsSync(ctxDir);
+        fs.mkdirSync(ctxDir, { recursive: true });
+        workdir = validateWorkdir(ctx, ctxDir); // realpath + allowedDirs
+      } catch (e) {
+        if (created) {
+          // cleanup du dossier que l'on vient de créer : UNIQUEMENT s'il est toujours un
+          // répertoire VIDE (lstat isDirectory : jamais un symlink/fichier swappé entre-temps ;
+          // readdir vide : on ne supprime que ce que mkdirSync a créé, rien d'autre)
+          try {
+            // Node 22 : rmSync(recursive:false) lève ERR_FS_EISDIR sur un dossier → rmdirSync,
+            // protégé par le test « répertoire vide » (on ne supprime que ce que mkdirSync a créé)
+            if (fs.existsSync(ctxDir) && fs.lstatSync(ctxDir).isDirectory() && fs.readdirSync(ctxDir).length === 0) {
+              fs.rmdirSync(ctxDir); // rmdir du dossier vide créé
+            }
+          } catch { /* cleanup best-effort */ }
+        }
+        logger.warn(`gateway ${pf.key}: workdir du profil « ${profile} » indisponible (${String((e && e.message) || e).slice(0, 80)}) — repli sur homeDir${created ? ' (dossier créé puis nettoyé)' : ''}`);
+        workdir = ctx.config.homeDir;
+      }
+    }
     const session = {
       id: randomUUID(),
       title,
-      workdir: ctx.config.homeDir,
+      workdir,
       model: eff.defaultModel,
       agent: profile || eff.defaultAgent || '',
       profile: profile || eff.defaultProfile || null,
@@ -1062,6 +2058,8 @@ export function register(ctx) {
       sessionId: session.id,
       title,
       createdAt: now,
+      // F11(a) — préserve le curseur par salon éventuellement déjà posé (tombstone { cursor })
+      ...(existing && existing.cursor !== undefined ? { cursor: existing.cursor } : {}),
       ...(profile ? { profile } : {}),
       ...(isPrivate !== undefined ? { isPrivate: Boolean(isPrivate) } : {}),
     };
@@ -1124,22 +2122,42 @@ export function register(ctx) {
         return;
       }
       const msg = q.shift();
-      const text = String((msg && msg.text) || '');
+      let text = String((msg && msg.text) || '');
       if (q.length) queues.set(k, q);
       else queues.delete(k);
+      // F11(d) — PJ différées (webhook WhatsApp, réponse 200 déjà partie) : téléchargées ICI, au
+      // drain, juste avant le run ; le texte du run reçoit les tags « [pièce jointe: <nom>] »
+      if (msg && Array.isArray(msg.attachments) && msg.attachments.length) {
+        const tags = await downloadAttachments(pf, roomId, session, msg.attachments);
+        msg.attachments = null;
+        if (tags.length) text = (text ? text + '\n' : '') + tags.join(' ');
+      }
+      if (!text.trim()) {
+        logger.warn(`gateway ${pf.key}: message sans texte ni pièce jointe de la room ${roomId} ignoré — aucun run`);
+        return;
+      }
       lastRunAt.set(k, Date.now());
       // S1c — mémo du message du run lancé : le re-check du gate AVANT sendReply (onRunFinished)
       // portera sur ce userId/isPrivate (TOCTOU révocation mid-run)
       runMsgAt.set(k, msg);
+      // F9 (B6) — périmètre du run : nombre d'entrées de la session AVANT ce run (seqBefore) ;
+      // le runId retourné par startRun sera porté par les entrées du run (colonne run_id)
+      const seqBefore = typeof ctx.store.countEntries === 'function'
+        ? ctx.store.countEntries(session.id)
+        : (typeof ctx.store.getEntries === 'function' ? ctx.store.getEntries(session.id).length : 0);
       try {
-        await ctx.vibe.startRun(session, text, { ip: pf.key, gateway: pf.key });
+        const runId = await ctx.vibe.startRun(session, text, { ip: pf.key, gateway: pf.key });
+        runScope.set(session.id, { runId: runId != null ? String(runId) : null, seqBefore });
+        startTyping(pf, roomId); // F11(f) — « écrit… » toutes les 4 s pendant le run
         auditCall(ctx, pf.key, 'gateway.message', roomId, `len:${text.length}`); // jamais le contenu
       } catch (err) {
         if (err && err.code === 'conflict') {
           if (runMsgAt.get(k) === msg) runMsgAt.delete(k); // ce message n'a pas lancé de run
+          runScope.delete(session.id); // pas de run lancé pour ce message
           queues.set(k, [msg, ...q]);
           return;
         }
+        runScope.delete(session.id);
         throw err;
       }
     } finally {
@@ -1161,13 +2179,13 @@ export function register(ctx) {
         dropQueueAfterGateRecheck(pf, roomId, 'after-gate-recheck');
         return Promise.resolve();
       }
-      return pf.sendReply(roomId, t).catch(() => {});
+      return sendText(pf, roomId, t).catch(() => {}); // F11(e) — découpé si > textMax
     };
     switch (cmd) {
       case '/start':
       case '/help':
         ensureRoom(pf, roomId, label, undefined, isPrivate);
-        await reply('Skiron — commandes : /help, /new (nouvelle conversation), /stop (arrêter le run en cours), /status, /title [texte] (renommer), /model [nom] (modèle de la room), /profile [nom|none] (profil/agent de cette room), /compact (compacter le contexte). Tout autre message est transmis à l’agent vibe ; la conversation apparaît aussi dans l’UI web.');
+        await reply('Skiron — commandes : /help, /new (nouvelle conversation), /stop (arrêter le run en cours), /status, /title [texte] (renommer), /model [nom] (modèle de la room), /profile [nom|none] (profil/agent de cette room), /compact (compacter le contexte), /memory pending|approve <id>|reject <id> (approuver les écritures mémoire/skill en attente — approbateurs uniquement). Tout autre message est transmis à l’agent vibe ; la conversation apparaît aussi dans l’UI web.');
         break;
       case '/compact':
         // §38 — vibe compacte AUTOMATIQUEMENT le contexte quand il déborde : rien à déclencher ici,
@@ -1193,7 +2211,7 @@ export function register(ctx) {
         const s2 = ctx.store.getSession(mapping2.sessionId);
         s2.model = arg;
         s2.updatedAt = new Date().toISOString();
-        ctx.store.saveSession(s2);
+        saveSessionMeta(ctx.store, s2); // P2.10 — meta-only (pas de resync des entries)
         store.persist();
         await reply(`Modèle « ${arg} » actif pour cette room (nouvelle conversation).`);
         break;
@@ -1213,7 +2231,7 @@ export function register(ctx) {
         session.title = arg.slice(0, 200);
         session.titleAuto = false; // titre choisi via la room : plus de génération auto (§27)
         session.updatedAt = new Date().toISOString();
-        ctx.store.saveSession(session);
+        saveSessionMeta(ctx.store, session); // P2.10 — meta-only (pas de resync des entries)
         chats[roomId].title = session.title;
         store.persist();
         await reply(`Titre mis à jour : « ${session.title} ».`);
@@ -1253,6 +2271,95 @@ export function register(ctx) {
         ensureRoom(pf, roomId, label, undefined, isPrivate);
         await reply('Nouvelle conversation créée.');
         break;
+      case '/memory': {
+        // P4.5 — file de validation memory_pending : commandes RÉSERVÉES AUX APPROBATEURS
+        // (isMemoryApprover : allowlist userGate, sinon settings approvals.approvers, sinon refus
+        // fail-closed). « /memory pending » liste les écritures en attente (profil de la room +
+        // pendings sans profil) AVEC LEURS IDS mais SANS le contenu ; « /memory approve <id> »
+        // applique l'écriture (core/memory.js ou core/skillsmd.js via applyPendingRow) puis
+        // supprime la ligne ; « /memory reject <id> » supprime sans écrire. Audit = ids/kind/
+        // action, JAMAIS le contenu du payload.
+        const parts = text.trim().split(/\s+/);
+        const sub = (parts[1] || '').toLowerCase();
+        const argId = (parts[2] || '').trim();
+        if (!isMemoryApprover(pf, userId)) {
+          auditCall(ctx, pf.key, 'gateway.command.denied', `${pf.key}:${roomId}`, 'memory-not-approver'); // jamais de contenu
+          await reply('Commande « /memory » réservée aux approbateurs (allowlist utilisateurs ou approvals.approvers) — refusée.');
+          break;
+        }
+        const db = ctx.store && ctx.store.db;
+        if (!db || typeof db.prepare !== 'function') {
+          await reply('File de validation indisponible (state.db absent sur ce serveur).');
+          break;
+        }
+        const roomProfile = (chats[roomId] && chats[roomId].profile) || null;
+        if (sub === 'pending') {
+          const rows = roomProfile
+            ? [...listPendingRows(db, roomProfile), ...listPendingRows(db, null).filter((r) => r.profile == null)]
+            : listPendingRows(db, null);
+          if (!rows.length) {
+            await reply(`Aucune écriture en attente d'approbation (profil « ${roomProfile || 'tous'} »).`);
+            break;
+          }
+          // liste SANS payload (canal chat) : ids + kind/action/source/date uniquement
+          const lines = rows.map((r) => `- ${r.id} | kind=${r.kind} | action=${r.action} | source=${r.source || '-'} | ${r.created_at || ''}`);
+          auditCall(ctx, pf.key, 'gateway.command', `${pf.key}:${roomId}`, `memory.pending n:${rows.length}`); // jamais de contenu
+          await reply(`Écritures en attente d'approbation (${rows.length}) — profil « ${roomProfile || 'tous'} » :\n${lines.join('\n')}\nApprouver : /memory approve <id> — refuser : /memory reject <id>`);
+          break;
+        }
+        if ((sub === 'approve' || sub === 'reject') && RE_ID.test(argId)) {
+          const existing = getPendingRow(db, argId);
+          if (!existing || (roomProfile && existing.profile != null && String(existing.profile) !== roomProfile)) {
+            await reply(`Pending « ${argId} » introuvable${roomProfile ? ` pour le profil « ${roomProfile} »` : ''}. /memory pending pour la liste.`);
+            break;
+          }
+          // F5-gateway (vague 5a) — CLAIM ATOMIQUE avant toute action (UNE tx, comme la route web
+          // POST /api/profiles/:name/memory/pending/:id) : un approve/reject concurrent (UI web
+          // ou autre room) voit status='claimed' → 409 explicite ici, AUCUNE double écriture
+          const by = `gateway:${pf.key}:${roomId}`;
+          const claim = claimPendingRow(db, argId, by);
+          if (claim.missing) {
+            await reply(`Pending « ${argId} » introuvable. /memory pending pour la liste.`);
+            break;
+          }
+          if (claim.conflict) {
+            auditCall(ctx, pf.key, 'memory.pending.claim', `${pf.key}:${roomId}`, `${argId} conflict claimed_by=${claim.row.claimed_by || '?'}`); // jamais de contenu
+            await reply(`Pending « ${argId} » déjà en cours de traitement par « ${claim.row.claimed_by || '?'} » (409) — aucune modification effectuée ; réessayez plus tard.`);
+            break;
+          }
+          const row = claim.row;
+          if (sub === 'reject') {
+            // F6 (verify-p5c) — la suppression DANS UN TRY : si elle échoue (base indisponible…),
+            // le claim est RELÂCHÉ (status repasse 'pending') au lieu de rester bloqué 'claimed'.
+            try {
+              deletePendingRow(db, argId);
+            } catch (e) {
+              releasePendingClaim(db, argId, by);
+              auditCall(ctx, pf.key, 'memory.pending.reject', `${pf.key}:${roomId}`, `${argId} ${row.kind}/${row.action} failed`); // jamais le contenu
+              await reply(`Refus de ${argId} impossible : ${String((e && e.message) || e).slice(0, 200)} — la ligne reste en attente (/memory pending pour la liste).`);
+              break;
+            }
+            auditCall(ctx, pf.key, 'memory.pending.reject', `${pf.key}:${roomId}`, `${argId} ${row.kind}/${row.action}`); // jamais le contenu
+            await reply(`Pending ${argId} refusé (${row.kind}/${row.action}) — rien n'a été écrit.`);
+            break;
+          }
+          try {
+            const applied = await applyPendingRow(ctx, row);
+            deletePendingRow(db, argId);
+            auditCall(ctx, pf.key, 'memory.pending.approve', `${pf.key}:${roomId}`, `${argId} ${applied.kind}/${applied.action}`); // jamais le contenu
+            await reply(`Pending ${argId} approuvé (${applied.kind}/${applied.action}) : ${applied.detail}`);
+          } catch (e) {
+            // l'application a échoué (doublon/plafond/ambigu/profil disparu…) : claim RELÂCHÉ,
+            // la ligne RESTE en attente (reject manuel possible) ; audit sans contenu
+            releasePendingClaim(db, argId, by);
+            auditCall(ctx, pf.key, 'memory.pending.approve', `${pf.key}:${roomId}`, `${argId} ${row.kind}/${row.action} failed`);
+            await reply(`Approbation de ${argId} impossible : ${String((e && e.message) || e).slice(0, 200)} — la ligne reste en attente (/memory reject ${argId} pour la supprimer).`);
+          }
+          break;
+        }
+        await reply('Usage : /memory pending | /memory approve <id> | /memory reject <id>');
+        break;
+      }
       case '/stop':
         if (session && ctx.vibe.hasActiveRun(session)) {
           ctx.vibe.stopSession(session);
@@ -1268,7 +2375,14 @@ export function register(ctx) {
           break;
         }
         const active = ctx.vibe.hasActiveRun(session);
-        await reply(`Session « ${session.title || roomId} » — ${(session.entries || []).length} entrée(s), run ${active ? 'EN COURS' : 'inactif'}.`);
+        // P2.2c — compte des entrées via COUNT(*) en base (store.countEntries), JAMAIS
+        // getEntries(session.id).length qui chargerait tout le transcript en mémoire (O(n))
+        const nEntries = typeof ctx.store.countEntries === 'function'
+          ? ctx.store.countEntries(session.id)
+          : typeof ctx.store.getEntries === 'function'
+            ? ctx.store.getEntries(session.id).length
+            : (session.entries || []).length;
+        await reply(`Session « ${session.title || roomId} » — ${nEntries} entrée(s), run ${active ? 'EN COURS' : 'inactif'}.`);
         break;
       }
       default:
@@ -1277,13 +2391,40 @@ export function register(ctx) {
     auditCall(ctx, pf.key, 'gateway.command', `${pf.key}:${roomId}`, cmd.slice(0, 20)); // jamais le texte
   }
 
-  async function handleIncoming(pf, inc) {
+  // §29 — télécharge les pièces jointes d'un message, les écrit dans le workdir de la session et
+  // retourne les tags « [pièce jointe: <nom>] » à ajouter au texte du run
+  async function downloadAttachments(pf, roomId, session, atts) {
+    const tags = [];
+    for (const att of atts) {
+      try {
+        const dl = await att.download();
+        if (!dl || !dl.buf || !dl.buf.length || dl.buf.length > 20_000_000) continue;
+        const rel = writeAttachmentToSession(session, att.name, dl.buf);
+        tags.push(`[pièce jointe: ${rel}]`);
+        auditCall(ctx, pf.key, 'gateway.attachment', `${pf.key}:${roomId}`, rel); // nom de fichier seulement
+      } catch (e) {
+        logger.warn(`gateway ${pf.key}: pièce jointe ignorée:`, String((e && e.message) || e).slice(0, 100));
+      }
+    }
+    return tags;
+  }
+
+  // opts.preDrainOnly / opts.deferAttachments (F11d, webhook WhatsApp uniquement) : enfile le message
+  // SANS lancer le drain et SANS télécharger les PJ (elles le seront au drain) → la réponse 200 du
+  // webhook part immédiatement, sans attendre les téléchargements ni le run
+  async function handleIncoming(pf, inc, opts = {}) {
     if (!pf.validateRoomId(inc.roomId)) return;
     // H2 — allowlist des expéditeurs : room hors liste → ignorée (warn sans contenu ; pas de ensureRoom,
     // pas de run, pas de réponse, et les commandes bot ne sont pas traitées non plus)
     if (!isRoomAllowed(pf, inc.roomId)) {
       logger.warn(`gateway ${pf.key}: message entrant ignoré — room ${inc.roomId} non autorisée (VIBECODEWEB_GATEWAY_ALLOWED_CHATS)`);
       auditCall(ctx, pf.key, 'gateway.message.denied', `${pf.key}:${inc.roomId}`, 'not-allowed'); // jamais de contenu
+      return;
+    }
+    // P5.6 — entrant « kind:callback » (Telegram callback_query, Discord/Slack interactions) :
+    // traité comme une réponse à une demande d'approbation (jamais de run, jamais de commande bot)
+    if (inc.kind === 'callback') {
+      await handleApprovalCallback(pf, inc).catch(() => {});
       return;
     }
     // F1/S1 — allowlist par UTILISATEUR : si une allowlist est définie (non vide) pour la plateforme,
@@ -1350,6 +2491,23 @@ export function register(ctx) {
       return;
     }
     const rawText = String(inc.text || '');
+    // P5.6 — réponse TEXTE à une demande d'approbation en attente pour cette room (« oui »/« non »,
+    // « approve »/« deny », FR/EN, insensible à la casse) : consommée ICI, ne déclenche JAMAIS de
+    // run ; décide (ctx.approvals.decide) UNIQUEMENT si l'expéditeur est approbateur, sinon
+    // ignorée silencieusement (audit « gateway.approval.ignored » sans contenu). Chemin couvert
+    // par TOUTES les plateformes (poll Telegram/Discord/Slack + webhook WhatsApp).
+    const verdict = parseApprovalVerdict(rawText);
+    if (verdict) {
+      const pendings = pendingApprovalsForRoom(pf, inc.roomId);
+      if (pendings.length) {
+        const target = pendings[0]; // la plus ancienne en attente pour cette room
+        const ok = decideApprovalFromChat(pf, inc.roomId, inc.userId, target.id, verdict);
+        if (ok) {
+          await sendText(pf, inc.roomId, verdict === 'allow_once' ? '✅ Approbation accordée (une seule fois).' : '❌ Approbation refusée.').catch(() => {});
+        }
+        return; // un verdict ne déclenche JAMAIS de run, même ignoré
+      }
+    }
     if (rawText.trim().startsWith('/')) {
       // commande bot (pas de run) — détectée ici pour toutes les plateformes
       // (userId transmis : le re-check du gate avant chaque reply() de handleCommand en a besoin, S1d)
@@ -1361,29 +2519,23 @@ export function register(ctx) {
     // §29 — pièces jointes : téléchargées puis écrites dans le workdir de la session,
     // le run reçoit « [pièce jointe: <nom>] » en plus de la légende
     const atts = Array.isArray(inc.attachments) ? inc.attachments.slice(0, 4) : [];
-    if (atts.length) {
+    let deferredAtts = null;
+    if (atts.length && opts.deferAttachments) {
+      // F11(d) — webhook : PJ différées au drain (APRÈS la réponse 200, jamais bloquantes)
+      deferredAtts = atts;
+    } else if (atts.length) {
       const mapping = store.data[pf.key].chats[inc.roomId];
       const session = mapping && ctx.store.getSession(mapping.sessionId);
       if (session) {
-        const tags = [];
-        for (const att of atts) {
-          try {
-            const dl = await att.download();
-            if (!dl || !dl.buf || !dl.buf.length || dl.buf.length > 20_000_000) continue;
-            const rel = writeAttachmentToSession(session, att.name, dl.buf);
-            tags.push(`[pièce jointe: ${rel}]`);
-            auditCall(ctx, pf.key, 'gateway.attachment', `${pf.key}:${inc.roomId}`, rel); // nom de fichier seulement
-          } catch (e) {
-            logger.warn(`gateway ${pf.key}: pièce jointe ignorée:`, String((e && e.message) || e).slice(0, 100));
-          }
-        }
+        const tags = await downloadAttachments(pf, inc.roomId, session, atts);
         if (tags.length) text = (text ? text + '\n' : '') + tags.join(' ');
       }
     }
-    if (!text.trim()) return;
+    if (!text.trim() && !deferredAtts) return;
     // S1b — la file conserve { text, userId, isPrivate } pour le re-check du gate au drain (TOCTOU)
-    enqueue(pf, inc.roomId, { text, userId: inc.userId, isPrivate: inc.isPrivate });
+    enqueue(pf, inc.roomId, { text, userId: inc.userId, isPrivate: inc.isPrivate, ...(deferredAtts ? { attachments: deferredAtts } : {}) });
     if (typeof pf.sendTyping === 'function') pf.sendTyping(inc.roomId).catch(() => {}); // §35 — « écrit… » pendant le run
+    if (opts.preDrainOnly) return; // F11(d) — webhook : le drain (PJ + run) se fera APRÈS la réponse 200
     await drain(pf, inc.roomId);
   }
 
@@ -1395,6 +2547,7 @@ export function register(ctx) {
       const { pf, roomId } = hit;
       (async () => {
         const qk = `${pf.key}:${roomId}`;
+        stopTyping(qk); // F11(f) — le run est terminé, on arrête « écrit… »
         // S1c — TOCTOU : re-vérifie le gate (isApproved(chat) + userGateDenies(user du run en
         // cours)) AVANT d'envoyer la réponse ; si refus (révocation mid-run, config basculée,
         // user sorti de l'allowlist) → AUCUNE réponse envoyée au chat, file purgée, audité
@@ -1405,15 +2558,38 @@ export function register(ctx) {
           dropQueueAfterGateRecheck(pf, roomId, 'after-gate-recheck');
           return;
         }
+        // F9 (B6) — périmètre du run qui vient de finir (posé au startRun : runId + seqBefore) :
+        // seules les entrées DU run (run_id en base) sont examinées, jamais la réponse d'un run
+        // précédent (B6)
+        const scope = runScope.get(session.id) || null;
+        runScope.delete(session.id);
+        const runId = scope && scope.runId ? scope.runId : null;
+        const seqBefore = scope && Number.isInteger(scope.seqBefore) ? scope.seqBefore : 0;
         try {
           if (state === 'done' || state === 'stopped') {
-            const text = lastAssistantText(session, pf.textMax);
-            if (text) await pf.sendReply(roomId, text);
+            // P2.10 — transcript lu depuis le store (getEntries/lastEntries), pas session.entries
+            // F9 — aucun texte assistant DANS CE RUN → message NEUTRE (pas la réponse précédente)
+            const text = lastRunAssistantText(ctx, ctx.store, session.id, runId, seqBefore) || 'run terminé sans réponse';
+            await sendText(pf, roomId, text); // F11(e) — découpé en plusieurs messages si > textMax
           } else if (state === 'error') {
-            await pf.sendReply(roomId, 'Le run a terminé en erreur — voir le détail dans Skiron.');
+            await sendText(pf, roomId, 'Le run a terminé en erreur — voir le détail dans Skiron.');
           }
         } catch (e) {
           logger.warn(`gateway ${pf.key}: envoi réponse impossible:`, String((e && e.message) || e).slice(0, 120));
+        }
+        // P4.8 — notification « 💾 Mémoire mise à jour » UNE FOIS à la fin du run, si une écriture
+        // mémoire (add/patch/remove approuvé ou direct) a eu lieu PENDANT CE run (marqueur posé par
+        // features/memory.js : set explicite applyPendingRow + re-check des mtimes au startRun).
+        // Réglage settings.v9.memory.notifications : 'off'|'on' (défaut on). Envoi via deliverySend
+        // → gate S1d respecté (room révoquée/non approuvée → aucun envoi, audité). Audit sans contenu.
+        try {
+          const touched = consumeMemoryTouched(ctx, session); // consomme le marqueur (une fois par run)
+          if (touched && memoryNotificationsOn()) {
+            const sent = await deliverySend(pf, roomId, '💾 Mémoire mise à jour', runMsg ? runMsg.userId : undefined);
+            auditCall(ctx, pf.key, 'gateway.memory.notify', `${pf.key}:${roomId}`, sent ? 'sent' : 'delivery-refused'); // jamais de contenu
+          }
+        } catch (e) {
+          logger.warn(`gateway ${pf.key}: notification mémoire impossible:`, String((e && e.message) || e).slice(0, 120));
         }
         // S1b — TOCTOU : re-vérifie le gate avant d'enchaîner le drain de la file ; si le chat a été
         // révoqué (ou l'utilisateur sorti de l'allowlist) pendant le run, on jette la file (audité)
@@ -1469,7 +2645,20 @@ export function register(ctx) {
     if (!pf.configured) throw new HttpError(503, 'not_configured', `token ${pf.key.toUpperCase()}_BOT_TOKEN non configuré côté serveur`);
     const body = c.body || {};
     if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'bad_request', 'enabled requis (booléen)');
+    const wasOn = store.data[pf.key].enabled;
     store.data[pf.key].enabled = body.enabled;
+    // F11(c) — PREMIÈRE activation (off → on, plateforme jamais initialisée) : snapshot des curseurs
+    // à « maintenant » (dernier message de chaque salon) — l'historique n'est PAS traité comme nouveau
+    if (body.enabled && !wasOn && !store.data[pf.key].initialized) {
+      try {
+        await pf.snapshot();
+      } catch (e) {
+        logger.warn(`gateway ${pf.key}: snapshot initial des curseurs impossible:`, String((e && e.message) || e).slice(0, 120));
+        // p3c fail-closed (B11) : on ne marque PAS initialized=true en cas d'échec — il reste
+        // false, le prochain pollOnce retente le snapshot (guard) et AUCUN historique n'est
+        // traité comme nouveau entre-temps
+      }
+    }
     store.persist();
     auditCall(ctx, c.ip, 'gateway.toggle', pf.key, body.enabled ? 'on' : 'off');
     sendJson(c.res, 200, { [pf.key]: pf.status() });
@@ -1479,7 +2668,8 @@ export function register(ctx) {
     const pf = platformOrThrow(c.params.platform);
     const chats = store.data[pf.key].chats;
     const list = Object.entries(chats)
-      .filter(([id]) => pf.validateRoomId(id))
+      // F11(a) — les entrées « tombstone » { cursor } (room pas encore mappée) ne sont PAS listées
+      .filter(([id, m]) => m && m.sessionId && pf.validateRoomId(id))
       .map(([chatId, m]) => ({ chatId, sessionId: m.sessionId, title: m.title || null, createdAt: m.createdAt || null, profile: m.profile || null }))
       .sort((a, b) => a.chatId.localeCompare(b.chatId));
     sendJson(c.res, 200, { chats: list });
@@ -1495,7 +2685,14 @@ export function register(ctx) {
         throw new HttpError(400, 'bad_request', 'sessionId invalide (attendu ^[A-Za-z0-9_-]{1,64}$)');
       }
       if (!ctx.store.getSession(body.sessionId)) throw new HttpError(400, 'bad_request', 'sessionId inconnu');
-      store.data[pf.key].chats[chatId] = { sessionId: body.sessionId, title: `${pf.key}: ${chatId}`, createdAt: new Date().toISOString() };
+      // F11(a) — préserve le curseur par salon éventuellement déjà posé (tombstone { cursor })
+      const prev = store.data[pf.key].chats[chatId];
+      store.data[pf.key].chats[chatId] = {
+        sessionId: body.sessionId,
+        title: `${pf.key}: ${chatId}`,
+        createdAt: new Date().toISOString(),
+        ...(prev && prev.cursor !== undefined ? { cursor: prev.cursor } : {}),
+      };
     } else {
       ensureRoom(pf, chatId, body.label || chatId);
     }
@@ -1510,15 +2707,19 @@ export function register(ctx) {
     const chatId = String(c.params.chatId || '');
     if (!pf.validateRoomId(chatId)) throw new HttpError(400, 'bad_request', 'chatId invalide');
     const chats = store.data[pf.key].chats;
-    if (!chats[chatId]) throw new HttpError(404, 'not_found', 'room non mappée');
+    if (!chats[chatId] || !chats[chatId].sessionId) throw new HttpError(404, 'not_found', 'room non mappée');
     const sessionId = chats[chatId].sessionId;
-    delete chats[chatId];
+    // F11(a) — le curseur PAR SALON est conservé (tombstone { cursor }) : les messages arrivés
+    // entre-temps ne seront pas re-traités comme un historique à rejouer
+    if (chats[chatId].cursor !== undefined) chats[chatId] = { cursor: chats[chatId].cursor };
+    else delete chats[chatId];
     const qk = `${pf.key}:${chatId}`;
     queues.delete(qk);
     const pd = pendingDrain.get(qk); // M8 — annule aussi un drain différé (rate-limit room)
     if (pd) { clearTimeout(pd); pendingDrain.delete(qk); }
     lastRunAt.delete(qk);
     runMsgAt.delete(qk); // S1c — plus de re-check de gate à la prochaine fin de run pour cette room
+    stopTyping(qk); // F11(f) — plus de « écrit… » pour cette room
     store.persist();
     auditCall(ctx, c.ip, 'gateway.chat.unlink', `${pf.key}:${chatId}`, sessionId);
     sendJson(c.res, 200, { ok: true });
@@ -1555,7 +2756,25 @@ export function register(ctx) {
     if (!pf.validateRoomId(chatId)) throw new HttpError(400, 'bad_request', 'chatId invalide');
     const text = typeof body.text === 'string' ? body.text : '';
     if (!text.trim() || text.length > pf.textMax) throw new HttpError(400, 'bad_request', `text requis (1..${pf.textMax} car.)`);
-    await pf.sendReply(chatId, text);
+    // p3c — S1d : le gate de livraison (isRoomAllowed H2 + isApproved si pairing actif +
+    // userGateDenies) est vérifié AVANT tout envoi — si le gate refuse → 403 delivery_gate et
+    // AUCUN envoi côté plateforme (audit « delivery-gate », jamais de contenu).
+    // p3d (relecteur verify-p3c finding 3) — le REFUS DU GATE (403 delivery_gate) est distingué
+    // de l'ÉCHEC D'ENVOI (502 send_failed) : deliverySend renvoyait false dans les DEUX cas, la
+    // route répondait donc 403 même quand le gate avait accepté mais l'API plateforme était down.
+    const why = deliveryGateDenies(pf, chatId, undefined);
+    if (why) {
+      auditCall(ctx, pf.key, 'gateway.message.dropped', `${pf.key}:${chatId}`, 'delivery-gate'); // jamais de contenu
+      logger.warn(`gateway ${pf.key}: livraison vers la room ${chatId} REFUSÉE par le gate (${why}) — aucun envoi (delivery-gate)`);
+      throw new HttpError(403, 'delivery_gate', `livraison refusée par le gate (${why})`);
+    }
+    try {
+      await sendText(pf, chatId, text); // F11(e) — réponse découpée si > textMax
+    } catch (e) {
+      auditCall(ctx, c.ip, 'gateway.send', `${pf.key}:${chatId}`, 'send_failed'); // jamais de contenu
+      logger.warn(`gateway ${pf.key}: envoi vers la room ${chatId} a échoué:`, String((e && e.message) || e).slice(0, 120));
+      throw new HttpError(502, 'send_failed', `envoi vers ${pf.key} impossible (${String((e && e.message) || e).slice(0, 80)})`);
+    }
     auditCall(ctx, c.ip, 'gateway.send', `${pf.key}:${chatId}`, `len:${text.length}`); // jamais le contenu
     sendJson(c.res, 200, { ok: true });
   }));
@@ -1642,6 +2861,7 @@ export function register(ctx) {
     if (pd) { clearTimeout(pd); pendingDrain.delete(qk); }
     lastRunAt.delete(qk);
     runMsgAt.delete(qk); // S1c — la réponse du run en cours ne devra PAS partir (re-check gate avant sendReply)
+    stopTyping(qk); // F11(f) — plus de « écrit… » pour cette room
     auditCall(ctx, c.ip, 'pairing.revoke', key, 'ok');
     sendJson(c.res, 200, { ok: true });
   }));
@@ -1807,14 +3027,47 @@ export function register(ctx) {
       sendJson(res, 403, { error: 'forbidden', message: 'signature X-Hub-Signature-256 absente ou invalide' });
       return;
     }
-    let n = 0;
+    // F11(d) — dédup par message.id (SYNCHRONE, data/gateway-seen.json, purge 48 h) : un webhook
+    // rejoué par Meta (retry) ne re-déclenche AUCUN run. Les id vus sont marqués AVANT la réponse,
+    // ce qui ferme la fenêtre de course entre deux POST concurrents.
+    const extracted = pf.extractWebhookMessages(body);
+    const accepted = [];
+    let dup = 0;
+    for (const item of extracted) {
+      // p3c — fail-closed : la clé de dédup est TOUJOURS dérivée — message.id si présent,
+      // sinon sha256 du payload brut canonique de l'item (« whatsapp:sha256:<hex> ») ; sans
+      // aucune des deux → le message est ignoré (compté dup), jamais traité deux fois ni
+      // jamais traité sans clé stable.
+      const k = item.msgId ? `whatsapp:${item.msgId}` : (item.fallbackHash ? `whatsapp:sha256:${item.fallbackHash}` : null);
+      if (!k) { dup++; continue; } // fail-closed : aucune clé stable → ignoré
+      if (waSeen.has(k)) { dup++; continue; } // déjà traité → ignoré (200 quand même)
+      waSeen.mark(k);
+      accepted.push(item.inc);
+    }
+    if (dup > 0) auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:post', `duplicates:${dup}`); // jamais d'id ni contenu
+    waSeen.persist();
+    // F11(d) — phase 1 (await, rapide et déterministe) : gate + commandes + mapping + enqueue ;
+    // les PJ et le run sont DIFFÉRÉS (deferAttachments/preDrainOnly) → la réponse 200 part
+    // IMMÉDIATEMENT, sans attendre les téléchargements de PJ ni le démarrage du run
+    const rooms = new Set();
     try {
-      n = await pf.handleWebhookPayload(body, (inc) => handleIncoming(pf, inc));
+      for (const inc of accepted) {
+        await handleIncoming(pf, inc, { preDrainOnly: true, deferAttachments: true });
+        rooms.add(String(inc.roomId));
+      }
     } catch (e) {
       logger.warn('gateway whatsapp: payload illisible:', String((e && e.message) || e).slice(0, 120));
     }
-    auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:post', `messages:${n}`); // jamais de contenu
-    sendJson(res, 200, { ok: true, processed: n });
+    sendJson(res, 200, { ok: true, processed: accepted.length });
+    // phase 2 (async, APRÈS le 200) : drain des rooms concernées → PJ téléchargées puis runs lancés
+    void (async () => {
+      for (const roomId of rooms) {
+        try { await drain(pf, roomId); } catch (e) {
+          logger.warn('gateway whatsapp: drain async a échoué:', String((e && e.message) || e).slice(0, 120));
+        }
+      }
+      auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:post', `messages:${accepted.length}`); // jamais de contenu
+    })();
   }, {
     public: true, // S5 — route publique (POST Meta : ni auth ni X-Requested-With)
     maxBody: WA_WEBHOOK_MAX_BODY, // S5b — 256 KiB : 413 au-delà, APRÈS les checks preBody
@@ -1833,6 +3086,177 @@ export function register(ctx) {
     },
   });
 
+  /* ---------- P5.6 — routes publiques d'INTERACTIONS (clics sur les boutons d'approbation) ----------
+   * Discord et Slack ne livrent pas les clics de boutons par polling : ils POSTent une interaction
+   * sur une URL publique. Deux petites routes publiques (même pattern que le webhook WhatsApp :
+   * { public:true, maxBody:256 KiB, preBody }) :
+   *   POST /api/gateway/discord/interactions  — vérif ed25519 (X-Signature-Ed25519 +
+   *     X-Signature-Timestamp sur req.rawBody, clé publique DISCORD_PUBLIC_KEY) ; PING (type 1) →
+   *     PONG ; MESSAGE_COMPONENT (type 3) avec custom_id « appr:<id>:<decision> » → decide +
+   *     réponse type 4 (le message édité « approuvé par <by> », composants retirés).
+   *   POST /api/gateway/slack/interactions    — vérif HMAC v0 (X-Slack-Signature =
+   *     v0=HMAC_SHA256(signing_secret, "v0:<ts>:<rawBody>"), SLACK_SIGNING_SECRET, ts à ±5 min) ;
+   *     url_verification → challenge ; block_actions (action_id « appr:… ») → decide + 200.
+   *     NB : le parser de corps du core (httpd.js) n'accepte que application/json → un payload
+   *     Slack form-encoded (default) est refusé 400 AVANT le handler ; pour Slack, le chemin
+   *     FIABLE reste la réponse texte « oui/non » (poll). La route JSON couvre un relais/proxy
+   *     qui re-encode en JSON.
+   * Fail-closed : clé de vérification absente → 503 (preBody, avant lecture du corps) ; signature
+   * invalide → 401 ; plateforme désactivée → 404 ; rate-limit 30 req/min/IP → 429. Audit sans
+   * contenu (jamais le toolTitle). */
+  const INTERACTION_RL_WINDOW_MS = 60_000;
+  const INTERACTION_RL_MAX = 30;
+  const interHits = new Map(); // ip -> timestamps dans la fenêtre
+  function interactionRateLimited(ip) {
+    const now = Date.now();
+    const key = String(ip || '-');
+    const arr = (interHits.get(key) || []).filter((t) => now - t < INTERACTION_RL_WINDOW_MS);
+    if (arr.length >= INTERACTION_RL_MAX) { interHits.set(key, arr); return true; }
+    arr.push(now);
+    interHits.set(key, arr);
+    if (interHits.size > 10_000) {
+      for (const [k, v] of interHits) {
+        if (!v.length || now - v[v.length - 1] >= INTERACTION_RL_WINDOW_MS) interHits.delete(k);
+      }
+    }
+    return false;
+  }
+  const INTERACTION_MAX_BODY = 256 * 1024;
+
+  // Discord — clé publique ed25519 (hex 64 octets) ; l'objet clé est mis en cache
+  const dcPublicKey = String(process.env.DISCORD_PUBLIC_KEY || '');
+  let dcKeyObj = null;
+  function dcVerifySignature(req) {
+    const sig = String((req.headers && req.headers['x-signature-ed25519']) || '');
+    const ts = String((req.headers && req.headers['x-signature-timestamp']) || '');
+    if (!/^[0-9a-f]{128}$/i.test(sig) || !ts || !Buffer.isBuffer(req.rawBody)) return false;
+    // verify-p5 F3 — fraîcheur du timestamp (±5 min, comme Slack) : anti-rejeu d'une interaction signée
+    const tsNum = Number(ts);
+    if (!Number.isFinite(tsNum) || Math.abs(Date.now() - tsNum * 1000) > 300_000) return false;
+    try {
+      if (!dcKeyObj) {
+        const raw = Buffer.from(dcPublicKey, 'hex');
+        if (raw.length !== 32) return false; // clé ed25519 brute = 32 octets (64 hex)
+        // SPKI DER d'une clé ed25519 : préfixe fixe 302a300506032b6570032100 + clé brute 32 o
+        const der = Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), raw]);
+        dcKeyObj = crypto.createPublicKey({ key: der, format: 'der', type: 'spki' });
+      }
+      const msg = Buffer.concat([Buffer.from(ts, 'utf8'), req.rawBody]);
+      return crypto.verify(null, msg, dcKeyObj, Buffer.from(sig, 'hex')); // ed25519 : algo null
+    } catch {
+      return false;
+    }
+  }
+
+  ctx.app.post('/api/gateway/discord/interactions', async (c) => {
+    const { res, req, body, ip } = c;
+    if (!dcVerifySignature(req)) {
+      auditCall(ctx, ip, 'gateway.interaction', 'discord', 'bad_signature');
+      sendJson(res, 401, { error: 'unauthorized', message: 'signature Discord invalide' });
+      return;
+    }
+    // PING → PONG (vérification d'URL par Discord)
+    if (body && body.type === 1) {
+      sendJson(res, 200, { type: 1 });
+      return;
+    }
+    // MESSAGE_COMPONENT (type 3) : custom_id « appr:<id>:<decision> » sur le salon d'origine
+    if (body && body.type === 3 && body.data && typeof body.data.custom_id === 'string') {
+      const m = RE_APPR_CB.exec(body.data.custom_id);
+      if (m) {
+        const pf = platforms.discord;
+        const roomId = String(body.channel_id || (body.channel && body.channel.id) || '');
+        const userId = body.member && body.member.user && body.member.user.id != null
+          ? String(body.member.user.id)
+          : (body.user && body.user.id != null ? String(body.user.id) : undefined);
+        const [, approvalId, decision] = m;
+        const ok = pf.validateRoomId(roomId) && isRoomAllowed(pf, roomId)
+          ? decideApprovalFromChat(pf, roomId, userId, approvalId, decision)
+          : false;
+        if (ok) {
+          const by = `discord:${userId != null && userId !== '' ? String(userId) : '-'}`;
+          // type 4 = mise à jour du message d'origine (boutons retirés, verdict affiché)
+          sendJson(res, 200, { type: 4, data: { content: `${decision === 'allow_once' ? '✅ Approuvé' : '❌ Refusé'} par ${by}`, components: [] } });
+          return;
+        }
+        sendJson(res, 200, { type: 6 }); // defer sans édition (non approbateur / déjà résolue)
+        return;
+      }
+    }
+    sendJson(res, 200, { ok: true }); // interaction hors approbation → acquittée, ignorée
+  }, {
+    public: true, // route publique (interactions Discord : ni cookie ni X-Requested-With)
+    maxBody: INTERACTION_MAX_BODY,
+    preBody: (req, params, ip) => {
+      if (interactionRateLimited(ip)) return { ok: false, status: 429, code: 'rate_limited', message: `trop de requêtes (max ${INTERACTION_RL_MAX} req/min/IP)`, headers: { 'Retry-After': '60' } };
+      if (!store.data.discord.enabled) return { ok: false, status: 404, code: 'not_found', message: 'plateforme discord désactivée' };
+      if (!dcPublicKey) return { ok: false, status: 503, code: 'not_configured', message: 'DISCORD_PUBLIC_KEY non configuré — interactions indisponibles (réponse texte « oui/non » disponible)' };
+      if (!req.headers['x-signature-ed25519'] || !req.headers['x-signature-timestamp']) {
+        return { ok: false, status: 401, code: 'unauthorized', message: 'headers X-Signature-Ed25519 / X-Signature-Timestamp requis' };
+      }
+      return null;
+    },
+  });
+
+  // Slack — secret de signature (SLACK_SIGNING_SECRET) ; vérification HMAC v0 sur req.rawBody
+  const slackSigningSecret = String(process.env.SLACK_SIGNING_SECRET || '');
+  function slackVerifySignature(req) {
+    if (!slackSigningSecret) return false;
+    const ts = String((req.headers && req.headers['x-slack-request-timestamp']) || '');
+    const sig = String((req.headers && req.headers['x-slack-signature']) || '');
+    const m = /^v0=([0-9a-f]{64})$/i.exec(sig);
+    if (!m || !/^\d+$/.test(ts) || !Buffer.isBuffer(req.rawBody)) return false;
+    if (Math.abs(Date.now() / 1000 - Number(ts)) > 300) return false; // anti-rejeu ±5 min
+    const base = `v0:${ts}:${req.rawBody.toString('utf8')}`;
+    const expected = 'v0=' + crypto.createHmac('sha256', slackSigningSecret).update(base).digest('hex');
+    // comparaison en temps constant sur la chaîne complète « v0=<hex> » (67 car.) des deux côtés
+    const ha = crypto.createHash('sha256').update(expected).digest();
+    const hb = crypto.createHash('sha256').update(sig.toLowerCase()).digest();
+    return crypto.timingSafeEqual(ha, hb);
+  }
+
+  ctx.app.post('/api/gateway/slack/interactions', async (c) => {
+    const { res, req, body, ip } = c;
+    if (!slackVerifySignature(req)) {
+      auditCall(ctx, ip, 'gateway.interaction', 'slack', 'bad_signature');
+      sendJson(res, 401, { error: 'unauthorized', message: 'signature Slack invalide' });
+      return;
+    }
+    // url_verification (handshake Slack) → challenge
+    if (body && body.type === 'url_verification') {
+      sendJson(res, 200, { challenge: String(body.challenge || '') });
+      return;
+    }
+    // block_actions / interactive : actions[].action_id « appr:<id>:<decision> »
+    const action = body && (body.type === 'block_actions' || body.type === 'interactive')
+      && Array.isArray(body.actions) && body.actions[0];
+    if (action && typeof action.action_id === 'string') {
+      const m = RE_APPR_CB.exec(action.action_id);
+      if (m) {
+        const pf = platforms.slack;
+        const roomId = String((body.channel && body.channel.id) || body.channel_id || '');
+        const userId = body.user && body.user.id != null ? String(body.user.id) : undefined;
+        const [, approvalId, decision] = m;
+        if (pf.validateRoomId(roomId) && isRoomAllowed(pf, roomId)) {
+          decideApprovalFromChat(pf, roomId, userId, approvalId, decision);
+        }
+      }
+    }
+    sendJson(res, 200, { ok: true }); // Slack exige un 200 rapide
+  }, {
+    public: true,
+    maxBody: INTERACTION_MAX_BODY,
+    preBody: (req, params, ip) => {
+      if (interactionRateLimited(ip)) return { ok: false, status: 429, code: 'rate_limited', message: `trop de requêtes (max ${INTERACTION_RL_MAX} req/min/IP)`, headers: { 'Retry-After': '60' } };
+      if (!store.data.slack.enabled) return { ok: false, status: 404, code: 'not_found', message: 'plateforme slack désactivée' };
+      if (!slackSigningSecret) return { ok: false, status: 503, code: 'not_configured', message: 'SLACK_SIGNING_SECRET non configuré — interactions indisponibles (réponse texte « oui/non » disponible)' };
+      if (!req.headers['x-slack-signature'] || !req.headers['x-slack-request-timestamp']) {
+        return { ok: false, status: 401, code: 'unauthorized', message: 'headers X-Slack-Signature / X-Slack-Request-Timestamp requis' };
+      }
+      return null;
+    },
+  });
+
   // §24 — notification cross-feature : les jobs cron (champ deliver) envoient leur résultat à une room
   // S1d — gate de livraison AVANT tout sendReply (isRoomAllowed + isApproved si pairing actif +
   // userGateDenies si pertinent) : si refus → aucun envoi, audité « delivery-gate », false
@@ -1845,4 +3269,176 @@ export function register(ctx) {
   // B2 §48.2 — runtime exposé à l'export de module sendToPlatform (B3 l'importe en lecture seule)
   // S1d — deliverySend/deliveryGateDenies exposés pour le re-check du gate de livraison
   gatewayRuntime = { ctx, platforms, store, pairing, deliverySend, deliveryGateDenies };
+
+  /* ---------- P5.4 — outbox « vcw_send_message » (pont MCP → serveur) ----------
+   * Le pont MCP (process fils : ni token serveur ni tokens bot) dépose les messages à envoyer
+   * dans data/gateway-outbox.json sous verrou cross-process ; ce poller (toutes les 2 s, unref)
+   * les livre via sendToPlatform (export §48.2 — le gate de livraison S1d est re-vérifié à
+   * l'envoi : room non approuvée → AUCUN envoi, message marqué « dropped » + audité).
+   * Claim en deux phases pour ne JAMAIS tenir le verrou (sync) pendant un appel réseau :
+   *   1. sous verrou : pending → 'sending' (+ attempts + claimedAt) ;
+   *   2. hors verrou : sendToPlatform ;
+   *   3. sous verrou : 'sent' | 'dropped' (gate) | 'failed' (5 tentatives) | repasse 'pending'.
+   * F1 (verify-p5c) — réclamation anti-crash : un message resté 'sending' (crash entre 1 et 3)
+   * repasse 'pending' au boot du poller et à chaque tick si claimedAt > 60 s → jamais perdu.
+   * F8 (verify-p5c) — si l'outbox n'existe pas, le poller ne prend PAS le verrou (pas de
+   * fichier .lock créé toutes les 2 s).
+   * Audit = ids + room uniquement, JAMAIS le contenu du message. */
+  const OUTBOX_FILE = path.join(dataDir(ctx), 'gateway-outbox.json');
+  const OUTBOX_LOCK = OUTBOX_FILE + '.lock';
+  const OUTBOX_MAX_PENDING = 500;
+  const OUTBOX_KEEP_DONE = 100;
+  const OUTBOX_MAX_ATTEMPTS = 5;
+  // F1 (verify-p5c) — un claim « sending » orphelin (crash entre la phase 1 et la finalisation)
+  // est réclamé : repasse 'pending' au boot du poller, et à chaque tick s'il date de > 60 s.
+  const OUTBOX_CLAIM_STALE_MS = 60_000;
+  function loadOutbox() {
+    try {
+      const raw = JSON.parse(fs.readFileSync(OUTBOX_FILE, 'utf8'));
+      const arr = raw && Array.isArray(raw.messages) ? raw.messages : [];
+      return { messages: arr.filter((m) => m && typeof m === 'object' && typeof m.id === 'string') };
+    } catch {
+      return { messages: [] };
+    }
+  }
+  function saveOutbox(ob) {
+    try { fs.mkdirSync(path.dirname(OUTBOX_FILE), { recursive: true }); } catch { /* ignore */ }
+    const tmp = `${OUTBOX_FILE}.tmp-${randomUUID()}`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(ob, null, 2), { mode: 0o600 });
+      fs.chmodSync(tmp, 0o600);
+      fs.renameSync(tmp, OUTBOX_FILE);
+      try { fs.chmodSync(OUTBOX_FILE, 0o600); } catch { /* ignore */ }
+    } catch (e) {
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+      throw e;
+    }
+  }
+  function pruneOutbox(ob) {
+    const pending = ob.messages.filter((m) => m.status === 'pending' || m.status === 'sending');
+    const done = ob.messages.filter((m) => m.status !== 'pending' && m.status !== 'sending');
+    ob.messages = [...pending.slice(-OUTBOX_MAX_PENDING), ...done.slice(-OUTBOX_KEEP_DONE)];
+  }
+  let outboxTicking = false;
+  async function pollOutbox(atBoot = false) {
+    if (outboxTicking) return;
+    outboxTicking = true;
+    try {
+      // F8 (verify-p5c) — si l'outbox n'existe pas, ne PAS prendre le verrou cross-process :
+      // aucun fichier <outbox>.lock n'est créé toutes les 2 s pour un simple test d'existence.
+      if (!fs.existsSync(OUTBOX_FILE)) return;
+      // phase 1 (sous verrou) : réclamation des claims orphelins PUIS claim des messages pending
+      const todo = withLockSync(OUTBOX_LOCK, () => {
+        const ob = loadOutbox();
+        const picked = [];
+        let changed = false;
+        // F1 (verify-p5c) — réclamation : un message encore 'sending' est un claim resté entre
+        // la phase 1 et la finalisation (crash du process). Au boot du poller (atBoot : aucun
+        // autre poller ne tourne, le claim est forcément orphelin) et à chaque tick si le claim
+        // date de plus de OUTBOX_CLAIM_STALE_MS, il repasse 'pending' → re-livré, jamais perdu.
+        const now = Date.now();
+        for (const m of ob.messages) {
+          if (m.status !== 'sending') continue;
+          const claimedAt = Date.parse(typeof m.claimedAt === 'string' ? m.claimedAt : '');
+          if (atBoot || Number.isNaN(claimedAt) || now - claimedAt > OUTBOX_CLAIM_STALE_MS) {
+            m.status = 'pending';
+            delete m.claimedAt;
+            changed = true;
+          }
+        }
+        for (const m of ob.messages) {
+          if (m.status !== 'pending') continue;
+          if (typeof m.platform !== 'string' || typeof m.chatId !== 'string' || typeof m.text !== 'string' || !m.text.trim() || !m.text.slice(0, MAX_SEND_TEXT).trim()) {
+            m.status = 'dropped';
+            m.error = 'malformed';
+            changed = true;
+            continue;
+          }
+          m.status = 'sending';
+          m.claimedAt = new Date().toISOString(); // F1 — horodatage du claim (réclamation si bloqué)
+          m.attempts = (Number.isInteger(m.attempts) ? m.attempts : 0) + 1;
+          changed = true;
+          picked.push({ id: m.id, platform: m.platform, chatId: String(m.chatId), text: m.text.slice(0, MAX_SEND_TEXT) });
+        }
+        if (changed) { pruneOutbox(ob); saveOutbox(ob); }
+        return picked;
+      });
+      // phase 2 (hors verrou) : livraison via sendToPlatform (gate S1d re-vérifié à l'intérieur)
+      for (const m of todo) {
+        const pf = platforms[m.platform];
+        if (!pf) {
+          withLockSync(OUTBOX_LOCK, () => {
+            const ob = loadOutbox();
+            const e = ob.messages.find((x) => x.id === m.id);
+            if (e && e.status === 'sending') { e.status = 'dropped'; e.error = 'platform-inconnue'; delete e.claimedAt; pruneOutbox(ob); saveOutbox(ob); }
+          });
+          auditCall(ctx, m.platform, 'gateway.outbox.dropped', `${m.platform}:${m.chatId}`, `id:${m.id} platform-inconnue`); // jamais de contenu
+          continue;
+        }
+        let ok = false;
+        try {
+          ok = await sendToPlatform(ctx, m.platform, m.chatId, m.text, { outboxId: m.id });
+        } catch { ok = false; }
+        withLockSync(OUTBOX_LOCK, () => {
+          const ob = loadOutbox();
+          const e = ob.messages.find((x) => x.id === m.id);
+          if (!e || e.status !== 'sending') return; // déjà finalisé entre-temps (ou réclamé, F1)
+          if (ok) {
+            e.status = 'sent';
+          } else {
+            const why = deliveryGateDenies(pf, m.chatId, undefined);
+            if (why) { e.status = 'dropped'; e.error = 'delivery-gate:' + why; }
+            else if ((Number.isInteger(e.attempts) ? e.attempts : 0) >= OUTBOX_MAX_ATTEMPTS) { e.status = 'failed'; e.error = 'send-failed'; }
+            else { e.status = 'pending'; } // retenté au prochain tick
+          }
+          delete e.claimedAt; // F1 — claim finalisé : plus d'horodatage de claim
+          pruneOutbox(ob);
+          saveOutbox(ob);
+        });
+        auditCall(ctx, pf.key, ok ? 'gateway.outbox.sent' : 'gateway.outbox.not-sent', `${pf.key}:${m.chatId}`, `id:${m.id}`); // jamais de contenu
+      }
+    } catch (e) {
+      try { logger.warn(`gateway outbox: poll échoué: ${String((e && e.message) || e).slice(0, 120)}`); } catch { /* ignore */ }
+    } finally {
+      outboxTicking = false;
+    }
+  }
+  const outboxTimer = setInterval(() => { pollOutbox().catch(() => {}); }, 2000);
+  if (typeof outboxTimer.unref === 'function') outboxTimer.unref();
+  pollOutbox(true).catch(() => {}); // traitement immédiat au boot (atBoot=true : réclamation F1 de TOUT claim 'sending' orphelin, messages déposés serveur arrêté)
+
+  // p3c — contrat inter-agents (restore de backup, agent p3c-backup) : recharge EN MÉMOIRE
+  // store.data depuis data/gateway.json et pairing.data depuis data/pairing.json, SANS persist()
+  // (le disque reste maître : aucune réécriture). Mutations IN PLACE pour que toutes les
+  // closures (gate, pollers, gatewayRuntime) voient immédiatement le nouvel état.
+  // Note : pairing.reload() (createPairingStore) réassigne sa variable closure sans mettre à jour
+  // la propriété `data` — on recharge donc ici via normalizePairingState + mutation in place.
+  // p3d (relecteur verify-p3c finding 1) — FUSION au lieu d'écraser : store.reload() fusionne
+  // les curseurs (max mémoire/disque, globaux et par salon) et waSeen.mergeFromDisk() fusionne
+  // data/gateway-seen.json par UNION (aucune clé supprimée) : un restore d'un backup ANCIEN ne fait
+  // régresser AUCUN curseur ni aucun id vu → les prochains polls/webhooks ne re-déclenchent AUCUN
+  // run. JAMAIS de persist() ici (ni store, ni seen, ni pairing).
+  // p3d (finding 2) — le reload de pairing.json est STRICT comme le parse gateway (parseFile) :
+  // un JSON racine qui n'est pas un objet non-tableau (42, [], "x", null) ne vide PAS l'état
+  // mémoire (normalizePairingState retournerait l'état par défaut, approbations effacées).
+  ctx.gatewayReloadFromDisk = () => {
+    const gwOk = store.reload();
+    const seenOk = waSeen.mergeFromDisk();
+    let pairingOk = false;
+    try {
+      const raw = JSON.parse(fs.readFileSync(pairing.file, 'utf8'));
+      // p3d — strict : racine non objet non tableau → on conserve l'état mémoire courant
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new Error('pairing.json: racine non objet (reload strict, état mémoire conservé)');
+      }
+      const fresh = normalizePairingState(raw);
+      for (const k of Object.keys(pairing.data)) delete pairing.data[k];
+      Object.assign(pairing.data, fresh);
+      pairingOk = true;
+    } catch {
+      // pairing.json absent/illisible/non-objet : l'état courant est conservé (fail-closed doux)
+    }
+    logger.info(`gateway: reload depuis le disque (sans persist) — gateway.json ${gwOk ? 'rechargé (curseurs fusionnés max mémoire/disque)' : 'inchangé (illisible/absent)'}, gateway-seen.json ${seenOk ? 'fusionné (union mémoire ∪ disque)' : 'inchangé (illisible/absent)'}, pairing.json ${pairingOk ? 'rechargé' : 'inchangé (illisible/absent/non-objet)'}`);
+    return { gateway: gwOk, pairing: pairingOk };
+  };
 }

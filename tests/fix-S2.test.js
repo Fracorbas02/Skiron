@@ -34,6 +34,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { openStateDb } from '../src/core/db.js'; // P2.6 — state.db = source unique : on lit la persistance via la db
+import { createStore } from '../src/core/store.js'; // P2.6 — store adossé à state.db (getEntries)
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // Token ALÉATOIRE par process de test (32 hex) : la sonde d'ownership /api/meta (Bearer) ne
@@ -329,6 +331,18 @@ function makeRunner(port, api2, logFile, { workdir, expectedDefaultPolicy = 'sma
     const deadline = Date.now() + 45000; // timeout généreux (charge) : le run ACP doit se terminer
     let session = null;
     for (;;) {
+      // P5.6 — le serveur booté installe le registre d'approbations : une demande de
+      // permission part en attente interactive (SSE 'permission-request' + GET approvals).
+      // On décide 'cancelled' via la route POST /approvals/:id (web authentifié = approbateur),
+      // exactement comme le ferait l'UI. Les scénarios auto-approve + option cohérente
+      // restent sur le chemin F2 (selected immédiat, aucune demande enregistrée).
+      const l = await api2('GET', `/api/sessions/${sid}/approvals`);
+      if (l.status === 200) {
+        for (const a of (l.json && l.json.approvals) || []) {
+          const d = await api2('POST', `/api/sessions/${sid}/approvals/${a.id}`, { decision: 'cancelled' });
+          assert.ok(d.status === 200 || d.status === 409, `décision acceptée (200) ou déjà décidée (409) : ${d.status} ${d.text}`);
+        }
+      }
       const r = await api2('GET', `/api/sessions/${sid}`);
       assert.equal(r.status, 200, r.text);
       session = r.json.session;
@@ -355,11 +369,25 @@ function deniedEntries(session) {
   return (session.entries || []).filter((e) => e && e.type === 'effect' && e.detail && e.detail.kind === 'permission_denied');
 }
 
+// P2.6 — la persistance des sessions/entrées est dans data/state.db (SQLite WAL, source
+// unique) : on lit les entrées persistées en ouvrant state.db du data dir de test via
+// src/core/db.js + un store adossé à cette db. JAMAIS readFileSync(sessions.json),
+// qui n'est plus écrit depuis P2.5. (Connexion concurrente au serveur : WAL + busy_timeout.)
+function readDbEntries(dir, sid) {
+  const db = openStateDb(dir);
+  try {
+    const st = createStore(dir, { db });
+    return st.getEntries(sid);
+  } finally {
+    try { db.close(); } catch { /* ignore */ }
+  }
+}
+
 /* ---------- tests ---------- */
 
 test('F2 — smart-approve (défaut) : request_permission → cancelled + entrée permission_denied persistée et diffusée en SSE', async () => {
   const text = 'msg-f2-smart-approve';
-  const { session, permReply, sseText } = await runSession('smart-approve', text);
+  const { sid, session, permReply, sseText } = await runSession('smart-approve', text);
 
   // 1. le pont répond « cancelled » à la demande de permission
   assert.deepEqual(permReply, { outcome: { outcome: 'cancelled' } });
@@ -371,9 +399,13 @@ test('F2 — smart-approve (défaut) : request_permission → cancelled + entré
   assert.ok(/rm -rf/.test(denied[0].detail.message || ''), 'le message rappelle l\'outil refusé');
   assert.equal(denied[0].state.status, 'error');
 
-  // 3. persistée sur disque (sessions.json du data dir de test)
-  const onDisk = fs.readFileSync(path.join(dataDir, 'sessions.json'), 'utf8');
-  assert.ok(onDisk.includes('permission_denied'), 'permission_denied persisté dans sessions.json');
+  // 3. persistée en base (state.db du data dir de test, source unique depuis P2.5/P2.6)
+  assert.ok(!fs.existsSync(path.join(dataDir, 'sessions.json')), 'aucun sessions.json écrit (state.db = source unique)');
+  const dbEntries = readDbEntries(dataDir, sid);
+  assert.ok(
+    dbEntries.some((e) => e && e.type === 'effect' && e.detail && e.detail.kind === 'permission_denied'),
+    'permission_denied persisté dans state.db'
+  );
 
   // 4. diffusée en SSE (visible dans l'UI)
   assert.ok(sseText.includes('permission_denied'), 'permission_denied présent dans le flux SSE');
@@ -444,7 +476,7 @@ test('F2b — auto-approve + allow_once avec optionId valide → selected AVEC o
 
 test('F2b — plusieurs request_permission dans le même run (sans toolCall ×2, toolCallId répété ×2, toolCallId non-string ×1) → 5 entrées permission_denied DISTINCTES, ids uniques, aucun écrasement', async () => {
   const text = 'msg-f2b-multi scenario:multi';
-  const { session, permReplies, runId, sseText } = await runSession(undefined, text); // smart-approve (défaut)
+  const { sid, session, permReplies, runId, sseText } = await runSession(undefined, text); // smart-approve (défaut)
   assert.equal(permReplies.length, 5, 'les 5 demandes de permission ont reçu une réponse');
   assertAllCancelled(permReplies);
   const denied = deniedEntries(session);
@@ -454,9 +486,10 @@ test('F2b — plusieurs request_permission dans le même run (sans toolCall ×2,
   for (const id of ids) {
     assert.ok(id.startsWith('acp-perm-' + runId + '-'), 'id = « acp-perm-<runId>-<compteur> » (+ toolCallId nettoyé si string) : ' + id);
   }
-  // persistées sur disque avec des ids distincts
-  const onDisk = fs.readFileSync(path.join(dataDir, 'sessions.json'), 'utf8');
-  for (const id of ids) assert.ok(onDisk.includes(id), 'id persisté sur disque : ' + id);
+  // persistées en base (state.db) avec des ids distincts
+  const dbEntries = readDbEntries(dataDir, sid);
+  const dbIds = new Set(dbEntries.map((e) => e && e.id));
+  for (const id of ids) assert.ok(dbIds.has(id), 'id persisté dans state.db : ' + id);
   // chaque refus diffusé en SSE
   const sseCount = (sseText.match(/permission_denied/g) || []).length;
   assert.ok(sseCount >= denied.length, 'chaque entrée permission_denied présente dans le flux SSE');
@@ -520,16 +553,16 @@ test('F2c (S2c) — auto-approve : kind contradictoire ou optionId incohérent �
   const scenarios = ['kind-always', 'kind-reject', 'id-always', 'yes-kind'];
   for (const sc of scenarios) {
     const text = `msg-f2c-${sc} scenario:${sc}`;
-    const { session, permReplies, sseText } = await runSession('auto-approve', text);
+    const { sid, session, permReplies, sseText } = await runSession('auto-approve', text);
     assertAllCancelled(permReplies); // chaque réponse est exactement {outcome:{outcome:'cancelled'}} — aucun optionId
     const denied = deniedEntries(session);
     assert.equal(denied.length, 1, `une entrée permission_denied persistée (scénario ${sc})`);
     assert.equal(denied[0].detail.policy, 'auto-approve', `policy rappelée dans l'entrée (scénario ${sc})`);
     assert.ok(typeof denied[0].id === 'string' && denied[0].id.startsWith('acp-perm-'), `id d'entrée valide (scénario ${sc})`);
     assert.ok(sseText.includes('permission_denied'), `refus diffusé en SSE (scénario ${sc})`);
-    // persistance sur disque
-    const onDisk = fs.readFileSync(path.join(dataDir, 'sessions.json'), 'utf8');
-    assert.ok(onDisk.includes(denied[0].id), `entrée persistée sur disque (scénario ${sc})`);
+    // persistance en base (state.db)
+    const dbEntries = readDbEntries(dataDir, sid);
+    assert.ok(dbEntries.some((e) => e && e.id === denied[0].id), `entrée persistée dans state.db (scénario ${sc})`);
   }
 });
 

@@ -12,14 +12,29 @@
  *                                                        // approvalPolicy:null (sauf surcharge job)
  *     deliver: { platform, roomId } | null,     // addendum v8 §24 — livraison gateway historique
  *     delivery: { type:'session', sessionId? } | { type:'gateway', platform, chatId, label? },  // v9 §48.3 (défaut session)
+ *     freshSession: bool (défaut true),   // F16/B13 — true : chaque exécution dans une NOUVELLE session
+ *                                          // dédiée (cronJobId), l'ancienne archivée (flag archived) ;
+ *                                          // false : session dédiée réutilisée (--resume, historique)
+ *     timezone: string|null (IANA),        // F16/B13 — fuseau du job, évalué via Intl.DateTimeFormat ;
+ *                                          // null = heure locale du serveur (défaut, rétrocompatible)
+ *     maxPrice: number|null,               // P5.5 — budget du job ($, >= 0 ; 0/null = pas de budget de
+ *                                          // job) : passé au pont au lancement (opts.maxPrice) et
+ *                                          // SURCHARGE le budget de la source « cron » (platformBudgets)
+ *                                          // puis le global (v9.budgets) — résolu via resolveRunBudget ;
+ *     maxTokens: number|null,              // P5.5 — idem en tokens (opts.maxTokens)
  *     enabled: bool,
  *     createdAt, updatedAt, nextRunAt: ms|null,
  *     lastRunAt: iso|null, lastRunId, lastStatus: 'running'|'error'|null, lastError, runCount,
  *     history: [{ ts, runId, status }]         // v8 §28 — 50 derniers runs
  *   }
- * Historique d'exécutions (v9 §48.3) : data/cron-executions.json (0600, atomique), ring buffer 500 :
- *   { executions:[{ id, jobId, sessionId, runId, manual, startedAt, endedAt, durationMs, status, error? }] }
- *   — jamais de contenu de message.
+ * Historique d'exécutions (v9 §48.3 + P5.2) : table cron_executions de state.db (source unique,
+ * migration v5 de src/core/db.js : l'ancien data/cron-executions.json est importé puis renommé
+ * .migrated-<ts>) — une ligne par exécution, ring buffer plafonné à EXECUTIONS_MAX (500) :
+ *   { id (= runId, PK), jobId, sessionId, runId, manual, startedAt, endedAt, durationMs, status, error? }
+ *   — jamais de contenu de message (result_summary ne contient que des flags, ex. {"manual":true}).
+ *   status NULL tant que l'exécution n'est pas finalisée ; claimed_by = "pid:bootISO" du process
+ *   qui a posé l'insert — au boot, toute exécution encore NULL dont le process claim n'existe plus
+ *   (kill(pid,0) → ESRCH, vérifié contre /proc/<pid>/stat champ 22) → status 'interrupted'.
  *
  * Routes (kit mcp.js : auth + CSRF + audit) :
  *   GET    /api/cron            → { jobs:[…] }
@@ -34,7 +49,8 @@
  *   GET    /api/cron/:id/executions?limit=50 → { executions:[…] }  (v9 §48.3, récentes d'abord, limit 1..500)
  *
  * Scheduler : tick toutes les 10 s (timer unref), exécute les jobs enabled dont nextRunAt <= now.
- * Persistance : data/cron.json + data/cron-executions.json (0600, écriture atomique tmp + rename).
+ * Persistance : data/cron.json (0600, écriture atomique tmp + rename) pour les jobs ;
+ * P5.2 : les exécutions vivent dans la table cron_executions de state.db (plus de cron-executions.json).
  * Livraison gateway v9 : sendToPlatform importé de ./gateway.js (contrat §48.2, fourni par B2) — tant que
  * l'export n'existe pas, repli sur ctx.gatewaySend exposé par gateway.js (§24).
  * S1d — les DEUX chemins sont gatés côté gateway.js : avant tout sendReply, le gate est re-vérifié
@@ -43,8 +59,39 @@
  * plateforme désactivée → livraison quand même REFUSÉE. Si refus → AUCUN envoi, audité
  * « gateway.message.dropped / delivery-gate ».
  *
+ * Correctif F9 (audit §5, B6) : la livraison ne renvoie que la dernière réponse assistant DU RUN qui
+ * vient de finir (runSeqBefore = nombre d'entrées de la session avant le run, posé au lancement ;
+ * les entrées du run portent le run_id en base) — jamais la réponse d'un run précédent ; aucun
+ * texte dans le run → message neutre « run terminé sans réponse ».
+ * B6 strict (résidu) : la livraison (delivery gateway + deliver historique + extraction du contenu)
+ * n'a lieu QUE si une exécution pendante de CETTE session vient d'être finalisée (execRunId non
+ * null) — runId = execRunId sans fallback. Sans exécution pendante (ex. run lancé hors cron sur
+ * une session liée via delivery.sessionId/sessionId) : history/status finalisés, AUCUNE livraison
+ * (sinon le fallback sur job.lastRunId livrerait une 2ᵉ fois la réponse d'un run précédent).
+ *
+ * Correctif F16 (audit B13) :
+ *  - freshSession (défaut true) : chaque exécution tourne dans une NOUVELLE session liée au job
+ *    (cronJobId), l'ancienne session dédiée est archivée (flag archived + archivedAt, entrées
+ *    conservées) — plus de --resume réutilisé à l'infini sur la même session dédiée ;
+ *  - le hook de fin de run est aussi enregistré sur le pont Mistral (ctx.mistral.onRunFinished) :
+ *    un job sur session kind=mistral est finalisé (lastStatus done, exécution done) au lieu de
+ *    rester bloqué à 'running' ;
+ *  - timezone par job (IANA, validé via Intl.DateTimeFormat) : le parseur cron (core/cron.js)
+ *    évalue l'expression dans ce fuseau (gestion DST incluse).
+ *
  * Sécurité : prompt jamais loggué (audit = id + nom du job uniquement) ; ids validés RE_ID ;
  * workdir validé contre allowedDirs (realpath + préfixe) ; tailles plafonnées. Zéro dépendance.
+ *
+ * P5.3 (vague 5a) :
+ *  - le store data/cron.json est partagé avec le PONT MCP (outils vcw_cron_create/update/pause/
+ *    remove de src/mcp-tools-server.js, process séparé) : chaque lecture-modification-écriture
+ *    passe par le verrou cross-process <cron.json>.lock (withLockSync, core/lock.js) et le
+ *    fichier est rechargé quand son mtime change (reloadIfChanged) — un job créé depuis le chat
+ *    est visible au prochain tick et au prochain GET /api/cron ;
+ *  - schedule kind 'once' (job ponctuel, ex. « dans 30 min » parsé par core/cron.js) : le job est
+ *    consommé après son exécution (enabled=false) ou au boot si l'échéance est passée ;
+ *  - marqueur [SILENT] dans la réponse du run → AUCUNE livraison (audité « silent »), sinon le
+ *    marqueur est retiré du texte livré.
  */
 
 import fs from 'node:fs';
@@ -55,16 +102,17 @@ import {
   parseSchedule,
   nextRunFor,
   validateDelivery,
+  validateTimezone, // F16/B13 — fuseau IANA par job
   createExecution,
   finalizeExecution,
-  pushExecution,
-  filterExecutionsByJob,
-  sanitizeExecutions,
   EXECUTION_STATUSES,
   EXECUTIONS_MAX,
 } from '../core/cron.js';
-import { entryText, entryRole } from '../core/search.js';
-// §48.2 (bloc B2) — gateway.js fournit `export async function sendToPlatform(ctx, platform, chatId, text, opts = {})`.
+import { saveSessionMeta } from '../core/store.js'; // F16/B13 — archivage meta-only des anciennes sessions dédiées
+import { withLockSync } from '../core/lock.js'; // P5.3 — verrou cross-process sur data/cron.json (écrit aussi par le pont MCP : outils vcw_cron_*)
+import { sanitizeBudget, V9_BUDGET_MAX_PRICE_MAX, V9_BUDGET_MAX_TOKENS_MAX } from '../core/runopts.js'; // P5.5 — budgets par job (maxPrice/maxTokens) ; aucun cycle (runopts n'atteint pas features/cron.js)
+// §48.2 (bloc B2) — gateway.js fournit `export async function sendToPlatform(ctx, platform, chatId, text, opts = {})`
+// et, pour F9 (B6), `export function lastRunAssistantText(ctx, store, sessionId, runId, afterSeq)`.
 // Import en namespace (et non nommé) pour tolérer l'absence provisoire de l'export : un import nommé
 // casserait le chargement du module tant que B2 n'est pas posé. Résolution à l'exécution, avec repli
 // sur ctx.gatewaySend (§24) exposé par gateway.js au boot. Lecture seule : on ne modifie PAS gateway.js.
@@ -99,7 +147,12 @@ const MAX_JOBS = 200;
 
 function createCronStore(ctx) {
   const file = path.join(dataDir(ctx), 'cron.json');
+  // P5.3 — le pont MCP (process séparé, outils vcw_cron_*) écrit data/cron.json AUSSI : chaque
+  // lecture-modification-écriture passe par le verrou cross-process <cron.json>.lock, et on
+  // recharge le fichier quand son mtime a changé (job créé/modifié par le pont entre deux ticks).
+  const lockFile = file + '.lock';
   let jobs = [];
+  let lastMtimeMs = -1;
 
   function load() {
     try {
@@ -109,14 +162,39 @@ function createCronStore(ctx) {
       // v9 §48.3 — rétrocompatibilité : les jobs persistés avant B3 n'ont pas de champ delivery
       for (const j of jobs) {
         if (!j.delivery || typeof j.delivery !== 'object') j.delivery = { type: 'session', sessionId: null };
+        // F16/B13 — defaults rétrocompatibles : freshSession=true (session neuve par run),
+        // timezone=null (heure locale du serveur, comme avant)
+        if (j.freshSession === undefined) j.freshSession = true;
+        if (j.timezone === undefined || j.timezone === '') j.timezone = null;
+        else {
+          try { j.timezone = validateTimezone(j.timezone); } catch { j.timezone = null; } // fichier édité à la main
+        }
+        // P5.5 — budgets du job (maxPrice/maxTokens) : rétrocompat (champs absents → null) +
+        // validation (fichier édité à la main : valeur invalide → null, jamais de valeur
+        // dangereuse passée au pont)
+        const jb = sanitizeBudget({ maxPrice: j.maxPrice, maxTokens: j.maxTokens });
+        j.maxPrice = jb && jb.maxPrice !== undefined ? jb.maxPrice : null;
+        j.maxTokens = jb && jb.maxTokens !== undefined ? jb.maxTokens : null;
         // H8 — schedule illisible (fichier édité à la main) : le job est désactivé + flagué en
         // mémoire (le tick l'ignore alors) au lieu de bloquer tous les jobs suivants dans la boucle
         try { parseSchedule(j.schedule); } catch { j.enabled = false; j.__invalidSchedule = true; }
       }
       try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
+      try { lastMtimeMs = fs.statSync(file).mtimeMs; } catch { /* ignore */ }
     } catch {
       jobs = [];
+      lastMtimeMs = -1;
     }
+  }
+
+  // Recharge le fichier si un autre process (pont MCP vcw_cron_*) l'a modifié depuis notre lecture.
+  // Fichier absent → on garde l'état courant (ne PAS vider : le fichier peut être en cours de
+  // remplacement atomique tmp+rename côté pont).
+  function reloadIfChanged() {
+    try {
+      const st = fs.statSync(file);
+      if (st.mtimeMs !== lastMtimeMs) load();
+    } catch { /* fichier absent : rien à recharger */ }
   }
 
   function persist() {
@@ -127,6 +205,7 @@ function createCronStore(ctx) {
       fs.chmodSync(tmp, 0o600);
       fs.renameSync(tmp, file);
       try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
+      try { lastMtimeMs = fs.statSync(file).mtimeMs; } catch { /* ignore */ }
     } catch (e) {
       try { fs.unlinkSync(tmp); } catch { /* ignore */ }
       throw new HttpError(500, 'internal', `persistance cron.json impossible: ${String(e.message).slice(0, 120)}`);
@@ -137,68 +216,195 @@ function createCronStore(ctx) {
 
   return {
     file,
-    list: () => jobs,
-    get: (id) => jobs.find((j) => j && j.id === id) || null,
+    lockFile,
+    list: () => withLockSync(lockFile, () => { reloadIfChanged(); return jobs; }),
+    get: (id) => withLockSync(lockFile, () => { reloadIfChanged(); return jobs.find((j) => j && j.id === id) || null; }),
     save(job) {
-      const i = jobs.findIndex((j) => j && j.id === job.id);
-      if (i >= 0) jobs[i] = job;
-      else jobs.push(job);
-      persist();
-      return job;
+      return withLockSync(lockFile, () => {
+        reloadIfChanged(); // ne jamais écraser un job écrit par le pont entre-temps
+        const i = jobs.findIndex((j) => j && j.id === job.id);
+        if (i >= 0) jobs[i] = job;
+        else jobs.push(job);
+        persist();
+        return job;
+      });
     },
     remove(id) {
-      const i = jobs.findIndex((j) => j && j.id === id);
-      if (i < 0) return false;
-      jobs.splice(i, 1);
-      persist();
-      return true;
+      return withLockSync(lockFile, () => {
+        reloadIfChanged();
+        const i = jobs.findIndex((j) => j && j.id === id);
+        if (i < 0) return false;
+        jobs.splice(i, 1);
+        persist();
+        return true;
+      });
     },
-    persistAll: persist,
+    persistAll: () => withLockSync(lockFile, () => { reloadIfChanged(); persist(); }),
   };
 }
 
-/* ============ v9 §48.3 — Historique d'exécutions : data/cron-executions.json (0600, atomique) ============ */
+/* ============ P5.2 — Historique d'exécutions : table cron_executions de state.db (source unique) ============ */
 
-function createExecutionsStore(ctx) {
-  const file = path.join(dataDir(ctx), 'cron-executions.json');
-  let executions = [];
+// bootTimeISO du process courant : Date.now() - process.uptime() (documenté : base uptime, mono-host
+// — claimed_by ne contient PAS de host ; la vérification au boot passe par kill(pid,0) puis
+// /proc/<pid>/stat champ 22 pour rejeter une réutilisation de pid).
+export function bootTimeIso() {
+  return new Date(Date.now() - Math.round(process.uptime() * 1000)).toISOString();
+}
 
-  function load() {
-    try {
-      const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-      executions = sanitizeExecutions(raw); // assainissement défensif (forme aplatie au besoin)
-      try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
-    } catch {
-      executions = [];
+// Parse claimed_by = "pid:bootISO" → { pid, bootMs } ou null si illisible.
+function parseClaimedBy(claimed) {
+  if (typeof claimed !== 'string') return null;
+  const m = claimed.match(/^(\d{1,10}):(\S+)$/);
+  if (!m) return null;
+  const pid = Number(m[1]);
+  const bootMs = Date.parse(m[2]);
+  if (!Number.isInteger(pid) || pid <= 0 || !Number.isFinite(bootMs)) return null;
+  return { pid, bootMs };
+}
+
+// Champ 22 de /proc/<pid>/stat (starttime, ticks depuis le boot système, USER_HZ=100) → epoch ms
+// du démarrage du process, via le btime de /proc/stat. null si /proc illisible (non-Linux).
+function procStartMs(pid) {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    // champ 2 (comm) entre parenthèses, peut contenir espaces/')' → on se cale après la DERNIÈRE ')'
+    const rest = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/);
+    const ticks = Number(rest[19]); // rest[0] = champ 3 (state) → champ 22 = rest[19]
+    const b = /btime (\d+)/.exec(fs.readFileSync('/proc/stat', 'utf8'));
+    if (!Number.isFinite(ticks) || !b) return null;
+    return (Number(b[1]) + ticks / 100) * 1000;
+  } catch {
+    return null;
+  }
+}
+
+// Le process claim existe-t-il encore (même host — déploiement mono-host) ?
+//   - claimed_by illisible/NULL (ex. ligne migrée d'avant la v5, sans claim) → false (mort) ;
+//   - kill(pid,0) → ESRCH : n'existe plus → false ; EPERM → existe (autre user) → vivant ;
+//   - si /proc lisible : le starttime du pid doit correspondre au bootISO claim (tolérance 5 s),
+//     sinon le pid a été réutilisé par un autre process → false.
+// Exporté pour les tests (tests/fix-p5b.test.js).
+export function processClaimAlive(claimed) {
+  const c = parseClaimedBy(claimed);
+  if (!c) return false;
+  try {
+    process.kill(c.pid, 0);
+  } catch (e) {
+    if (e && e.code === 'ESRCH') return false; // n'existe plus
+    // EPERM → le process existe mais appartient à un autre user → vivant
+  }
+  const startMs = procStartMs(c.pid);
+  if (startMs != null) return Math.abs(startMs - c.bootMs) <= 5000;
+  return true; // /proc illisible (hors Linux) → kill(pid,0) seul fait foi
+}
+
+// Store des exécutions backed by state.db (handle openStateDb, même pattern que pendingDb de
+// features/memory.js : ctx.store.db). La table est la source unique : plus d'écriture de
+// cron-executions.json (le legacy est importé par la migration v5 de db.js, renommé .migrated-<ts>).
+//   insert(exec)    — à la création de l'exécution : status NULL (running), claimed_by posé ;
+//   finalize(exec)  — à la finalisation : UPSERT (status final, endedAt, durationMs, error) ;
+//   list()          — toutes les exécutions, récentes d'abord (SELECT ordonné) ;
+//   byJob(jobId, n) — exécutions d'un job, récentes d'abord, limité à n ;
+//   markInterruptedAtBoot() — au boot : status NULL + claim mort → 'interrupted', ended_at=now.
+function createExecutionsStore(ctx, claimedBy) {
+  const db = ctx && ctx.store && ctx.store.db;
+  if (!db || typeof db.prepare !== 'function') {
+    // fail-closed : sans state.db il n'y a plus de persistance des exécutions (la table est la
+    // source unique depuis P5.2) — jamais de repli sur un JSON
+    throw new Error('cron: state.db indisponible (ctx.store.db) — persistance des exécutions cron requise (migration v5, P5.2)');
+  }
+  const COLS = 'id, job_id, session_id, status, result_summary, error, started_at, ended_at, duration_ms, claimed_by';
+  const INSERT_SQL = `INSERT INTO cron_executions (${COLS})
+    VALUES (?,?,?,?,?,?,?,?,?,?)`;
+  // upsert : si l'insert de création a échoué (ex. base verrouillée), la finalisation recrée la ligne
+  const FINALIZE_SQL = `INSERT INTO cron_executions (${COLS})
+    VALUES (?,?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(id) DO UPDATE SET
+      job_id=excluded.job_id, session_id=excluded.session_id, status=excluded.status,
+      result_summary=excluded.result_summary, error=excluded.error, started_at=excluded.started_at,
+      ended_at=excluded.ended_at, duration_ms=excluded.duration_ms, claimed_by=excluded.claimed_by`;
+  // ring buffer : conserve les EXECUTIONS_MAX plus récentes (jamais de contenu de message)
+  const PRUNE_SQL = `DELETE FROM cron_executions WHERE rowid NOT IN
+    (SELECT rowid FROM cron_executions ORDER BY started_at DESC, rowid DESC LIMIT ?)`;
+  const SELECT_ALL = `SELECT ${COLS} FROM cron_executions ORDER BY started_at DESC, rowid DESC`;
+  const SELECT_BY_JOB = `SELECT ${COLS} FROM cron_executions WHERE job_id = ? ORDER BY started_at DESC, rowid DESC LIMIT ?`;
+  const SELECT_RUNNING = `SELECT id, claimed_by FROM cron_executions WHERE status IS NULL`;
+  const INTERRUPT_SQL = `UPDATE cron_executions SET status='interrupted', ended_at=? WHERE id=? AND status IS NULL`;
+
+  // ligne → forme JSON historique (shape v9 §48.3 ; id = runId = PK ; status NULL → 'running')
+  function rowToExecution(r) {
+    let manual = false;
+    if (r.result_summary != null) {
+      try {
+        const s = JSON.parse(r.result_summary);
+        if (s && typeof s === 'object') manual = Boolean(s.manual);
+      } catch { /* result_summary illisible → manual=false */ }
     }
+    const out = {
+      id: r.id,
+      runId: r.id, // P5.2 — id de la table = runId
+      jobId: r.job_id,
+      sessionId: r.session_id,
+      manual,
+      startedAt: r.started_at,
+      endedAt: r.ended_at,
+      durationMs: r.duration_ms,
+      status: r.status === null || r.status === undefined ? 'running' : r.status,
+      claimedBy: r.claimed_by,
+    };
+    if (r.error != null) out.error = r.error; // jamais de contenu de message (tronqué à la source)
+    return out;
   }
 
-  function persist() {
-    try { fs.mkdirSync(path.dirname(file), { recursive: true }); } catch { /* ignore */ }
-    const tmp = `${file}.tmp-${randomUUID()}`;
-    try {
-      fs.writeFileSync(tmp, JSON.stringify({ executions }, null, 2), { mode: 0o600 });
-      fs.chmodSync(tmp, 0o600);
-      fs.renameSync(tmp, file);
-      try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
-    } catch (e) {
-      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
-      throw new HttpError(500, 'internal', `persistance cron-executions.json impossible: ${String(e.message).slice(0, 120)}`);
-    }
+  function execRow(exec, status, extra = {}) {
+    return [
+      String(exec.id), // = runId (PK)
+      exec.jobId != null ? String(exec.jobId) : null,
+      exec.sessionId != null ? String(exec.sessionId) : null,
+      status,
+      exec.manual ? JSON.stringify({ manual: true }) : null, // result_summary : flags uniquement
+      exec.error != null ? String(exec.error) : null,
+      exec.startedAt != null ? String(exec.startedAt) : new Date().toISOString(),
+      exec.endedAt != null ? String(exec.endedAt) : null,
+      exec.durationMs != null && Number.isFinite(exec.durationMs) ? Math.max(0, Math.round(exec.durationMs)) : null,
+      exec.claimedBy != null ? String(exec.claimedBy) : (extra.claimedBy || null),
+    ];
   }
-
-  load();
 
   return {
-    file,
-    list: () => executions,
-    // ring buffer : conserve les EXECUTIONS_MAX dernières exécutions (jamais de contenu de message)
-    push(exec) {
-      executions = pushExecution(executions, exec, EXECUTIONS_MAX);
-      persist();
+    db,
+    // insert à la création : status NULL (running), claimed_by = pid:bootISO du process courant
+    insert(exec) {
+      db.prepare(INSERT_SQL).run(...execRow(exec, null, { claimedBy }));
+      db.prepare(PRUNE_SQL).run(EXECUTIONS_MAX); // ring buffer 500
       return exec;
     },
-    byJob: (jobId, limit) => filterExecutionsByJob(executions, jobId, limit),
+    // update à la finalisation (upsert : recrée la ligne si l'insert de création a échoué)
+    finalize(exec) {
+      db.prepare(FINALIZE_SQL).run(...execRow(exec, exec.status, { claimedBy }));
+      return exec;
+    },
+    list: () => db.prepare(SELECT_ALL).all().map(rowToExecution),
+    byJob: (jobId, limit) => {
+      const n = Number.isInteger(limit) && limit > 0 ? limit : 50;
+      return db.prepare(SELECT_BY_JOB).all(String(jobId), n).map(rowToExecution);
+    },
+    // au boot : toute exécution non finalisée (status NULL) dont le process claim n'existe plus
+    // → status 'interrupted', ended_at = now. Process encore vivant → on laisse tel quel.
+    markInterruptedAtBoot() {
+      const rows = db.prepare(SELECT_RUNNING).all();
+      if (!rows.length) return 0;
+      const nowIso = new Date().toISOString();
+      const upd = db.prepare(INTERRUPT_SQL);
+      let n = 0;
+      for (const r of rows) {
+        if (processClaimAlive(r.claimed_by)) continue; // claim vivant (autre process) → laisser
+        upd.run(nowIso, r.id);
+        n++;
+      }
+      return n;
+    },
   };
 }
 
@@ -257,24 +463,33 @@ function resolveJobWorkdir(ctx, job) {
   return homeDir;
 }
 
-// Session de livraison du job : session liée si elle existe, sinon session dédiée « cron: <name> »
-// (recherchée par cronJobId, créée au besoin avec le même shape que POST /api/sessions).
-// v9 §48.3 : delivery {type:'session', sessionId?} prioritaire sur job.sessionId (rétrocompatible).
-// F3 (audit §1 S3 / §5 F3) : la session dédiée est créée avec source:'cron' et approvalPolicy:null
-// (sauf surcharge explicite du job) → platformApprovals.cron / platformToolsets.cron s'appliquent au
-// run via resolveRunOptions (ils ne s'appliquaient jamais quand la source était 'web').
-function ensureSession(ctx, job) {
-  const linkedId =
-    job.delivery && job.delivery.type === 'session' && job.delivery.sessionId
-      ? job.delivery.sessionId
-      : job.sessionId;
-  if (linkedId) {
-    const s = ctx.store.getSession(linkedId);
-    if (s) return s;
-    // session liée supprimée entre-temps → on retombe sur la session dédiée
+// Session liée explicite du job (delivery prioritaire sur le champ historique sessionId).
+function linkedSessionId(job) {
+  return job.delivery && job.delivery.type === 'session' && job.delivery.sessionId
+    ? job.delivery.sessionId
+    : job.sessionId;
+}
+
+// F16/B13 — archive les sessions dédiées existantes du job (flag archived + archivedAt, meta-only
+// via saveSessionMeta : les entrées/transcript sont conservés en base) ; retourne le nb archivées.
+function archiveDedicatedSessions(ctx, job) {
+  let n = 0;
+  for (const s of ctx.store.listSessions()) {
+    if (!s || s.cronJobId !== job.id || s.archived) continue;
+    const full = ctx.store.getSession(s.id);
+    if (!full) continue;
+    full.archived = true;
+    full.archivedAt = new Date().toISOString();
+    full.updatedAt = full.archivedAt;
+    try { saveSessionMeta(ctx.store, full); n++; } catch { /* ignore */ }
   }
-  const dedicated = ctx.store.listSessions().find((s) => s && s.cronJobId === job.id);
-  if (dedicated) return dedicated;
+  return n;
+}
+
+// Crée la session dédiée « cron: <name> » du job (même shape que POST /api/sessions).
+// F3 (audit §1 S3 / §5 F3) : créée avec source:'cron' et approvalPolicy:null (sauf surcharge explicite
+// du job) → platformApprovals.cron / platformToolsets.cron s'appliquent au run via resolveRunOptions.
+function createDedicatedSession(ctx, job) {
   const eff = effectiveDefaults(ctx);
   const now = new Date().toISOString();
   const profile = job.profile || '';
@@ -305,9 +520,33 @@ function ensureSession(ctx, job) {
     // platformToolsets.cron ne s'appliquaient jamais aux sessions de jobs cron.
     source: 'cron',
     cronJobId: job.id, // lien retour vers le job (session dédiée)
+    archived: false, // F16/B13 — archivage de l'ancienne session dédiée au run suivant (freshSession)
+    archivedAt: null,
   };
   ctx.store.insertSession(session);
   return session;
+}
+
+// Session d'exécution du job :
+//  - session liée (delivery.sessionId / job.sessionId) existante → toujours réutilisée telle
+//    quelle (freshSession ne s'applique PAS au lien explicite posé par l'utilisateur) ;
+//  - freshSession (défaut true, F16/B13) → les anciennes sessions dédiées du job sont archivées et
+//    une NOUVELLE session dédiée est créée : plus de --resume réutilisé à l'infini ;
+//  - freshSession:false → comportement historique : la session dédiée est réutilisée.
+function ensureSession(ctx, job) {
+  const linkedId = linkedSessionId(job);
+  if (linkedId) {
+    const s = ctx.store.getSession(linkedId);
+    if (s) return s;
+    // session liée supprimée entre-temps → on retombe sur la session dédiée
+  }
+  const fresh = job.freshSession !== false; // défaut true (F16/B13)
+  if (fresh) archiveDedicatedSessions(ctx, job); // l'ancienne session dédiée part à l'archive
+  else {
+    const dedicated = ctx.store.listSessions().find((s) => s && s.cronJobId === job.id && !s.archived);
+    if (dedicated) return dedicated;
+  }
+  return createDedicatedSession(ctx, job);
 }
 
 // Validation des champs d'un job (création ou patch). Lève HttpError(400).
@@ -385,6 +624,42 @@ function validateJobFields(ctx, body, { partial = false } = {}) {
   if (body.enabled !== undefined) {
     out.enabled = Boolean(body.enabled);
   }
+  // F16/B13 — freshSession (défaut true à la création) : booléen strict
+  if (body.freshSession !== undefined) {
+    if (typeof body.freshSession !== 'boolean') {
+      throw new HttpError(400, 'bad_request', 'freshSession doit être un booléen');
+    }
+    out.freshSession = body.freshSession;
+  }
+  // F16/B13 — timezone IANA par job (null/'' → null = heure locale du serveur)
+  if (body.timezone !== undefined) {
+    let tz;
+    try {
+      tz = validateTimezone(body.timezone);
+    } catch (e) {
+      throw new HttpError(400, 'bad_request', `timezone invalide: ${e.message}`);
+    }
+    out.timezone = tz;
+  }
+  // P5.5 — budget du job : maxPrice ($) / maxTokens (tokens), nombre >= 0 ou null (défaut) ;
+  // 0 = « pas de budget » pour ce champ. Le job surcharge le budget de la source « cron » au
+  // lancement du run (résolution job > source > global dans les ponts, resolveRunBudget).
+  for (const key of ['maxPrice', 'maxTokens']) {
+    if (body[key] === undefined) continue;
+    if (body[key] === null || body[key] === '') {
+      out[key] = null;
+      continue;
+    }
+    if (typeof body[key] !== 'number' && typeof body[key] !== 'string') {
+      throw new HttpError(400, 'bad_request', `${key} doit être un nombre >= 0 ou null`);
+    }
+    const n = Number(body[key]);
+    const cap = key === 'maxPrice' ? V9_BUDGET_MAX_PRICE_MAX : V9_BUDGET_MAX_TOKENS_MAX;
+    if (!Number.isFinite(n) || n < 0 || n > cap) {
+      throw new HttpError(400, 'bad_request', `${key} invalide (nombre >= 0 et <= ${cap} attendu)`);
+    }
+    out[key] = n;
+  }
   // addendum v8 §24 — livraison du résultat vers une room gateway (telegram/discord/slack/whatsapp)
   if (body.deliver !== undefined) {
     if (body.deliver === null || body.deliver === '') {
@@ -427,23 +702,32 @@ function publicJob(job) {
   return { ...job, nextRunAtIso: job.nextRunAt ? new Date(job.nextRunAt).toISOString() : null };
 }
 
-// Dernière réponse assistant d'une session (pour la livraison gateway d'un job cron)
-function lastAssistantText(session) {
-  const entries = (session && session.entries) || [];
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const e = entries[i];
-    if (entryRole(e) === 'assistant') {
-      const t = entryText(e);
-      if (t && t.trim()) return t;
-    }
-  }
-  return '';
-}
+// F9 (B6) — dernière réponse assistant DU RUN pour la livraison gateway : via le helper exporté par
+// gateway.js (lastRunAssistantText : entrées taguées run_id en base, repli afterSeq) — jamais la
+// réponse d'un run précédent ; aucun texte dans le run → message neutre « run terminé sans réponse ».
 
 /* ================= Exécution d'un job ================= */
 
-// rt = { execStore, pendingExecutions: Map<runId, execution> } — v9 §48.3 : historique des exécutions
+// rt = { execStore, pendingExecutions: Map<runId, execution>, runSeqBefore: Map<runId, number>, claimedBy }
+// — v9 §48.3 : historique des exécutions ; F9 : périmètre du run (nb d'entrées avant le run)
 async function runJob(ctx, store, rt, job, { manual = false, ip = 'cron' } = {}) {
+  // F16/B13 — freshSession : la session cible va être NEUVE, donc le test « session occupée »
+  // ci-dessous ne verra rien ; on vérifie AVANT archivage qu'aucune ANCIENNE session dédiée du
+  // job n'a encore un run actif (run cron ou run lancé hors cron) → 409 manuel / report +60 s auto
+  const fresh = job.freshSession !== false && !ctx.store.getSession(linkedSessionId(job) || '');
+  if (fresh) {
+    for (const s of ctx.store.listSessions()) {
+      if (!s || s.cronJobId !== job.id || s.archived) continue;
+      const full = ctx.store.getSession(s.id);
+      if (full && (ctx.vibe.hasActiveRun(full) || (ctx.mistral && ctx.mistral.hasActiveRun(full)))) {
+        if (manual) throw new HttpError(409, 'conflict', 'un run est déjà actif sur la session cible de ce job');
+        job.nextRunAt = Date.now() + 60_000;
+        job.updatedAt = new Date().toISOString();
+        store.save(job);
+        return { skipped: true, reason: 'session occupée' };
+      }
+    }
+  }
   const session = ensureSession(ctx, job);
   // session kind=mistral → pont Mistral (comme POST /api/sessions/:id/messages)
   const isMistral = session.kind === 'mistral';
@@ -461,11 +745,22 @@ async function runJob(ctx, store, rt, job, { manual = false, ip = 'cron' } = {})
   // « {{now}} » dans le prompt = horodatage du run (jamais loggué)
   const prompt = job.prompt.replace(/\{\{\s*now\s*\}\}/g, new Date().toISOString());
   const nowIso = new Date().toISOString();
+  // F9 (B6) — nombre d'entrées de la session AVANT ce run : seules les entrées au-delà (celles du
+  // run, taguées run_id en base) seront lues à la livraison
+  const seqBefore = typeof ctx.store.countEntries === 'function'
+    ? ctx.store.countEntries(session.id)
+    : (typeof ctx.store.getEntries === 'function' ? ctx.store.getEntries(session.id).length : 0);
+  // P5.5 — budget du job passé au pont au lancement (opts.maxPrice/maxTokens) : prioritaire
+  // sur le budget de la source « cron » (platformBudgets.cron) puis le global (v9.budgets),
+  // résolu dans les ponts via resolveRunBudget. 0/null → champ non passé (pas de budget de job).
+  const runOpts = { ip, cronJobId: job.id };
+  if (typeof job.maxPrice === 'number' && Number.isFinite(job.maxPrice)) runOpts.maxPrice = job.maxPrice;
+  if (typeof job.maxTokens === 'number' && Number.isFinite(job.maxTokens)) runOpts.maxTokens = job.maxTokens;
   let runId;
   try {
     runId = isMistral
-      ? ctx.mistral.startRun(session, prompt, { ip, cronJobId: job.id })
-      : await ctx.vibe.startRun(session, prompt, { ip, cronJobId: job.id });
+      ? ctx.mistral.startRun(session, prompt, runOpts)
+      : await ctx.vibe.startRun(session, prompt, runOpts);
   } catch (err) {
     if (err && err.code === 'conflict') {
       if (manual) throw new HttpError(409, 'conflict', 'un run est déjà actif sur la session cible de ce job');
@@ -482,22 +777,42 @@ async function runJob(ctx, store, rt, job, { manual = false, ip = 'cron' } = {})
   job.lastError = null;
   job.runCount = (job.runCount || 0) + 1;
   // H8 — le recalcul de nextRunAt ne doit JAMAIS faire échouer le job APRÈS le lancement du run
+  // F16/B13 — évaluation dans le fuseau du job (timezone IANA, null = heure locale du serveur)
   try {
-    job.nextRunAt = job.enabled ? nextRunFor(job.schedule, Date.now()) : null;
+    job.nextRunAt = job.enabled ? nextRunFor(job.schedule, Date.now(), job.timezone || null) : null;
   } catch { job.nextRunAt = null; } // schedule illisible : plus d'exécution auto
+  // P5.3 — job ponctuel (schedule kind 'once', créé ex. via vcw_cron_create « dans 30 min ») :
+  // le run est lancé → le job est CONSOMMÉ : désactivé, plus de prochaine exécution
+  if (job.schedule && job.schedule.kind === 'once') {
+    job.enabled = false;
+    job.nextRunAt = null;
+  }
   job.updatedAt = nowIso;
   store.save(job);
-  // v9 §48.3 — exécution « pendante » : finalisée (status/endedAt/durationMs) par le hook onRunFinished,
-  // puis poussée dans le ring buffer data/cron-executions.json (jamais de contenu de message)
+  // v9 §48.3 + P5.2 — exécution « pendante » : insérée DANS LA TABLE cron_executions à la création
+  // (status NULL = running, claimed_by = pid:bootISO du process courant), puis finalisée
+  // (status/endedAt/durationMs) par le hook onRunFinished. id de l'exécution = runId (PK).
+  // Jamais de contenu de message. Plus d'écriture de cron-executions.json (migration v5).
   const execution = createExecution({
-    id: randomUUID(),
+    id: runId, // P5.2 — id = runId (PK de cron_executions)
     jobId: job.id,
     sessionId: session.id,
     runId,
     manual,
     startedAtMs: Date.now(),
   });
+  execution.claimedBy = rt.claimedBy; // P5.2 — claim posé à l'insert
+  try {
+    rt.execStore.insert(execution);
+  } catch (e) {
+    // l'insert de création a échoué (base verrouillée…) : le run est déjà lancé, on logue et
+    // on continue — la finalisation fera un UPSERT qui recréera la ligne (voir finalize)
+    if (ctx.logger && typeof ctx.logger.error === 'function') {
+      ctx.logger.error(`cron: insert de l'exécution ${runId} en base a échoué: ${String((e && e.message) || e).slice(0, 120)}`);
+    }
+  }
   rt.pendingExecutions.set(runId, execution);
+  rt.runSeqBefore.set(runId, seqBefore); // F9 — périmètre du run pour la livraison
   auditCall(ctx, ip, 'cron.run', `${job.id}:${job.name}`, manual ? `manual:${runId}` : `auto:${runId}`);
   return { runId, sessionId: session.id, executionId: execution.id };
 }
@@ -506,10 +821,25 @@ async function runJob(ctx, store, rt, job, { manual = false, ip = 'cron' } = {})
 
 export function register(ctx) {
   const store = createCronStore(ctx);
-  // v9 §48.3 — historique d'exécutions (data/cron-executions.json, 0600) + exécutions pendantes par runId
-  const execStore = createExecutionsStore(ctx);
+  // P5.2 — historique d'exécutions dans la table cron_executions de state.db (source unique,
+  // plus de cron-executions.json) + claim du process courant "pid:bootISO" (bootTimeISO basé sur
+  // process.uptime(), mono-host — voir processClaimAlive)
+  const claimedBy = `${process.pid}:${bootTimeIso()}`;
+  const execStore = createExecutionsStore(ctx, claimedBy);
+  // P5.2 — au boot : toute exécution non finalisée (status NULL) dont le process claim n'existe
+  // plus (kill(pid,0) → ESRCH, et même host — mono-host) → status='interrupted', ended_at=now.
+  // Si le pid existe encore (autre process vivant) → on laisse tel quel.
+  try {
+    const nInterrupted = execStore.markInterruptedAtBoot();
+    if (nInterrupted > 0 && ctx.logger) {
+      ctx.logger.warn(`cron: ${nInterrupted} exécution(s) non finalisée(s) → « interrupted » (process claim mort au boot)`);
+    }
+  } catch (e) {
+    if (ctx.logger) ctx.logger.error(`cron: marquage « interrupted » au boot a échoué: ${String((e && e.message) || e).slice(0, 120)}`);
+  }
   const pendingExecutions = new Map(); // runId → exécution en cours (finalisée par le hook onRunFinished)
-  const rt = { execStore, pendingExecutions };
+  const runSeqBefore = new Map(); // F9 — runId → nb d'entrées de la session avant le run
+  const rt = { execStore, pendingExecutions, runSeqBefore, claimedBy };
   const { logger } = ctx;
 
   // Au boot : recalcule nextRunAt des jobs actifs sans prochaine échéance valide, persiste une fois
@@ -518,9 +848,19 @@ export function register(ctx) {
     if (job.__invalidSchedule && logger) {
       logger.error(`cron: job ${job.id} « ${job.name} » — schedule illisible (fichier édité à la main ?), job désactivé`);
     }
+    // P5.3 — job ponctuel (once) dont le runAt est passé (ex. serveur arrêté pendant l'échéance)
+    // → consommé au boot : désactivé, jamais exécuté
+    if (job.enabled && job.schedule && job.schedule.kind === 'once' && Number.isFinite(job.schedule.runAt) && job.schedule.runAt <= Date.now()) {
+      job.enabled = false;
+      job.nextRunAt = null;
+      bootFixed++;
+      if (logger) logger.warn(`cron: job ponctuel ${job.id} « ${job.name} » — échéance passée pendant l'arrêt, job désactivé`);
+      continue;
+    }
     if (job.enabled && (!Number.isFinite(job.nextRunAt) || job.nextRunAt <= 0)) {
       try {
-        job.nextRunAt = nextRunFor(parseSchedule(job.schedule), Date.now());
+        // F16/B13 — nextRunAt évalué dans le fuseau du job (timezone IANA)
+        job.nextRunAt = nextRunFor(parseSchedule(job.schedule), Date.now(), job.timezone || null);
         bootFixed++;
       } catch { job.nextRunAt = null; }
     }
@@ -548,7 +888,7 @@ export function register(ctx) {
           // suivants seraient sautés à chaque tick) : fallback +60 s, et job désactivé si le
           // schedule est illisible
           try {
-            job.nextRunAt = nextRunFor(parseSchedule(job.schedule), now);
+            job.nextRunAt = nextRunFor(parseSchedule(job.schedule), now, job.timezone || null);
           } catch {
             job.nextRunAt = now + 60_000;
             job.enabled = false;
@@ -567,16 +907,18 @@ export function register(ctx) {
   }, TICK_MS);
   if (typeof timer.unref === 'function') timer.unref();
 
-  // §24/§28 + v9 §48.3 — à la fin d'un run de job cron :
-  //   1. finalise l'exécution pendante (status final, endedAt, durationMs) et la pousse dans
-  //      data/cron-executions.json (ring buffer 500, jamais de contenu de message) ;
+  // §24/§28 + v9 §48.3 + P5.2 — à la fin d'un run de job cron :
+  //   1. finalise l'exécution pendante (status final, endedAt, durationMs) et la met à jour dans
+  //      la table cron_executions de state.db (ring buffer 500, jamais de contenu de message) ;
   //   2. historique du run sur le job (status final, plafonné à 50) ;
   //   3. livraison du résultat : delivery {type:'gateway'} (v9, via sendToPlatform importé de
   //      ./gateway.js — contrat §48.2) prioritaire, sinon deliver historique (§24, via ctx.gatewaySend).
   // gateway.js expose ctx.gatewaySend au boot ; les features sont chargées avant elle (ordre
   // alphabétique) mais le hook ne s'exécute qu'à runtime, quand tout est renseigné.
-  if (typeof ctx.vibe.onRunFinished === 'function') {
-    ctx.vibe.onRunFinished((session, state) => {
+  // F16/B13 — le même hook est enregistré sur le pont Mistral (ctx.mistral.onRunFinished) :
+  // avant, un job sur session kind=mistral n'émettait jamais onRunFinished → lastStatus restait
+  // bloqué à 'running', l'exécution n'était jamais finalisée et rien n'était livré.
+  const onRunFinished = (session, state) => {
       try {
         if (!session) return;
         // v9 §48.3 — retrouve l'exécution pendante de CETTE session (un seul run actif par session) :
@@ -588,6 +930,8 @@ export function register(ctx) {
         }
         const job = exec ? store.get(exec.jobId) : session.cronJobId ? store.get(session.cronJobId) : null;
         if (!job) return;
+        // B6 (résidu) — le fallback sur job.lastRunId ne sert QUE le bookkeeping (history
+        // ci-dessous) : la livraison, elle, n'utilise QUE execRunId (gate strict plus bas).
         const runId = execRunId || job.lastRunId || null;
         if (exec && execRunId && EXECUTION_STATUSES.includes(state)) {
           pendingExecutions.delete(execRunId);
@@ -595,7 +939,8 @@ export function register(ctx) {
             error: state === 'error' ? 'run terminé en erreur (exit non nul ou signal)' : null,
             endedAtMs: Date.now(),
           });
-          try { execStore.push(fin); } catch { /* ignore */ }
+          // P5.2 — update de la ligne cron_executions (upsert : status final, endedAt, durationMs)
+          try { execStore.finalize(fin); } catch { /* ignore */ }
         }
         // §28 — historique des runs du job (plafonné à 50), status final
         job.lastStatus = state;
@@ -605,11 +950,36 @@ export function register(ctx) {
         job.updatedAt = new Date().toISOString();
         try { store.save(job); } catch { /* ignore */ }
         if (state !== 'done' && state !== 'stopped') return;
-        const text = lastAssistantText(session) || '(run cron terminé sans réponse textuelle)';
+        // B6 strict (résidu) — livraison (extraction du contenu + delivery gateway + deliver
+        // historique) UNIQUEMENT si une exécution pendante de CETTE session vient d'être
+        // finalisée (execRunId non null). Sinon le runId ci-dessus retomberait sur
+        // job.lastRunId = run d'un job PRÉCÉDENT et livrerait une nouvelle fois la réponse
+        // d'un ANCIEN run (double livraison, ex. run lancé hors cron sur une session liée au
+        // job via delivery.sessionId/sessionId, sans pendingExecution). execRunId null →
+        // history/status finalisés ci-dessus, AUCUNE livraison.
+        if (!execRunId) return;
+        // F9 (B6) — périmètre du run qui vient de finir (posé au lancement : runId + seqBefore) :
+        // seules les entrées DU run (run_id en base) sont examinées, jamais la réponse d'un run
+        // précédent ; aucun texte assistant dans ce run → message NEUTRE
+        // (ici runId === execRunId : run de l'exécution pendante qui vient d'être finalisée)
+        const seqBefore = rt.runSeqBefore.has(execRunId) ? rt.runSeqBefore.get(execRunId) : 0;
+        rt.runSeqBefore.delete(execRunId);
+        // P2.10 — transcript lu depuis le store (getEntries/lastEntries), pas session.entries
+        const text = gatewayModule.lastRunAssistantText(ctx, ctx.store, session.id, execRunId, seqBefore) || 'run terminé sans réponse';
+        // P5.3 — marqueur [SILENT] : si la réponse du run le contient → AUCUNE livraison (ni
+        // delivery gateway v9 ni deliver legacy §24), audité « silent » (jamais de contenu) ;
+        // sinon le marqueur est retiré du texte livré (défensif : il ne devrait plus rester).
+        const RE_SILENT = /\[\s*silent\s*\]/i;
+        if (RE_SILENT.test(text)) {
+          auditCall(ctx, 'cron', 'cron.deliver', `${job.id}:silent`, 'silent-no-delivery'); // jamais de contenu
+          if (logger) logger.info(`cron job ${job.id}: réponse [SILENT] — aucune livraison`);
+          return;
+        }
+        const deliverText = text.replace(RE_SILENT, '').trim();
         const d = job.delivery;
         if (d && d.type === 'gateway') {
           // v9 §48.3 — livraison via sendToPlatform(ctx, platform, chatId, text) importé de ./gateway.js (§48.2)
-          Promise.resolve(sendToPlatform(ctx, d.platform, d.chatId, text, { label: d.label || null, jobId: job.id }))
+          Promise.resolve(sendToPlatform(ctx, d.platform, d.chatId, deliverText, { label: d.label || null, jobId: job.id }))
             .then((ok) => {
               // audit = ids uniquement, jamais le contenu du message
               auditCall(ctx, 'cron', 'cron.deliver', `${job.id}:${d.platform}:${d.chatId}`, ok ? 'sent' : 'failed');
@@ -620,12 +990,19 @@ export function register(ctx) {
         if (!job.deliver || typeof ctx.gatewaySend !== 'function') return;
         // §24 — livraison historique (champ deliver)
         Promise.resolve(
-          ctx.gatewaySend(job.deliver.platform, job.deliver.roomId, text)
+          ctx.gatewaySend(job.deliver.platform, job.deliver.roomId, deliverText)
         ).then((ok) => {
           auditCall(ctx, 'cron', 'cron.deliver', `${job.id}:${job.deliver.platform}:${job.deliver.roomId}`, ok ? 'sent' : 'failed');
         }).catch(() => {});
       } catch { /* ignore */ }
-    });
+  };
+  if (typeof ctx.vibe.onRunFinished === 'function') {
+    ctx.vibe.onRunFinished(onRunFinished);
+  }
+  // F16/B13 — pont Mistral : même hook de fin de run (les sessions kind=mistral sont finalisées
+  // comme les sessions vibe : lastStatus, exécution, livraison)
+  if (ctx.mistral && typeof ctx.mistral.onRunFinished === 'function') {
+    ctx.mistral.onRunFinished(onRunFinished);
   }
 
   /* ---------- Routes ---------- */
@@ -652,10 +1029,16 @@ export function register(ctx) {
       deliver: fields.deliver !== undefined ? fields.deliver : null, // §24 — livraison gateway
       // v9 §48.3 — livraison : défaut {type:'session'} (rétrocompatible avec ensureSession)
       delivery: fields.delivery !== undefined ? fields.delivery : { type: 'session', sessionId: null },
+      // F16/B13 — freshSession défaut true ; timezone défaut null (heure locale du serveur)
+      freshSession: fields.freshSession !== undefined ? fields.freshSession : true,
+      timezone: fields.timezone !== undefined ? fields.timezone : null,
+      // P5.5 — budget du job (null = hérite de la source « cron » puis du global au run)
+      maxPrice: fields.maxPrice !== undefined ? fields.maxPrice : null,
+      maxTokens: fields.maxTokens !== undefined ? fields.maxTokens : null,
       enabled,
       createdAt: nowIso,
       updatedAt: nowIso,
-      nextRunAt: enabled ? nextRunFor(fields.schedule, now) : null,
+      nextRunAt: enabled ? nextRunFor(fields.schedule, now, fields.timezone !== undefined ? fields.timezone : null) : null,
       lastRunAt: null,
       lastRunId: null,
       lastStatus: null,
@@ -692,8 +1075,9 @@ export function register(ctx) {
     if (fields.enabled !== undefined) job.enabled = fields.enabled;
     job.updatedAt = new Date().toISOString();
     // recalcule nextRunAt si le schedule a changé ou si l'état enabled a changé
-    if (fields.schedule !== undefined || fields.enabled !== undefined || wasEnabled !== job.enabled || !Number.isFinite(job.nextRunAt)) {
-      job.nextRunAt = job.enabled ? nextRunFor(job.schedule, Date.now()) : null;
+    // (F16/B13 : évalué dans le fuseau du job — timezone — mis à jour par le même PUT)
+    if (fields.schedule !== undefined || fields.enabled !== undefined || fields.timezone !== undefined || wasEnabled !== job.enabled || !Number.isFinite(job.nextRunAt)) {
+      job.nextRunAt = job.enabled ? nextRunFor(job.schedule, Date.now(), job.timezone || null) : null;
     }
     store.save(job);
     auditCall(ctx, c.ip, 'cron.update', `${job.id}:${job.name}`, 'updated');
@@ -711,7 +1095,7 @@ export function register(ctx) {
     const job = getJob(c);
     job.enabled = !job.enabled;
     job.updatedAt = new Date().toISOString();
-    job.nextRunAt = job.enabled ? nextRunFor(job.schedule, Date.now()) : null;
+    job.nextRunAt = job.enabled ? nextRunFor(job.schedule, Date.now(), job.timezone || null) : null;
     store.save(job);
     auditCall(ctx, c.ip, 'cron.toggle', `${job.id}:${job.name}`, job.enabled ? 'enabled' : 'disabled');
     sendJson(c.res, 200, { job: publicJob(job) });

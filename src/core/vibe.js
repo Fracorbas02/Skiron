@@ -4,14 +4,21 @@
 // --version` répond, sinon headless) | acp | headless. Le headless reste donc le backup.
 // Interface commune : getVersion() / startRun(session, text, opts) / stopSession(session) /
 // hasActiveRun(session). startRun devient async (attente de la détection ACP en mode auto).
+// P5.5 (audit ligne 335) — budgets : le budget effectif du run est résolu à chaque startRun
+// (resolveRunBudget, src/core/runopts.js : job/explicite opts > platformBudgets[source] >
+// v9.budgets global) et passé au binaire headless via --max-price/--max-tokens (uniquement
+// quand > 0 et accepté par le binaire — détection F9) ; le pont ACP (vibe-acp.js) reçoit le
+// même budget résolu.
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { sanitizedChildEnv } from './config.js';
 import { assertWorkdir, RE_ID } from './paths.js';
+import { saveSessionMeta } from './store.js'; // P2.2c — saves meta-only (aucun resync d'entries ; store.js n'importe pas vibe, aucun cycle)
 import { createAcpBridge, applySkillsPrefix, runContextEnv } from './vibe-acp.js'; // §16.1.3 — skills préchargées + F6 : contexte du run (env VCW_RUN_*) posé au spawn (helper partagé, aucun cycle : vibe-acp n'importe pas vibe)
-import { resolveSessionRunOptions } from './runopts.js'; // addendum v9 §48.5 (B5) — options de run façon Hermes (module pur)
+import { resolveSessionRunOptions, resolveRunBudget } from './runopts.js'; // addendum v9 §48.5 (B5) — options de run façon Hermes (module pur) ; P5.5 — resolveRunBudget (budget effectif du run)
+import { readDoc, maxCharsForKind } from './memory.js'; // P4.4 — lecture seule de MEMORY.md/USER.md d'un profil (aucun cycle : memory.js n'importe que paths.js)
 import { readProfileSoul } from '../features/profiles.js'; // §48.5 — SOUL du profil de l'agent (lecture seule ; aucun cycle : profiles.js n'importe que mcp.js → core/config.js)
 
 const STDERR_MAX = 64 * 1024;
@@ -46,39 +53,147 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
   const readSoul = (name) => {
     try { return readProfileSoul({ config }, name); } catch { return ''; }
   };
+  // P4.4 — snapshot mémoire GELÉ au premier run : pour une session ayant un profil
+  // (session.profile || session.agent) et sans vibeSessionId (1er run), on lit UNE FOIS
+  // MEMORY.md + USER.md via readDoc (src/core/memory.js, lecture seule) et on stocke le
+  // snapshot sur la session (champ memorySnapshot { memory, user, at }, persisté via la
+  // colonne meta de state.db). Les runs suivants RÉUTILISENT ce snapshot tel quel — la
+  // mémoire écrite en cours de session n'est JAMAIS relue ni réinjectée (elle n'apparaît
+  // que dans la session suivante). Fonctionne quel que soit le workdir (web, gateway,
+  // cron) : l'injection passe par le préfixe du prompt (runopts), pas par AGENTS.md.
+  function ensureMemorySnapshot(session) {
+    const sess = session || {};
+    const profile =
+      typeof sess.profile === 'string' && RE_ID.test(sess.profile) ? sess.profile
+        : typeof sess.agent === 'string' && RE_ID.test(sess.agent) ? sess.agent
+          : '';
+    if (!profile) return;
+    if (sess.memorySnapshot || sess.vibeSessionId) return; // snapshot déjà gelé, ou run pas premier
+    let memory = '';
+    let user = '';
+    try {
+      const m = readDoc({ config }, profile, 'memory');
+      if (typeof m === 'string') memory = m; // null (profil inconnu) → ''
+    } catch { /* profil illisible → mémoire vide, le run n'est pas bloqué */ }
+    try {
+      const u = readDoc({ config }, profile, 'user');
+      if (typeof u === 'string') user = u;
+    } catch { /* idem */ }
+    // plafonds du moment, pour afficher la place utilisée dans le bloc mémoire (buildMemoryBlock)
+    let limits;
+    try { limits = { memory: maxCharsForKind('memory'), user: maxCharsForKind('user') }; } catch { limits = undefined; }
+    sess.memorySnapshot = { memory, user, at: new Date().toISOString(), ...(limits ? { limits } : {}) };
+    sess.updatedAt = new Date().toISOString();
+    try { saveSessionMeta(store, sess); } catch { /* persisté au prochain save meta du run de toute façon */ }
+  }
   function runOptsFor(session, opts = {}) {
-    return resolveSessionRunOptions({ config, store, session, gateway: opts.gateway, readSoul });
+    ensureMemorySnapshot(session); // P4.4 — capture une fois au 1er run, puis snapshot gelé
+    const runOpts = resolveSessionRunOptions({
+      config, store, session, gateway: opts.gateway, readSoul,
+      // source brute du run (VCW_RUN_SOURCE) : sert au mode d'écriture annoncé dans le bloc mémoire
+      runSource: runContextEnv(session, config, opts).VCW_RUN_SOURCE,
+    });
+    // P5.5 — budget EFFECTIF du run, résolu ici : explicite/job (opts.maxPrice/maxTokens, ex.
+    // job cron ou curator P4.6) > platformBudgets[kind de source] (settings.v9) > budgets
+    // global (settings.v9.budgets) > rien. 0 = « pas de budget » → champ non résolu (null),
+    // JAMAIS passé en flag (--max-price 0 n'est jamais émis).
+    runOpts.budget = resolveRunBudget({
+      session,
+      settings: store && typeof store.getSettings === 'function' ? store.getSettings() : {},
+      source: runOpts.source,
+      gateway: opts.gateway,
+      budget: { maxPrice: opts.maxPrice, maxTokens: opts.maxTokens },
+    });
+    return runOpts;
   }
 
   // §48.5 — toolsets par source : appliqués via `--enabled-tools <glob>` (répété) SI le
   // binaire l'expose (`vibe --help` contient --enabled-tools). Détection mise en cache au
   // 1er besoin ; si le flag est absent, les toolsets sont ignorés (warn) plutôt que de
   // casser le spawn avec un flag inconnu sur un vibe ancien.
-  let enabledToolsFlagP = null;
-  function enabledToolsFlagSupported() {
-    if (!enabledToolsFlagP) {
-      enabledToolsFlagP = new Promise((resolve) => {
+  // F9 (relecteur verify-p4) — même mécanisme pour --max-price/--max-tokens : texte du
+  // `vibe --help` mis en cache UNE FOIS (partagé), plus une sonde d'acceptation des options
+  // inconnues (option bidon + --version : un parser strict de binaire legacy répond
+  // « unknown option » + exit != 0 ; un binaire qui tolère les options inconnues répond 0,
+  // auquel cas passer --max-price est sans danger même s'il ne le connaît pas).
+  let helpTextP = null;
+  function vibeHelpText() {
+    if (!helpTextP) {
+      helpTextP = new Promise((resolve) => {
         let child;
         try {
           child = spawn(config.vibeBin, ['--help'], { env: sanitizedChildEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
         } catch {
-          resolve(false);
+          resolve('');
           return;
         }
         let out = '';
         const to = setTimeout(() => {
           try { child.kill('SIGKILL'); } catch {}
-          resolve(false);
+          resolve('');
         }, 8000);
         if (typeof to.unref === 'function') to.unref();
         child.stdout.on('data', (c) => { if (out.length < 256 * 1024) out += c.toString('utf8'); });
         child.stderr.on('data', () => {});
-        child.on('error', () => { clearTimeout(to); resolve(false); });
-        child.on('close', () => { clearTimeout(to); resolve(out.includes('--enabled-tools')); });
+        child.on('error', () => { clearTimeout(to); resolve(''); });
+        child.on('close', () => { clearTimeout(to); resolve(out); });
       });
     }
+    return helpTextP;
+  }
+
+  let enabledToolsFlagP = null;
+  function enabledToolsFlagSupported() {
+    if (!enabledToolsFlagP) enabledToolsFlagP = vibeHelpText().then((out) => out.includes('--enabled-tools'));
     return enabledToolsFlagP;
   }
+
+  // F9 — sonde : le binaire tolère-t-il les options inconnues ? (option bidon sans aucun
+  // sous-chaîne '-p' + --version ; exit 0 et pas de « unknown option » → tolérant).
+  // Mise en cache UNE FOIS par pont.
+  let unknownFlagToleratedP = null;
+  function unknownFlagTolerated() {
+    if (!unknownFlagToleratedP) {
+      unknownFlagToleratedP = new Promise((resolve) => {
+        let child;
+        try {
+          child = spawn(config.vibeBin, ['--vcwprobe9x', '--version'], { env: sanitizedChildEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+        } catch {
+          resolve(false);
+          return;
+        }
+        let err = '';
+        const to = setTimeout(() => {
+          try { child.kill('SIGKILL'); } catch {}
+          resolve(false);
+        }, 8000);
+        if (typeof to.unref === 'function') to.unref();
+        child.stdout.on('data', () => {});
+        child.stderr.on('data', (c) => { if (err.length < 64 * 1024) err += c.toString('utf8'); });
+        child.on('error', () => { clearTimeout(to); resolve(false); });
+        child.on('close', (code) => {
+          clearTimeout(to);
+          resolve(code === 0 && !/unknown|unrecognized|invalid|not recognized|not supported/i.test(err));
+        });
+      });
+    }
+    return unknownFlagToleratedP;
+  }
+
+  // F9 — le binaire accepte-t-il --max-price / --max-tokens ? Oui si `vibe --help` les liste,
+  // OU s'il tolère les options inconnues (passer le flag est alors sans danger). Détecté UNE
+  // FOIS (mis en cache), jamais à chaque run.
+  let budgetFlagsP = null;
+  function budgetFlagsSupported() {
+    if (!budgetFlagsP) {
+      budgetFlagsP = Promise.all([vibeHelpText(), unknownFlagTolerated()]).then(([help, tolerant]) => ({
+        maxPrice: help.includes('--max-price') || tolerant,
+        maxTokens: help.includes('--max-tokens') || tolerant,
+      }));
+    }
+    return budgetFlagsP;
+  }
+  let budgetWarned = false; // F9 — warn UNE FOIS si un budget demandé n'est pas supporté
 
   // Version mise en cache au démarrage
   function getVersion() {
@@ -121,16 +236,20 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
   //   --approval-policy (session > platformApprovals[source] > défaut), les toolsets par
   //   source (--enabled-tools <glob> répété, si le binaire l'expose) et le prefix SOUL injecté
   //   dans le -p du PREMIER run uniquement (même condition firstRun que les skills §16.1.3).
-  function buildArgs(session, text, runId, workdirReal, runOpts, toolsFlag, opts = {}) {
+  function buildArgs(session, text, runId, workdirReal, runOpts, flags, opts = {}) {
     const firstRun = !session.vibeSessionId;
     let prompt = text;
-    // §48.5 — injection du SOUL au premier message du run (session neuve) uniquement
+    // P4.4 — bloc mémoire (consignes + snapshot gelé [MEMORY]/[USER]) : injecté au PREMIER
+    // message de la session uniquement, comme le SOUL — avec --resume, vibe garde ce message
+    // dans son historique (le réinjecter ajoutait une copie par tour). Quel que soit le workdir
+    // (web, gateway, cron) : l'injection passe par le préfixe du prompt, pas par AGENTS.md.
+    if (firstRun && runOpts.memoryPrefix) prompt = runOpts.memoryPrefix + prompt;
+    // §48.5 — injection du SOUL au premier message du run (session neuve) uniquement, AVANT le
+    // bloc mémoire : ordre final = [SOUL] (identité) → mémoire → message
     if (firstRun && runOpts.promptPrefix) prompt = runOpts.promptPrefix + prompt;
     // §16.1.3 — premier run d'une session (!vibeSessionId) : préfixe le prompt des skills
     // préchargées (contenu jamais loggué : elideArgs ne loggue que la longueur du -p)
     prompt = applySkillsPrefix(session, config, prompt, firstRun, logger);
-    // v9.2 — hint de profil (1er run uniquement, comme le SOUL)
-    if (firstRun && runOpts.profileHint) prompt += runOpts.profileHint;
     // v9 vision — images jointes : déposées dans le workdir par server.js ; le CLI headless
     // n'a pas de bloc image, on les mentionne pour que l'agent les lise via read_file
     if (Array.isArray(opts.images) && opts.images.length) {
@@ -143,13 +262,28 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
       '--max-turns', String(config.maxTurns),
       '--approval-policy', runOpts.approvalPolicy, // §48.5 — policy résolue (session > source > config.defaultApproval)
     ];
+    // P5.5 + P4.6 — budget EFFECTIF du run (runOpts.budget, résolu job > source > global) :
+    // --max-price / --max-tokens passés au binaire UNIQUEMENT quand résolus à une valeur > 0
+    // (0 = pas de budget → JAMAIS de flag à 0) ET acceptés par le binaire (F9 : détection
+    // unique via vibe --help / sonde, mise en cache ; un binaire legacy qui répondrait
+    // « unknown option » ne reçoit JAMAIS ces flags). Sans budget résolu : aucun flag
+    // (comportement inchangé).
+    const budget = flags.budget || {};
+    const effMaxPrice = Number(runOpts.budget && runOpts.budget.maxPrice);
+    if (budget.maxPrice && Number.isFinite(effMaxPrice) && effMaxPrice > 0) {
+      args.push('--max-price', String(effMaxPrice));
+    }
+    const effMaxTokens = Number(runOpts.budget && runOpts.budget.maxTokens);
+    if (budget.maxTokens && Number.isFinite(effMaxTokens) && effMaxTokens > 0) {
+      args.push('--max-tokens', String(Math.trunc(effMaxTokens)));
+    }
     // /!\t--model n'est accepté par vibe que pour une NOUVELLE session
     // ("Error: --model only applies to a new session") : on ne le passe pas avec --resume.
     if (session.model && !session.vibeSessionId) args.push('--model', session.model);
     if (session.agent) args.push('--agent', session.agent);
     if (session.vibeSessionId) args.push('--resume', session.vibeSessionId);
     // §48.5 — toolsets par source : --enabled-tools <glob> (répété) si `vibe --help` l'expose
-    if (toolsFlag) for (const g of runOpts.toolGlobs) args.push('--enabled-tools', g);
+    if (flags.toolsFlag) for (const g of runOpts.toolGlobs) args.push('--enabled-tools', g);
     args.push('--output-dir', path.join(config.runsDir, runId));
     return args;
   }
@@ -185,8 +319,10 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
       'source=' + runOpts.source,
       'policy=' + runOpts.approvalPolicy,
       'toolsets=' + runOpts.toolGlobs.length,
-      'soul=' + (runOpts.promptPrefix ? runOpts.promptPrefix.length + ' car.' : 'non')
-    ); // jamais de contenu (SOUL, prompt, globs) loggué — le spawn loggue le -p élidé
+      'soul=' + (runOpts.promptPrefix ? runOpts.promptPrefix.length + ' car.' : 'non'),
+      'memory=' + (runOpts.memoryPrefix && !session.vibeSessionId ? runOpts.memoryPrefix.length + ' car.' : 'non'),
+      'budget=' + (runOpts.budget && (runOpts.budget.maxPrice > 0 || runOpts.budget.maxTokens > 0) ? 'oui' : 'non') // P5.5 — montants jamais loggués ici
+    ); // jamais de contenu (SOUL, mémoire, prompt, globs) loggué — le spawn loggue le -p élidé
     const runId = crypto.randomUUID();
     const runDir = path.join(config.runsDir, runId);
     fs.mkdirSync(runDir, { recursive: true, mode: 0o700 }); // M5 — répertoire run en 0700
@@ -196,21 +332,40 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
     runs.set(runId, run);
     session.activeRunId = runId;
     session.updatedAt = new Date().toISOString();
-    store.saveSession(session);
+    // P2.2c — save META-ONLY (activeRunId/updatedAt, sans la clé entries) : pas de resync
+    // complet O(n) des entries au démarrage du run (les lignes NDJSON passent par upsertEntry)
+    saveSessionMeta(store, session);
 
     // §48.5 — toolsets par source : appliqués seulement si `vibe --help` expose --enabled-tools
     const toolsFlag = runOpts.toolGlobs.length > 0 ? await enabledToolsFlagSupported() : false;
     if (runOpts.toolGlobs.length > 0 && !toolsFlag) {
       logger.warn('vibe sans --enabled-tools (vibe --help) : toolsets ignorés pour la source', runOpts.source);
     }
-    const args = buildArgs(session, text, runId, workdirReal, runOpts, toolsFlag, opts);
+    // F9 + P5.5 — budget du run (runOpts.budget résolu : job > source > global ; > 0 uniquement) :
+    // --max-price/--max-tokens passés seulement si le binaire les accepte (détection unique
+    // mise en cache : vibe --help les liste, ou options inconnues tolérées) ; sinon warn UNE
+    // FOIS et lancement SANS les flags (jamais de spawn en « unknown option »)
+    const bPrice = Number(runOpts.budget && runOpts.budget.maxPrice);
+    const bTokens = Number(runOpts.budget && runOpts.budget.maxTokens);
+    const wantsPrice = Number.isFinite(bPrice) && bPrice > 0;
+    const wantsTokens = Number.isFinite(bTokens) && bTokens > 0;
+    const budget = (wantsPrice || wantsTokens) ? await budgetFlagsSupported() : { maxPrice: false, maxTokens: false };
+    if ((wantsPrice && !budget.maxPrice) || (wantsTokens && !budget.maxTokens)) {
+      if (!budgetWarned) {
+        budgetWarned = true;
+        logger.warn('vibe n’accepte pas --max-price/--max-tokens (vibe --help) : budget du run ignoré, lancement sans ces flags');
+      }
+    }
+    const args = buildArgs(session, text, runId, workdirReal, runOpts, { toolsFlag, budget }, opts);
     logger.info('spawn', config.vibeBin, JSON.stringify(elideArgs(args)));
 
     let child;
     try {
-      // F6 (S6) — env de contexte du run posée au spawn (héritée par le pont MCP fils du process
-      // vibe) : VCW_RUN_PROFILE / VCW_RUN_SOURCE / VCW_RUN_CHAT — après sanitizedChildEnv() pour
-      // que ces valeurs explicites priment
+      // F6 (S6) + F15 (B12) — env de contexte du run posée au spawn (héritée par le pont MCP fils
+      // du process vibe) : VCW_RUN_PROFILE / VCW_RUN_SOURCE / VCW_RUN_CHAT / VCW_RUN_SESSION /
+      // VCW_RUN_WORKDIR (workdir de la session → cwd des sous-runs vcw_delegate) — via le helper
+      // partagé runContextEnv (vibe-acp.js), après sanitizedChildEnv() pour que ces valeurs
+      // explicites priment
       child = spawn(config.vibeBin, args, {
         env: { ...sanitizedChildEnv(), ...runContextEnv(session, config, opts) },
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -290,7 +445,14 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
       sse.broadcast(session.id, 'error', { runId, message: 'ligne NDJSON invalide reçue de vibe' });
       return;
     }
-    session.entries.push(entry);
+    // P2.6 — chaque ligne NDJSON est écrite directement en base (upsert par id, runId
+    // tagué), sans saveSession par ligne : un kill -9 ne perd aucune ligne reçue.
+    // Le store met aussi à jour la session en mémoire (cache d'identité).
+    try {
+      store.upsertEntry(session.id, entry, { runId });
+    } catch (e) {
+      logger.warn('upsertEntry (headless) échoué:', String((e && e.message) || e).slice(0, 200));
+    }
     if (entry && entry.sessionId) {
       const sid = String(entry.sessionId);
       // M1 — un id de session vibe n'est jamais un chemin : on ne le persiste que s'il
@@ -305,6 +467,11 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
     const run = runs.get(runId);
     if (!run) return;
     runs.delete(runId);
+    // B14 — run terminé : annule l'escalade SIGKILL du stop (évite de tuer un pid réutilisé)
+    if (run.stopKiller) {
+      clearTimeout(run.stopKiller);
+      run.stopKiller = null;
+    }
     // M5 — fichiers écrits par vibe dans runsDir/<runId> (export.json…) : 0600 explicite
     lockDownRunDir(path.join(config.runsDir, runId));
     const session = store.getSession(run.sessionId);
@@ -319,7 +486,10 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
     if (session) {
       session.activeRunId = null;
       session.updatedAt = new Date().toISOString();
-      store.saveSession(session);
+      // P2.6 — meta-only : les entrées ont été écrites ligne à ligne (upsertEntry dans
+      // handleLine), pas de resync complet du transcript ici
+      const { entries, ...meta } = session;
+      store.saveSession(meta);
     }
     sse.broadcast(run.sessionId, 'status', {
       runId,
@@ -337,7 +507,9 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
     }
   }
 
-  // §5.12 — stop : SIGTERM sur le process fils
+  // §5.12 — stop : SIGTERM sur le process fils, puis escalade SIGKILL après KILL_GRACE_MS
+  // (B14 — même escalade que le timeout §5.11 : un fils qui ignore/attrape SIGTERM devait
+  // pouvoir être tué quand même, sinon le run restait actif indéfiniment)
   function stopSession(session) {
     if (!hasActiveRun(session)) return false;
     const run = runs.get(session.activeRunId);
@@ -345,6 +517,14 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
     try {
       run.child.kill('SIGTERM');
     } catch {}
+    if (run.stopKiller) clearTimeout(run.stopKiller);
+    run.stopKiller = setTimeout(() => {
+      run.stopKiller = null;
+      try {
+        run.child.kill('SIGKILL');
+      } catch {}
+    }, KILL_GRACE_MS);
+    if (typeof run.stopKiller.unref === 'function') run.stopKiller.unref();
     return true;
   }
 

@@ -4,7 +4,7 @@
 //  - partie intégration (boot du vrai serveur en process fils, mock de l'API Telegram, faux binaire
 //    vibe, style tests/api.v8.test.js) : job delivery gateway, run manuel → sendMessage reçu côté mock
 //    + exécution enregistrée (status done) ; job delivery session (rétrocompat) ; validations 400/404/409 ;
-//    data/cron-executions.json en 0600 ; audit sans contenu de message.
+//    table cron_executions en base (P5.2) ; audit sans contenu de message.
 // Lancer : env -u LD_LIBRARY_PATH /usr/bin/node --test tests/v9.cron.test.js
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -420,13 +420,16 @@ test('v9 B3 intégration — run manuel d’un job delivery gateway : 202 {runId
   assert.ok(Number.isInteger(ex.durationMs) && ex.durationMs >= 0);
   assert.ok(!('error' in ex) || ex.error == null);
 
-  // persistance : data/cron-executions.json existe, 0600, sans contenu de message
+  // persistance P5.2 : table cron_executions dans state.db (plus de cron-executions.json), sans contenu de message
   const execFile = path.join(base, 'data', 'cron-executions.json');
-  assert.ok(fs.existsSync(execFile));
-  assert.equal(fs.statSync(execFile).mode & 0o777, 0o600);
-  const raw = fs.readFileSync(execFile, 'utf8');
-  assert.ok(!raw.includes(PROMPT_MARK), 'jamais de contenu de message dans cron-executions.json');
-  assert.ok(raw.includes(ex.id));
+  assert.ok(!fs.existsSync(execFile), 'plus de cron-executions.json (P5.2 : table cron_executions en base)');
+  const { openStateDb } = await import('../src/core/db.js');
+  const sdb = openStateDb(path.join(base, 'data'));
+  try {
+    const rows = sdb.prepare('SELECT id, result_summary, error FROM cron_executions').all();
+    assert.ok(rows.some((r) => r.id === (ex.runId || ex.id)), 'exécution persistée dans cron_executions');
+    assert.ok(!JSON.stringify(rows).includes(PROMPT_MARK), 'jamais de contenu de message dans cron_executions');
+  } finally { sdb.close(); }
 
   // audit : cron.run + cron.deliver présents, jamais le contenu du prompt ni le token
   const audit = fs.readFileSync(path.join(base, 'data', 'audit.log'), 'utf8');
@@ -450,7 +453,10 @@ test('v9 B3 intégration — run manuel d’un job delivery gateway : 202 {runId
   // un 2ᵉ run manuel → 2ᵉ exécution, plus récente d'abord
   const run2 = await api('POST', `/api/cron/${jobId}/run`, {});
   assert.equal(run2.status, 202);
-  await waitFor(async () => (await api('GET', `/api/cron/${jobId}/executions`)).json.executions.length >= 2, 10000);
+  await waitFor(async () => {
+    const r = await api('GET', `/api/cron/${jobId}/executions`);
+    return r.json.executions.length >= 2 && r.json.executions[0].status === 'done';
+  }, 10000);
   const exs = (await api('GET', `/api/cron/${jobId}/executions`)).json.executions;
   assert.equal(exs.length, 2);
   assert.equal(exs[0].runId, run2.json.runId, 'récent d’abord');

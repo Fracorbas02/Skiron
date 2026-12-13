@@ -61,12 +61,14 @@ const TOKEN = 'S'.repeat(32);
 
 /* ================= unitaires : resolveRunOptions (pur) ================= */
 
-test('F4 — NATIVE_READONLY_TOOLS exportée : exactement les 10 outils natifs read-only', () => {
+test('F4 — NATIVE_READONLY_TOOLS exportée : exactement les 12 outils natifs read-only', () => {
   assert.deepEqual([...NATIVE_READONLY_TOOLS].sort(), [
     'vcw_cron_list',
     'vcw_kanban_list',
     'vcw_kanban_read',
     'vcw_memory_read',
+    'vcw_notes_read',
+    'vcw_notes_search',
     'vcw_profiles_list',
     'vcw_sessions_read',
     'vcw_sessions_search',

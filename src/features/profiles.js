@@ -5,7 +5,9 @@
  *   profile.toml   métadonnées (display_name, description, kind, model, approval_policy,
  *                  mistral_agent_id, skills[], tools[]) — source de vérité éditable
  *   SOUL.md        personnalité → synchronisée vers ~/.vibe/prompts/<nom>.md (system_prompt_id)
- *   memory/        MEMORY.md + USER.md → copiés dans context/AGENTS.md (lu par vibe à chaque session)
+ *   memory/        MEMORY.md + USER.md → PAS dans context/AGENTS.md : snapshot gelé injecté par
+ *                  Skiron dans le préfixe du prompt au 1er run de chaque session (P4.4) ;
+ *                  SESSIONS.md conservé en lecture seule, jamais réécrit (P4.7)
  *   skills/        skills.txt = manifeste des skills actifs (les skills vivent dans ~/.vibe/skills)
  *   context/       workdir de l'agent (home de travail) + AGENTS.md généré
  *
@@ -34,6 +36,12 @@
  *
  * Sécurité : name ^[A-Za-z0-9_-]{1,64}$ (RE_ID), realpath + contrôle de préfixe, écritures
  * atomiques tmp+rename mode 0600, aucune exécution de shell string, secrets jamais loggés.
+ * F3 (verify-p4) — POST/PUT /api/profiles et /api/profiles/import n'écrivent PLUS MEMORY.md /
+ * USER.md / SOUL.md en direct : les documents fournis passent par writeDoc (core/memory.js :
+ * verrou cross-process P4.2 partagé avec le pont MCP, anti-injection P4.3) après refus explicite
+ * 413 au-delà du plafond du kind P4.1 (maxCharsForKind : memory 4000 / user 2000 car. par
+ * défaut, env VIBECODEWEB_MEMORY_MAX_CHARS / VIBECODEWEB_USER_MAX_CHARS) ; un PUT partiel qui ne
+ * porte pas sur un document ne le réécrit pas (pas de perte concurrente).
  */
 
 import fs from 'node:fs';
@@ -50,6 +58,12 @@ import {
   parseToml,
   vibeHome,
 } from './mcp.js';
+// F3 (verify-p4) — les documents mémoire/persona écrits par les routes profil (POST/PUT/import)
+// passent par writeDoc de core/memory.js : verrou cross-process P4.2 (<file>.lock, partagé avec le
+// pont MCP), validation anti-injection P4.3, écriture atomique tmp+rename 0600, plafond du kind
+// P4.1 (maxCharsForKind : memory 4000 / user 2000 / soul MAX_DOC_CHARS, surchargeables en env).
+// core/memory.js est importé en LECTURE seule ici (aucun cycle d'imports).
+import { writeDoc, maxCharsForKind, validateEntryContent } from '../core/memory.js';
 
 const RE_SKILL_NAME = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 const RE_MISTRAL_AGENT_ID = /^ag_[A-Za-z0-9_-]+$/;
@@ -285,29 +299,50 @@ function vibePromptMd(p) {
     `Réponds en français, de façon concise et sourcée.\n\n` +
     `## Mémoire persistante (façon Hermes)\n` +
     `Ce profil a une mémoire sur disque : ~/.vibecodeweb/profiles/${p.name}/memory/.\n` +
-    `- Ta mémoire (MEMORY.md + USER.md + SESSIONS.md) est injectée dans chaque session via AGENTS.md.\n` +
-    `- Quand un échange contient une info importante (décision, config, préférence, procédure, URL),\n` +
-    `  résume-la et ajoute-la toi-même avec l'outil MCP \`vcw_memory_write\` (params : profile="${p.name}", content="…", kind="memory"|"user"|"soul", kind optionnel = "memory").\n` +
-    `- \`vcw_memory_read\` (params : profile="${p.name}", kind?) et \`vcw_soul_read\` (param profile) relisent la mémoire / la persona.\n` +
-    `- \`vcw_sessions_search\` (param q) retrouve le plein texte des conversations passées.\n` +
+    `- Ta mémoire (MEMORY.md + USER.md) est injectée par Skiron dans le prompt au premier run de chaque\n` +
+    `  session (instantané gelé, réutilisé tel quel pour tous les runs de la session : ce que tu écris en\n` +
+    `  cours de session n'apparaît que dans la session suivante). Elle n'est PAS dans context/AGENTS.md.\n` +
+    `- Tiens-la à jour toi-même, sans attendre qu'on te le demande, avec l'outil MCP \`vcw_memory\`\n` +
+    `  (action add | patch | remove ; kind "memory" pour l'essentiel à retenir, "user" pour ce que tu sais de l'utilisateur) :\n` +
+    `  préférences et corrections de l'utilisateur, faits stables sur son environnement, décisions, leçons tirées d'une erreur.\n` +
+    `- \`vcw_memory_read\` (kind?) et \`vcw_soul_read\` relisent la mémoire / la persona telles qu'elles sont sur disque.\n` +
+    `- Notes (base illimitée, recherchable) : pour un contenu long ou détaillé (rapport, veille, procédure,\n` +
+    `  résultats d'analyse), \`vcw_notes_add\` (title, body, tags?) ; \`vcw_notes_search\` (q?, tag?) avant de\n` +
+    `  refaire un travail ; \`vcw_notes_read\` / \`vcw_notes_update\` (append) / \`vcw_notes_remove\`. Les notes ne sont\n` +
+    `  pas injectées automatiquement : garde dans la mémoire courte une ligne qui renvoie aux notes importantes.\n` +
+    `- \`vcw_sessions_search\` (param q, filtre profile) retrouve le plein texte des conversations passées\n` +
+    `  (SESSIONS.md n'est plus alimenté automatiquement : le passé vit dans la recherche FTS).\n` +
     `- Self-improvement (façon Hermes) : quand tu établis une procédure réutilisable (debug,\n  déploiement, revue de code…), écris-la TOI-MÊME en skill avec \`vcw_skill_write\`\n  (params : name, description, content) dans ~/.vibe/skills/<name>/SKILL.md.\n` +
-    `- Skiron indexe aussi automatiquement chaque session terminée dans memory/SESSIONS.md.\n`
+    `- Le passé des sessions se retrouve avec \`vcw_sessions_search\` (pas de résumé auto en SESSIONS.md).\n`
   );
 }
 
-function contextAgentsMd(p) {
+// P4.4 — ce fichier ne contient PLUS la mémoire (MEMORY.md / USER.md / SESSIONS.md) :
+// Skiron injecte le snapshot mémoire gelé dans le préfixe du prompt au premier run de
+// chaque session (réutilisé tel quel ensuite), quel que soit le workdir — le recopier
+// ici provoquerait une double injection. SESSIONS.md reste consultable en lecture seule
+// (affichage profil, vcw_profile_memory) ; le passé est interrogeable via
+// vcw_sessions_search (recherche FTS filtrable par profil).
+// Exportée aussi pour le pont MCP (src/mcp-tools-server.js, F4 verify-p4) : memoryPostWrite
+// régénère le MÊME AGENTS.md (pointeur sans mémoire) après une écriture par le pont.
+export function contextAgentsMd(p) {
   return (
     `# Contexte du profil « ${p.displayName || p.name} » — généré par Skiron\n\n` +
     `## Outils MCP vcw_* disponibles dans chaque session (serveur « vcw-tools »)\n\n` +
-    `- Mémoire : \`vcw_memory_write {profile, content, kind?}\` (écris toi-même les infos importantes ; kind = memory|user|soul, défaut memory),\n` +
-    `  \`vcw_memory_read {profile, kind?}\`, \`vcw_soul_read {profile}\`, \`vcw_memory_search {q}\`, \`vcw_profile_memory {name}\`, \`vcw_profiles_list\`.\n` +
-    `- Sessions : \`vcw_sessions_search {q}\`, \`vcw_sessions_read {sessionId}\`, \`vcw_sessions_fork {sessionId}\`.\n` +
+    `- Mémoire : \`vcw_memory {action: add|patch|remove, kind?: memory|user, text|find+replace|contains}\` —\n` +
+    `  tiens-la à jour toi-même, sans attendre qu'on te le demande (préférences, faits stables, décisions, leçons) ;\n` +
+    `  \`vcw_memory_read {kind?}\`, \`vcw_soul_read\`, \`vcw_memory_search {q}\`, \`vcw_profile_memory {name}\`, \`vcw_profiles_list\`.\n` +
+    `- Notes (base illimitée, recherchable) : \`vcw_notes_add {title, body, tags?}\` pour tout contenu long (rapport,\n` +
+    `  veille, procédure) ; \`vcw_notes_search {q?, tag?}\` avant de refaire un travail ; \`vcw_notes_read/update/remove {id}\`.\n` +
+    `- Sessions : \`vcw_sessions_search {q}\` (filtrable par profil), \`vcw_sessions_read {sessionId}\`, \`vcw_sessions_fork {sessionId}\`.\n` +
     `- Kanban : \`vcw_kanban_list/next/add/claim/move/read\`. Skills : \`vcw_skills_list/read\`.\n` +
     `- Cron : \`vcw_cron_list\`. Délégation : \`vcw_delegate {task}\`.\n` +
     `- Détail : skill \`vcw-tools\` (voir ~/.vibe/skills/vcw-tools/SKILL.md).\n\n` +
-    `## Mémoire de l'agent (MEMORY.md)\n\n${(p.memory || '').trim() || '(vide)'}\n\n` +
-    `## Profil utilisateur (USER.md)\n\n${(p.user || '').trim() || '(vide)'}\n\n` +
-    `## Sessions récentes (SESSIONS.md)\n\n${(p.sessions || '').trim() || '(vide)'}\n`
+    `## Note sur la mémoire\n\n` +
+    `La mémoire du profil (MEMORY.md / USER.md) n'est PAS recopiée dans ce fichier : Skiron\n` +
+    `l'injecte dans le préfixe du prompt au premier run de chaque session (snapshot gelé,\n` +
+    `réutilisé tel quel pour tous les runs de la session). Le passé des sessions se retrouve\n` +
+    `avec \`vcw_sessions_search\` ; un éventuel SESSIONS.md reste lisible en lecture seule.\n`
   );
 }
 
@@ -320,6 +355,31 @@ async function syncVibe(ctx, p) {
   await writeAtomic(path.join(vd.prompts, `${p.name}.md`), vibePromptMd(p));
 }
 
+/* v9.2 — guérison au boot : tout TOML d'agent existant d'un profil Skiron doit contenir les
+ * globs '*vcw_*' et '*vcwx_*' dans enabled_tools (§39), pour ne jamais bloquer les outils MCP
+ * du serveur « vibecodeweb-tools » (natifs vcw_* + custom vcwx_*). On AJOUTE ce qui manque,
+ * on ne retire jamais rien (les ajouts manuels sont préservés). Sans liste enabled_tools,
+ * rien à faire (défaut vibe = tous les outils). Best-effort : ne bloque jamais le boot. */
+function healAgentTomls(ctx) {
+  try {
+    const vd = vibeDirs(ctx);
+    for (const p of listProfiles(ctx)) {
+      if (p.kind === 'mistral' || !p.hasVibeAgent) continue;
+      const file = path.join(vd.agents, `${p.name}.toml`);
+      let raw;
+      try { raw = fs.readFileSync(file, 'utf8'); } catch { continue; }
+      const m = /^enabled_tools\s*=\s*\[([^\]]*)\]/m.exec(raw);
+      if (!m) continue;
+      const items = m[1].split(',').map((s) => s.trim()).filter(Boolean);
+      const missing = ['*vcw_*', '*vcwx_*'].filter((g) => !items.includes(`"${g}"`) && !items.includes(g));
+      if (missing.length === 0) continue;
+      const newLine = `enabled_tools = [${[...items, ...missing.map((g) => `"${g}"`)].join(', ')}]`;
+      fs.writeFileSync(file, raw.replace(m[0], newLine), { mode: 0o600 });
+      try { ctx.logger && ctx.logger.info(`profiles: TOML agent « ${p.name} » guéri au boot (+${missing.join(', ')})`); } catch { /* ignore */ }
+    }
+  } catch { /* best-effort */ }
+}
+
 async function removeVibeSync(ctx, name) {
   const vd = vibeDirs(ctx);
   for (const f of [path.join(vd.agents, `${name}.toml`), path.join(vd.prompts, `${name}.md`)]) {
@@ -328,31 +388,68 @@ async function removeVibeSync(ctx, name) {
 }
 
 async function writeProfile(ctx, p) {
-  if (p.color === undefined) {
-    let cur = '';
-    try { if (profileDir(ctx, p.name)) cur = readProfile(ctx, p.name).color || ''; } catch { /* nouveau profil */ }
-    p = { ...p, color: cur };
+  // F3 (verify-p4) — validation des documents mémoire/persona AVANT toute écriture (un payload
+  // rejeté ne laisse aucun fichier derrière, POST create propre) :
+  //   - P4.3 : validateEntryContent sur chaque document fourni (soul|memory|user) ;
+  //   - P4.1 : refus explicite (413, cohérent P4.2) au-delà du plafond du kind
+  //     (maxCharsForKind : memory 4000, user 2000, soul MAX_DOC_CHARS — surchargeables en env),
+  //     PAS de troncature automatique.
+  // Un champ undefined (PUT partiel / synchro agent) = document INCHangé : on ne réécrit PAS
+  // MEMORY.md/USER.md/SOUL.md depuis une copie lue avant → pas de perte face à une écriture
+  // concurrente du pont MCP (qui lui verrouille, P4.2).
+  for (const kind of ['soul', 'memory', 'user']) {
+    const content = kind === 'soul' ? p.soul : kind === 'memory' ? p.memory : p.user;
+    if (content === undefined) continue;
+    if (typeof content !== 'string') {
+      throw new HttpError(400, 'bad_request', `${kind} invalide (chaîne requise)`);
+    }
+    validateEntryContent(content); // P4.3 — erreur duck-typée {status:400} reconnue par le kit
+    const max = maxCharsForKind(kind); // P4.1 — plafond du kind (document entier)
+    if (content.length > max) {
+      const hint = kind === 'memory' ? 'VIBECODEWEB_MEMORY_MAX_CHARS' : kind === 'user' ? 'VIBECODEWEB_USER_MAX_CHARS' : 'MAX_DOC_CHARS';
+      throw new HttpError(
+        413,
+        'too_large',
+        `document « ${kind} » trop grand : ${content.length} car. > plafond ${max} car. (${hint}) — réduisez le contenu, aucune troncature automatique (cohérent P4.2)`
+      );
+    }
   }
+  let current = null;
+  try { if (profileDir(ctx, p.name)) current = readProfile(ctx, p.name); } catch { current = null; }
+  if (p.color === undefined) {
+    p = { ...p, color: current ? (current.color || '') : '' };
+  }
+  // soul effectif pour la synchro vibe (prompt ~/.vibe/prompts/<name>.md) : champ fourni, sinon
+  // SOUL.md actuel du disque (inchangé quand le PUT ne porte pas sur la persona)
+  const soulEff = p.soul !== undefined ? p.soul : (current ? (current.soul || '') : '');
   const root = profilesRoot(ctx);
   const dir = path.join(root, p.name);
   fs.mkdirSync(path.join(dir, 'memory'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'skills'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'context'), { recursive: true });
   await writeAtomic(path.join(dir, 'profile.toml'), profileToToml(p));
-  await writeAtomic(path.join(dir, 'SOUL.md'), p.soul || '');
-  await writeAtomic(path.join(dir, 'memory', 'MEMORY.md'), p.memory || '');
-  await writeAtomic(path.join(dir, 'memory', 'USER.md'), p.user || '');
+  // F3 — écritures des documents via writeDoc (core/memory.js) : verrou cross-process P4.2
+  // (<file>.lock, même mutex que le pont MCP), re-validation P4.3, atomique tmp+rename 0600.
+  // profile.toml vient d'être écrit → le profil est connu de writeDoc (profileDirOrNull).
+  for (const kind of ['soul', 'memory', 'user']) {
+    const content = kind === 'soul' ? p.soul : kind === 'memory' ? p.memory : p.user;
+    if (content === undefined) continue; // non fourni → document inchangé
+    const w = await writeDoc(ctx, p.name, kind, content);
+    if (!w) throw new HttpError(404, 'not_found', `profil « ${p.name} » introuvable`);
+  }
   await writeAtomic(path.join(dir, 'skills', 'skills.txt'), (p.skills || []).join('\n') + (p.skills && p.skills.length ? '\n' : ''));
   await writeAtomic(path.join(dir, 'context', 'AGENTS.md'), contextAgentsMd(p));
-  await syncVibe(ctx, p);
+  await syncVibe(ctx, { ...p, soul: soulEff });
   return readProfile(ctx, p.name);
 }
 
 /* ================= v9 §48.1 — régénération du contexte après édition mémoire =================
  * Utilisé par src/features/memory.js (PUT /api/profiles/:name/memory/:kind) : régénère
- * profiles/<name>/context/AGENTS.md depuis l'état courant du profil (mémoire à jour, injectée
- * par vibe à la prochaine session). Option withVibeSync:true (kind 'soul') → resynchronise aussi
- * le TOML agent + le prompt vibe (~/.vibe/prompts/<name>.md = SOUL.md). */
+ * profiles/<name>/context/AGENTS.md depuis l'état courant du profil. P4.4 : AGENTS.md ne
+ * contient PLUS la mémoire (elle est injectée par Skiron dans le préfixe du prompt au
+ * premier run de chaque session — snapshot gelé) → simple pointeur à la place.
+ * Option withVibeSync:true (kind 'soul') → resynchronise aussi le TOML agent + le prompt
+ * vibe (~/.vibe/prompts/<name>.md = SOUL.md). */
 export async function refreshProfileContext(ctx, name, { withVibeSync = false } = {}) {
   const p = readProfile(ctx, name); // 404 si profil absent
   const dir = profileDir(ctx, name);
@@ -416,7 +513,10 @@ export async function ensureProfileFromAgent(ctx, name, fields = {}) {
       user: '',
     });
   }
-  // mise à jour partielle : merge sur le profil courant, champs fournis uniquement
+  // mise à jour partielle : merge sur le profil courant, champs fournis uniquement.
+  // F3 (verify-p4) — soul/memory/user non fournis → undefined → writeProfile laisse les
+  // documents disque INCHANGÉS (pas de réécriture depuis une copie lue avant → pas de perte
+  // face à une écriture concurrente du pont MCP sous verrou P4.2).
   const current = readProfile(ctx, name);
   const pickStr = (v, cur, fallback) => (typeof v === 'string' ? v : (cur !== undefined && cur !== null ? cur : fallback));
   return writeProfile(ctx, {
@@ -429,9 +529,9 @@ export async function ensureProfileFromAgent(ctx, name, fields = {}) {
     mistralAgentId: current.mistralAgentId || '',
     skills: Array.isArray(f.skills) ? f.skills.map(String) : (current.skills || []),
     tools: Array.isArray(f.tools) ? f.tools.map(String) : (current.tools || []),
-    soul: f.soul !== undefined ? f.soul : (current.soul || ''), // jamais écrasé si undefined
-    memory: current.memory || '',
-    user: current.user || '',
+    soul: f.soul, // undefined → SOUL.md jamais écrasé si non fourni (conservé tel quel)
+    memory: undefined, // conservé sur disque
+    user: undefined, // conservé sur disque
   });
 }
 
@@ -570,44 +670,15 @@ function createSessionForProfile(ctx, p) {
 }
 
 /* ================= mémoire auto des sessions (façon Hermes) =================
- * À chaque run terminé en "done" sur une session liée à un profil, on indexe la session dans
- * profiles/<nom>/memory/SESSIONS.md (date, titre, extrait question/réponse) et on régénère
- * context/AGENTS.md → la mémoire est de nouveau injectée dans la PROCHAINE session du profil. */
-const SESSIONS_MAX = 200_000;
-
+ * P4.7 — FIN de SESSIONS.md : à chaque run terminé en "done" sur une session liée à un
+ * profil, le hook n'écrit PLUS aucun résumé dans profiles/<nom>/memory/SESSIONS.md et ne
+ * régénère plus context/AGENTS.md (qui ne contient de toute façon plus la mémoire, P4.4).
+ * Le passé est consultable par la recherche FTS vcw_sessions_search (filtrable par profil).
+ * Un SESSIONS.md existant est CONSERVÉ tel quel (lecture seule : affichage profil,
+ * vcw_profile_memory) — jamais supprimé, jamais réécrit. */
 function sessionMemoryHook(ctx) {
-  return (session, state) => {
-    if (state !== 'done' || !session || !session.profile) return;
-    const name = session.profile;
-    if (!RE_ID.test(name)) return;
-    let dir;
-    try { dir = profileDir(ctx, name); } catch { return; }
-    if (!dir) return;
-    const entries = Array.isArray(session.entries) ? session.entries : [];
-    const lastUser = [...entries].reverse().find((e) => e && (e.role === 'user' || e.type === 'user'));
-    const lastAssistant = [...entries].reverse().find((e) => e && (e.role === 'assistant' || e.type === 'assistant' || e.type === 'message'));
-    const txt = (e) => String((e && (e.text || e.content)) || '').replace(/\s+/g, ' ').trim();
-    const when = new Date().toISOString().slice(0, 16).replace('T', ' ');
-    const line =
-      `\n## ${when} — ${String(session.title || 'sans titre').slice(0, 80)}\n` +
-      `- Question : ${(txt(lastUser) || '(—)').slice(0, 200)}\n` +
-      `- Réponse : ${(txt(lastAssistant) || '(—)').slice(0, 300)}\n`;
-    try {
-      const memDir = path.join(dir, 'memory');
-      fs.mkdirSync(memDir, { recursive: true });
-      const f = path.join(memDir, 'SESSIONS.md');
-      let cur = '';
-      try { cur = fs.readFileSync(f, 'utf8'); } catch { /* absent */ }
-      let next = cur + line;
-      if (next.length > SESSIONS_MAX) next = next.slice(next.length - SESSIONS_MAX);
-      fs.writeFileSync(f, next, { mode: 0o600 });
-      // régénère context/AGENTS.md avec la mémoire à jour (lu par vibe à la prochaine session)
-      const p = readProfile(ctx, name);
-      fs.mkdirSync(path.join(dir, 'context'), { recursive: true });
-      fs.writeFileSync(path.join(dir, 'context', 'AGENTS.md'), contextAgentsMd(p), { mode: 0o600 });
-    } catch (e) {
-      ctx.logger.warn('mémoire session profil', name, ':', String((e && e.message) || e).slice(0, 150));
-    }
+  return () => {
+    // P4.7 — no-op volontaire : aucune écriture de SESSIONS.md en fin de run.
   };
 }
 
@@ -625,8 +696,10 @@ export function register(ctx) {
   const { app } = ctx;
 
   ensureBundledSkills(ctx); // v9.2 — skills bundled du repo (vcw-tools…) installées si absentes
+  healAgentTomls(ctx); // v9.2 — guérison au boot des TOML agent existants (+ '*vcw_*', '*vcwx_*')
 
-  // hook mémoire : indexe chaque session terminée dans la mémoire du profil
+  // hook mémoire de fin de run : P4.7, no-op (plus d'écriture de SESSIONS.md — le passé est
+  // consultable via la recherche FTS vcw_sessions_search filtrable par profil)
   if (ctx.vibe && typeof ctx.vibe.onRunFinished === 'function') {
     ctx.vibe.onRunFinished(sessionMemoryHook(ctx));
   }
@@ -705,7 +778,10 @@ export function register(ctx) {
     const { res, body, ip } = c;
     const name = c.params.name;
     const current = readProfile(ctx, name); // 404 si absent
-    const v = validateProfilePayload({ ...current, ...body, name }, { partial: true });
+    // F3 (verify-p4) — on valide SEULEMENT les champs fournis par le body (partial) : les documents
+    // mémoire/persona NON fournis restent undefined → writeProfile ne les réécrit PAS (pas de perte
+    // face à une écriture concurrente du pont MCP sous verrou P4.2).
+    const v = validateProfilePayload(body, { partial: true });
     if (v.model) checkModel(ctx, v.model);
     const p = await writeProfile(ctx, {
       name,
@@ -718,9 +794,9 @@ export function register(ctx) {
       skills: v.skills !== undefined ? v.skills : (current.skills || []),
       tools: v.tools !== undefined ? v.tools : (current.tools || []),
       color: v.color !== undefined ? v.color : (current.color || ''),
-      soul: v.soul !== undefined ? v.soul : (current.soul || ''),
-      memory: v.memory !== undefined ? v.memory : (current.memory || ''),
-      user: v.user !== undefined ? v.user : (current.user || ''),
+      soul: v.soul, // undefined → SOUL.md inchangé
+      memory: v.memory, // undefined → MEMORY.md inchangé
+      user: v.user, // undefined → USER.md inchangé
     });
     auditCall(ctx, ip, 'profile.update', name, Object.keys(v).join(','));
     sendJson(res, 200, { profile: p });
@@ -816,4 +892,4 @@ export function register(ctx) {
   }));
 }
 
-export const __test = { vibeAgentToml, existingAgentTools, syncVibe, ensureBundledSkills };
+export const __test = { vibeAgentToml, existingAgentTools, syncVibe, ensureBundledSkills, healAgentTomls, sessionMemoryHook };

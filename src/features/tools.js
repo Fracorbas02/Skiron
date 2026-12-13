@@ -32,7 +32,8 @@
  *   - GET    /api/tools/export     → JSON téléchargeable (Content-Disposition: attachment)
  *   - POST   /api/tools/import     → body { tools:[...] } → merge par name (remplace l'existant)
  *   - POST   /api/tools/install    → `vibe mcp add vibecodeweb-tools --transport stdio
- *                                     --command <node> <abs>/src/mcp-tools-server.js`
+ *                                     --command <node> [--arg --disable-warning=ExperimentalWarning]
+ *                                     --arg <abs>/src/mcp-tools-server.js`
  *                                     (idempotent : test via la config = source de GET /api/mcp)
  *
  * Validations strictes §13.4 : name ^[a-z][a-z0-9_]{1,63}$, type http|command,
@@ -168,6 +169,12 @@ const TOOL_TYPES = ['http', 'command'];
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']; // whitelist §13.4
 const RE_HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/; // token HTTP (RFC 9110)
 const MAX_DESC = 2000;
+// P2.2b — le binaire node s'appelle aussi « nodejs » (paquet Debian) : node, node.exe,
+// nodejs, nodejs.exe, node.js (testé sur la BASENAME de process.execPath, casse-insensitive).
+export const RE_NODE_BIN = /^(node|nodejs)(\.exe|js)?$/i;
+export function isNodeBinary(execPath) {
+  return RE_NODE_BIN.test(path.basename(String(execPath || '')));
+}
 const MAX_PARAMS_JSON = 16_000;
 const MAX_HEADERS = 32;
 const MAX_HEADER_VALUE = 4096;
@@ -179,14 +186,41 @@ const INSTALL_NAME = 'vibecodeweb-tools';
 
 /* §40 — purge du cache de descripteurs MCP de vibe pour notre serveur.
  * vibe met en cache les tools/list de chaque serveur MCP sous
- * <vibeHome>/logs/mcp-descriptors/{unified,legacy}/… (TTL 24 h), avec une clé =
+ * ~/.vibe/logs/mcp-descriptors/{unified,legacy}/… (TTL 24 h), avec une clé =
  * fingerprint de la CONFIG du serveur (pas du code). Conséquence : si
- * mcp-tools-server.js évolue (nouvel outil vcwx_*), les sessions existantes
- * continuent de voir les vieux outils jusqu'à expiration du cache.
- * En purgeant ces entrées à chaque (ré)installation du pont, la prochaine
- * session vibe re-découvre les outils à jour. */
-function purgeMcpDescriptorCache(ctx) {
-  const root = path.join(vibeHome(), 'logs', 'mcp-descriptors');
+ * mcp-tools-server.js évolue (nouvel outil, description réécrite), vibe continue de
+ * présenter au modèle les vieux outils jusqu'à expiration du cache.
+ * Purge : (a) à chaque (ré)installation du pont (route tools install) ; (b) AU BOOT du serveur,
+ * uniquement si le cache est périmé, c.-à-d. si un outil natif y manque ou y a une description /
+ * un schéma différent (purgeStaleMcpDescriptorCache). La session vibe suivante re-découvre alors
+ * les outils à jour.
+ * Racines : vibeHome() désigne le dossier PARENT de .vibe dans Skiron (cf. config.toml, agents) →
+ * <vibeHome>/.vibe/logs/mcp-descriptors ; <vibeHome>/logs/mcp-descriptors est aussi parcouru au cas
+ * où VIBE_HOME pointerait directement sur le dossier .vibe (convention de vibe). Seuls les fichiers
+ * JSON dont sourceName = « vibecodeweb-tools » sont supprimés. */
+function mcpDescriptorRoots() {
+  const h = vibeHome();
+  return [...new Set([path.join(h, '.vibe', 'logs', 'mcp-descriptors'), path.join(h, 'logs', 'mcp-descriptors')])];
+}
+
+// vrai si le cache ne correspond plus aux outils natifs exposés par le pont
+function descriptorCacheIsStale(doc) {
+  const list = doc && Array.isArray(doc.descriptors) ? doc.descriptors : [];
+  const byName = new Map();
+  for (const d of list) {
+    const n = d && (d.remoteName || d.name);
+    if (typeof n === 'string') byName.set(n, d);
+  }
+  for (const t of NATIVE_TOOLS) {
+    const d = byName.get(t.name);
+    if (!d) return true;
+    if (d.description !== t.description) return true;
+    if (JSON.stringify(d.inputSchema) !== JSON.stringify(t.inputSchema)) return true;
+  }
+  return false;
+}
+
+function purgeMcpDescriptorCache(ctx, { onlyIfStale = false } = {}) {
   let purged = 0;
   const walk = (dir, depth) => {
     let entries = [];
@@ -201,16 +235,21 @@ function purgeMcpDescriptorCache(ctx) {
       try {
         const d = JSON.parse(fs.readFileSync(p, 'utf8'));
         const src = d.sourceName || d.source_name || '';
-        if (src === INSTALL_NAME) {
-          fs.unlinkSync(p);
-          purged++;
-        }
+        if (src !== INSTALL_NAME) continue;
+        if (onlyIfStale && !descriptorCacheIsStale(d)) continue;
+        fs.unlinkSync(p);
+        purged++;
       } catch { /* fichier illisible : on ignore */ }
     }
-  }
-  walk(root, 0);
-  if (purged && ctx.logger) ctx.logger.info(`tools: cache descripteurs MCP « ${INSTALL_NAME} » purgé (${purged} entrée(s)) — les nouveaux outils (vcw_* natifs, vcwx_* perso) seront découverts à la prochaine session`);
+  };
+  for (const root of mcpDescriptorRoots()) walk(root, 0);
+  if (purged && ctx.logger) ctx.logger.info(`tools: cache descripteurs MCP « ${INSTALL_NAME} » purgé (${purged} entrée(s)) — les outils à jour (vcw_* natifs, vcwx_* perso) seront découverts à la prochaine session vibe`);
   return purged;
+}
+
+/** Au boot : purge le cache vibe de notre serveur MCP s'il ne correspond plus aux outils natifs. */
+export function purgeStaleMcpDescriptorCache(ctx) {
+  try { return purgeMcpDescriptorCache(ctx, { onlyIfStale: true }); } catch { return 0; }
 }
 
 // Chemin absolu du pont MCP lancé par vibe (<racine>/src/mcp-tools-server.js)
@@ -434,6 +473,8 @@ export { checkTemplateSafe, isNegativeNumber, RE_PLACEHOLDER, buildArgv, isDange
 export function register(ctx) {
   const { app } = ctx;
   const store = createToolsStore(ctx);
+  // §40 — cache de descripteurs vibe périmé (outils ajoutés / descriptions réécrites) → purgé au boot
+  purgeStaleMcpDescriptorCache(ctx);
   // S7f — dataDir transmis à la validation (règle 5 : protection du DATA_DIR à l'enregistrement)
   const dd = dataDir(ctx);
 
@@ -599,9 +640,16 @@ export function register(ctx) {
       'mcp', 'add', INSTALL_NAME,
       '--transport', 'stdio',
       '--command', process.execPath,
-      '--arg', MCP_SERVER_PATH,
-      '--env', `VIBECODEWEB_DATA_DIR=${dataDir(ctx)}`,
     ];
+    // P2.1 — le pont est lancé en invocation node DIRECTE (--command = binaire node) :
+    // on passe --disable-warning=ExperimentalWarning en 1er --arg (avant le chemin du
+    // script, sinon node le prendrait pour un argv du script) pour masquer l'avertissement
+    // « SQLite is experimental » de node:sqlite côté pont MCP (Node >= 22.13).
+    // P2.2b — « nodejs » (Debian) matche aussi (isNodeBinary : node/nodejs[.exe|.js]).
+    if (isNodeBinary(process.execPath)) {
+      cliArgs.push('--arg', '--disable-warning=ExperimentalWarning');
+    }
+    cliArgs.push('--arg', MCP_SERVER_PATH, '--env', `VIBECODEWEB_DATA_DIR=${dataDir(ctx)}`);
     if (homeDir) cliArgs.push('--env', `VIBECODEWEB_HOME_DIR=${homeDir}`);
     const r = await runVibe(ctx, cliArgs);
     if (r.code !== 0) {
@@ -694,4 +742,6 @@ export const __test = {
   validateCommand,
   createToolsStore,
   listMcpServers,
+  RE_NODE_BIN,
+  isNodeBinary,
 };

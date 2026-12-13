@@ -93,10 +93,36 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { sanitizedChildEnv } from './core/config.js';
+import { searchSessions, snippetAround, snippetForQuery, entryIndexText, foldText, entryText } from './core/search.js'; // P2.8 — recherche FTS5 (module pur, aucun import node:sqlite → aucun cycle avec le garde-fou boot) ; P2.res — entryIndexText/foldText pour le repli anti-fuite ; F15/B12 — entryText (gère text ET content) pour la réponse du sous-agent délégué
 import { isBlockedIp, safeLookup } from './core/netguard.js'; // SSRF VULN-01 (définitions déplacées dans core/netguard.js)
 import { withLockSync } from './core/lock.js'; // M9 — verrou cross-process partagé avec l'API web
-import { readDoc, writeDoc, RE_KIND, MEMORY_KINDS } from './core/memory.js'; // v9 §48.1 — mémoire/persona des profils
-import { writeSkillFile } from './core/skillsmd.js'; // v9 — self-improvement : vcw_skill_write
+import { readDoc, writeDoc, addEntry, patchEntry, removeEntry, maxCharsForKind, validateEntryContent, RE_KIND, MEMORY_KINDS } from './core/memory.js'; // v9 §48.1 + P4.1/P4.2/P4.3 — mémoire/persona des profils (entrées « § », plafonds, verrou, anti-injection) ; P4.5 : validateEntryContent à l'enfilage
+import { addNote, getNote, updateNote, removeNote, searchNotes, NOTES_SEARCH_MAX } from './core/notes.js'; // notes de l'agent (state.db v6) : mémoire d'archive illimitée, outils vcw_notes_*
+// P5.3/P5.4 — cron depuis le chat (parseur FR/EN, store partagé data/cron.json) + envoi de
+// messages vers une room gateway (outbox data/gateway-outbox.json livrée par le serveur)
+import { parseSchedule, parseScheduleText, parseCronExpr, nextRunFor, validateDelivery, validateTimezone } from './core/cron.js';
+// P5.5 — PAS d'import de core/runopts.js ici : runopts.js importe NATIVE_TOOLS de CE fichier
+// (cycle). Sanitizer de budget local, mêmes bornes que runopts.js (V9_BUDGET_MAX_PRICE_MAX=1000,
+// V9_BUDGET_MAX_TOKENS_MAX=1e9) :
+function sanitizeJobBudget(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const out = {};
+  if (typeof v.maxPrice === 'number' && Number.isFinite(v.maxPrice) && v.maxPrice >= 0 && v.maxPrice <= 1000) out.maxPrice = v.maxPrice;
+  if (typeof v.maxTokens === 'number' && Number.isFinite(v.maxTokens) && v.maxTokens >= 0 && v.maxTokens <= 1_000_000_000) out.maxTokens = v.maxTokens;
+  return Object.keys(out).length > 0 ? out : null;
+}
+import { PAIRING_PLATFORMS, normalizePairingState, gateApplies, isApproved } from './core/pairing.js'; // P5.4 — gate « room approuvée » côté pont (miroir de gateway.js)
+// v9 — self-improvement : vcw_skill_write ; P4.5 : validateSkillName/MAX_SKILL_CONTENT à l'enfilage
+import { writeSkillFile, validateSkillName, MAX_SKILL_CONTENT } from './core/skillsmd.js';
+// F4 (verify-p4) — AGENTS.md du contexte régénéré par le pont = MÊME construction que l'UI
+// (contextAgentsMd de src/features/profiles.js, P4.4 : pointeur SANS contenu mémoire — le
+// snapshot gelé injecté via le prompt au 1er run reste la seule injection). Import lecture seule :
+// profiles.js n'importe jamais le pont (aucun cycle ; tools.js importe NATIVE_TOOLS ici, pas l'inverse).
+import { contextAgentsMd } from './features/profiles.js';
+// P2.9 — le pont travaille directement sur data/state.db (WAL + busy_timeout + tx() avec
+// retry) : la concurrence multi-process avec le serveur est gérée par SQLite (corrige B1 :
+// le fork écrit DANS la base, il n'est plus écrasé par un sessions.json écrit en parallèle).
+// PAS d'import statique de core/db.js ici (voir le commentaire au niveau de initSessionsStore).
 // Audit S7d/S7e/S7f/S7g — source UNIQUE de la règle shell-safe (checkTemplateSafe + buildArgv + argToString +
 // isNegativeNumber + isDangerousProgram + RE_DANGEROUS_PROGRAM + RE_PLACEHOLDER + SAFE_PROGRAMS +
 // isSafeProgram + isBlockedUrl + wordHitsDataDir + RE_SCHEME + DANGEROUS_OPTIONS +
@@ -119,6 +145,12 @@ import {
   DANGEROUS_OPTION_FRAGMENTS,
   isDangerousOption,
 } from './core/shellsafe.js';
+
+// P2.2b — umask restrictif posé AU PREMIER OCTET du process : ce pont ouvre data/state.db et ses
+// fichiers -wal/-shm (P2.9) ainsi que tools.json / kanban.json / les mémoires profils — tout
+// fichier créé par ce process naît au plus en 0600/0700, même si l'umask système est permissif.
+// La fenêtre de perms entre la création du fichier et le chmod 0600 est ainsi éliminée.
+process.umask(0o077);
 
 /* ================= Config ================= */
 
@@ -145,7 +177,12 @@ const MEM_CTX = { config: { homeDir: HOME_DIR } };
  * HÉRITÉES par ce pont MCP fils :
  *   - VCW_RUN_PROFILE : profil actif de la session du run (session.profile || session.agent) ;
  *   - VCW_RUN_SOURCE  : 'web' | 'gateway:<platform>[:<chatId>]' | 'cron:<jobId>' | autre source ;
- *   - VCW_RUN_CHAT    : roomId si la source est gateway.
+ *   - VCW_RUN_CHAT    : roomId si la source est gateway ;
+ *   - VCW_RUN_SESSION : id de la session du run (F15/B12 : parent_session_id de la session enfant
+ *                       créée par vcw_delegate) ;
+ *   - VCW_RUN_WORKDIR : workdir de la session du run (F15/B12 : cwd du sous-run délégué —
+ *                       lecture seule par défaut, ou worktree git via `vibe --worktree` si le
+ *                       workdir est un dépôt git).
  * Règles appliquées ici quand un contexte de run est présent (VCW_RUN_SOURCE défini) :
  *   - vcw_memory_write / vcw_soul_read / vcw_memory_read / vcw_profile_memory : le paramètre
  *     profile (name) est IGNORÉ et forcé à VCW_RUN_PROFILE ; une ÉCRITURE vers un autre profil →
@@ -166,13 +203,18 @@ const MEM_CTX = { config: { homeDir: HOME_DIR } };
  *     visibles/forkables ; 'cron:<jobId>' → sessions du même job ; 'web' → accès complet
  *     (comportement actuel) ; toute autre source (team…) → sessions de la même source uniquement.
  *     Fail-closed si la room est introuvable.
- *   - vcw_skill_write : refusé quand le contexte de run vient d'une source NON « web » (gateway,
- *     cron, système, équipe…) — l'empoisonnement persistant de skills (préchargées dans toutes
- *     les futures sessions) est réservé à la source web (admin) ;
+ *   - vcw_skill_write : en contexte de run non-web, soumis à la file de validation P4.5
+ *     (memory_pending kind=skill) quand skills.writeApproval est actif pour la source (défaut true
+ *     hors web) — l'empoisonnement persistant de skills (préchargées dans toutes les futures
+ *     sessions) est réservé à la source web (admin) ou à une approbation explicite ;
  *   - vcw_delegate : en contexte de run, un agent différent de VCW_RUN_PROFILE est refusé
- *     explicitement (pas de sous-agent cross-profils depuis un chat/cron).
+ *     explicitement (pas de sous-agent cross-profils depuis un chat/cron) ; F15/B12 : le
+ *     sous-run travaille dans VCW_RUN_WORKDIR (workdir du parent), est enregistré comme
+ *     session enfant (source « delegate », parentSessionId = VCW_RUN_SESSION) dans state.db,
+ *     s'exécute HORS de la file sérialisée des messages (les autres outils répondent pendant),
+ *     et sa réponse est extraite via entryText (text ET content).
  * Sans contexte de run (VCW_RUN_SOURCE absent : pont lancé hors run, ex. tests en standalone)
- * → comportement historique inchangé. */
+ * → comportement historique inchangé (workdir temporaire pour vcw_delegate). */
 const RE_RUN_ID = /^[A-Za-z0-9_-]{1,64}$/; // même regex que RE_ID (redéfinie ici : évaluée au chargement)
 const RE_RUN_PLATFORM = /^[a-z][a-z0-9-]{0,19}$/; // même forme que RE_SOURCE de core/runopts.js
 
@@ -184,10 +226,28 @@ function cleanRunEnvVal(v, max) {
 const RUN_SOURCE_RAW = cleanRunEnvVal(process.env.VCW_RUN_SOURCE, 160);
 const RUN_PROFILE_RAW = cleanRunEnvVal(process.env.VCW_RUN_PROFILE, 64);
 const RUN_CHAT_RAW = cleanRunEnvVal(process.env.VCW_RUN_CHAT, 128);
+const RUN_SESSION_RAW = cleanRunEnvVal(process.env.VCW_RUN_SESSION, 64);
+const RUN_WORKDIR_RAW = cleanRunEnvVal(process.env.VCW_RUN_WORKDIR, 4096);
 // marqueur de contexte de run : posé par le serveur à CHAQUE spawn de vibe/vibe-acp
 const HAS_RUN_CTX = RUN_SOURCE_RAW !== '';
 // profil actif du run (validé ; valeur invalide → '' → écritures refusées, fail-closed)
 const RUN_PROFILE = RE_RUN_ID.test(RUN_PROFILE_RAW) ? RUN_PROFILE_RAW : '';
+// F15/B12 — id de la session parente du run (posée par runContextEnv, vibe-acp.js/vibe.js) :
+// sert de parent_session_id à la session enfant créée par vcw_delegate
+const RUN_SESSION = RE_RUN_ID.test(RUN_SESSION_RAW) ? RUN_SESSION_RAW : '';
+// F15/B12 — workdir de la session parente : cwd du sous-run vcw_delegate. Validation stricte :
+// chemin absolu, caractères de contrôle retirés (fait par cleanRunEnvVal), existant et
+// répertoire — sinon '' (repli sur le workdir temporaire historique). Le pont ne l'écrit
+// JAMAIS (lecture seule) : seuls les artefacts du sous-run vont dans le tmp (--output-dir).
+function resolveRunWorkdir(v) {
+  if (!v || !path.isAbsolute(v)) return '';
+  try {
+    const st = fs.statSync(v);
+    if (!st.isDirectory()) return '';
+  } catch { return ''; }
+  return path.resolve(v);
+}
+const RUN_WORKDIR = resolveRunWorkdir(RUN_WORKDIR_RAW);
 
 function runSource() {
   if (!HAS_RUN_CTX) return { active: false, kind: 'none' };
@@ -205,11 +265,276 @@ function runSource() {
   return { active: true, kind: 'other', source: s };
 }
 
+/* ================= P4.5 — file de validation des écritures mémoire/skill (memory_pending) =================
+ * Réglage par source dans settings.v9 (lu depuis data/settings.json À CHAQUE appel — éditable
+ * à chaud, jamais mis en cache) :
+ *   v9.memory.writeApproval : booléen (toutes sources) OU { <clé>: bool } où <clé> = kind de
+ *                             source (web|gateway|cron|other) ou source brute (« gateway:telegram:123 ») ;
+ *                             DÉFAUT : true pour gateway/cron (et toute source non-web),
+ *                             false pour web (et pont standalone sans contexte de run) ;
+ *   v9.skills.writeApproval : idem, pour vcw_skill_write.
+ * La source du run est résolue D'ABORD depuis state.db (table sessions, ligne d'id
+ * VCW_RUN_SESSION : colonne gateway → 'gateway', cron_job_id → 'cron', sinon colonne source,
+ * ex. 'web'), sinon env de repli (VCW_RUN_SOURCE via runSource()).
+ * Quand la source est soumise à validation : PAS d'écriture disque — insertion dans
+ * memory_pending (UNE transaction) + réponse explicite « en attente d'approbation » à l'agent.
+ * L'approbation (routes web features/memory.js ou commandes gateway « /memory approve ») rejoue
+ * l'écriture via les mêmes helpers (core/memory.js / core/skillsmd.js). */
+const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
+
+function readSettingsV9() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
+    if (raw && typeof raw === 'object' && !Array.isArray(raw) && raw.v9 && typeof raw.v9 === 'object' && !Array.isArray(raw.v9)) {
+      return raw.v9;
+    }
+  } catch { /* absent/illisible → {} */ }
+  return {};
+}
+
+// P4.5 — la section ('memory'|'skills') est-elle soumise à approbation pour cette source ?
+// map = booléen (toutes sources) ou { clé: bool } (clé = kind de source ou source brute).
+// Défaut : web/standalone → false (écriture directe) ; gateway/cron/autre → true (validation).
+function writeApprovalFor(section, sourceKind, rawSource) {
+  const sec = readSettingsV9()[section];
+  const map = sec && typeof sec === 'object' && !Array.isArray(sec) ? sec.writeApproval : undefined;
+  if (typeof map === 'boolean') return map;
+  if (map && typeof map === 'object' && !Array.isArray(map)) {
+    for (const key of [String(sourceKind || ''), String(rawSource || '')]) {
+      if (key && typeof map[key] === 'boolean') return map[key];
+    }
+  }
+  const k = String(sourceKind || 'none');
+  return !(k === 'web' || k === 'none'); // défaut : non-web → validation requise
+}
+
+// P4.5 — kind de source du run : ligne sessions de state.db (VCW_RUN_SESSION) d'abord,
+// env de repli (runSource()) sinon. Retourne 'web'|'gateway'|'cron'|'other'|'none'.
+async function runSourceKind() {
+  await initSessionsStore();
+  if (SESSIONS_MODE === 'db' && STATE_DB && RUN_SESSION) {
+    try {
+      const row = STATE_DB.prepare('SELECT source, gateway, cron_job_id AS cronJobId FROM sessions WHERE id = ?').get(RUN_SESSION);
+      if (row) {
+        if (row.gateway) return 'gateway';
+        if (row.cronJobId) return 'cron';
+        if (typeof row.source === 'string' && row.source) {
+          const s = row.source;
+          if (s === 'web' || s === 'gateway' || s === 'cron') return s;
+          return 'other';
+        }
+      }
+    } catch { /* repli env ci-dessous */ }
+  }
+  return runSource().kind;
+}
+
+// P4.5 — enfile l'écriture dans memory_pending (UNE tx) et retourne le texte « en attente
+// d'approbation » (avec l'id). Si state.db est indisponible → isError fail-closed (rien d'écrit).
+async function queuePendingWrite({ profile, kind, action, payload, sourceKind }) {
+  await initSessionsStore();
+  if (SESSIONS_MODE !== 'db' || !STATE_DB) {
+    return {
+      isError: true,
+      text: `écriture soumise à validation (P4.5, source « ${sourceKind} ») mais data/state.db est indisponible — AUCUNE écriture effectuée (fail-closed) ; démarrez le serveur Skiron (la base) ou désactivez settings.v9.${kind === 'skill' ? 'skills' : 'memory'}.writeApproval pour cette source`,
+    };
+  }
+  const id = 'mp-' + randomUUID();
+  const source = (RUN_SOURCE_RAW || String(sourceKind || '')).slice(0, 160);
+  STATE_DB.tx((tx) => {
+    tx.prepare(
+      'INSERT INTO memory_pending (id, profile, kind, action, payload, source, created_at, created_by) VALUES (?,?,?,?,?,?,?,?)'
+    ).run(
+      id,
+      profile ? String(profile) : null,
+      String(kind || ''),
+      String(action || ''),
+      JSON.stringify(payload || {}),
+      source,
+      new Date().toISOString(),
+      String(RUN_SESSION || RUN_PROFILE || '').slice(0, 128),
+    );
+  });
+  return {
+    text:
+      `Écriture soumise à validation (P4.5) — AUCUNE modification sur disque. ` +
+      `File « memory_pending » : id=${id} (profil « ${profile || '-'} », kind=${kind}, action=${action}, source=${source}). ` +
+      `Statut : EN ATTENTE D'APPROBATION — un approbateur doit valider (UI web : GET/POST /api/profiles/${profile || '-'}/memory/pending, ` +
+      `ou depuis la gateway : « /memory approve ${id} » ; rejeter : « /memory reject ${id} »).`,
+  };
+}
+
+/* ================= P2.9 — sessions dans state.db (source unique) =================
+ * Au boot du pont (main), data/state.db est ouvert via openStateDb(DATA_DIR) (src/core/db.js :
+ * WAL + busy_timeout + tx() avec retry sur SQLITE_BUSY) — le pont LIT ET ÉCRIT la base, la
+ * concurrence multi-process avec le serveur est gérée par SQLite (corrige B1 : le fork part
+ * DANS la base, il n'est plus écrasé par le serveur écrivant sessions.json en parallèle).
+ *   - vcw_sessions_search : FTS5 sur entries_fts (P2.8 : bm25 + snippet, repli LIKE < 3 car.), scopé
+ *     au périmètre du run (allowedSessionIds, S6) ;
+ *   - vcw_sessions_read   : sessions + entries par id ;
+ *   - vcw_sessions_fork   : insert de la session + copie des entries DANS UNE TRANSACTION
+ *     (tx() : tout ou rien — un échec au milieu de la copie ne laisse aucune session orpheline).
+ * En mode db, data/sessions.json n'est PLUS JAMAIS lu ni écrit.
+ * Compat vieux déploiement : si state.db est ABSENT au boot → fallback LECTURE SEULE sur
+ * data/sessions.json (warning sur stderr) ; le pont ne CRÉE PAS state.db dans ce cas (une base
+ * vide écraserait la vue sur le JSON) et n'écrit JAMAIS de JSON (un fork en fallback → isError
+ * explicite).
+ * P2.2c — fail-closed : si state.db EXISTE mais que openStateDb échoue (base corrompue,
+ * user_version futur, verrou…) → mode « db-error » : AUCUN fallback sur sessions.json (qui
+ * serait une vue parallèle/périmée de la base) — lectures ET écritures renvoient isError avec
+ * le message d'erreur. Tant que le mode n'est pas 'db' et que le fichier existe, on RÉESSAIE
+ * d'ouvrir state.db à chaque appel (existsSync pas cher) : ex. pont booté avant la création de
+ * la base, puis la base apparaît (démarrage du serveur) → l'appel suivant passe en mode 'db'. */
+const STATE_DB_PATH = path.join(DATA_DIR, 'state.db'); // = STATE_DB_FILE de core/db.js
+let STATE_DB = null;    // handle openStateDb (mode 'db') ou null
+let SESSIONS_MODE = ''; // '' = non initialisé | 'db' | 'json-fallback' | 'db-error' (P2.2c, fail-closed)
+let DB_ERROR_MSG = '';  // P2.2c — message d'erreur de openStateDb en mode 'db-error'
+let _initP = null;      // promesse d'init en vol (initSessionsStore idempotente)
+let _dbModuleP = null;  // cache du import dynamique de core/db.js
+
+// P2.1/P2.5 — PAS d'import STATIQUE de core/db.js dans ce fichier : db.js importe node:sqlite
+// en statique, et le graphe statique de server.js (runopts.js → mcp-tools-server.js pour
+// NATIVE_TOOLS) ne doit PAS atteindre node:sqlite avant le garde-fou de server.js (sinon un
+// Node sans sqlite mourrait sur l'import statique avant le message clair « Node >= 22.13 »).
+// → import dynamique, mis en cache, déclenché uniquement quand le pont ouvre la base.
+// (db.js n'importe ni runopts.js ni store.js ni ce fichier → aucun cycle non plus.)
+function dbModule() {
+  if (!_dbModuleP) _dbModuleP = import('./core/db.js');
+  return _dbModuleP;
+}
+
+async function doInitSessionsStore() {
+  if (fs.existsSync(STATE_DB_PATH)) {
+    try {
+      const { openStateDb } = await dbModule();
+      STATE_DB = openStateDb(DATA_DIR);
+      SESSIONS_MODE = 'db';
+      DB_ERROR_MSG = '';
+      log(`state.db présent → ouvert (${STATE_DB_PATH}) : sessions lues/écrites en base, WAL multi-process (P2.9)`);
+      return;
+    } catch (e) {
+      // P2.2c — fail-closed : state.db EXISTE mais openStateDb a échoué (corrompu, user_version
+      // futur…) → PAS de fallback sur sessions.json (vue parallèle/périmée interdite) → mode
+      // 'db-error' : lectures/écritures → isError explicite (voir dbErrorResult). Le prochain
+      // appel réessaiera d'ouvrir la base (tant que mode !== 'db' et que le fichier existe).
+      STATE_DB = null;
+      SESSIONS_MODE = 'db-error';
+      DB_ERROR_MSG = String((e && e.message) || e);
+      log(`state.db PRÉSENT mais openStateDb a échoué (${DB_ERROR_MSG.slice(0, 160)}) → mode db-error FAIL-CLOSED, aucun fallback sur sessions.json (P2.2c)`);
+      return;
+    }
+  }
+  // state.db ABSENT (vieux déploiement) → fallback LECTURE SEULE sur sessions.json
+  STATE_DB = null;
+  SESSIONS_MODE = 'json-fallback';
+  log('state.db ABSENT (vieux déploiement) → fallback LECTURE SEULE sur sessions.json, aucune écriture JSON (P2.9)');
+}
+
+// Init idempotente (promesse partagée si une init est déjà en vol).
+// - mode 'db' → résolu immédiatement (terminal).
+// - mode 'json-fallback' tant que state.db reste ABSENT → résolu (terminal, existsSync pas cher).
+// - sinon ('' non initialisé, 'db-error', ou 'json-fallback' avec state.db apparu entre-temps)
+//   → (ré)init : on réessaie d'ouvrir state.db à CHAQUE appel tant que mode !== 'db' et que le
+//   fichier existe (P2.2c) — ex. base créée/réparée après le boot du pont.
+function initSessionsStore() {
+  if (SESSIONS_MODE === 'db') return Promise.resolve();
+  if (SESSIONS_MODE === 'json-fallback' && !fs.existsSync(STATE_DB_PATH)) return Promise.resolve();
+  if (!_initP) {
+    _initP = doInitSessionsStore()
+      .catch((e) => {
+        STATE_DB = null;
+        SESSIONS_MODE = 'db-error';
+        DB_ERROR_MSG = String((e && e.message) || e);
+        log(`initSessionsStore a échoué (${DB_ERROR_MSG.slice(0, 160)}) → mode db-error FAIL-CLOSED, aucun fallback sur sessions.json (P2.2c)`);
+      })
+      .finally(() => { _initP = null; }); // init en vol partagée ; l'appel suivant retente si le mode n'est toujours pas 'db'
+  }
+  return _initP;
+}
+
+// P2.2c — résultat fail-closed des outils sessions quand state.db existe mais n'a pas pu être
+// ouvert : isError avec le message d'erreur, JAMAIS de lecture de secours sur sessions.json.
+function dbErrorResult(tool) {
+  return {
+    isError: true,
+    text: `${tool} indisponible : data/state.db existe mais n'a pas pu être ouvert (${String(DB_ERROR_MSG).slice(0, 200)}) — lecture de secours sur sessions.json INTERDITE (fail-closed, P2.2c) ; réparez la base ou laissez le serveur la recréer, puis re-essayez`,
+  };
+}
+
+function closeSessionsStore() {
+  try { if (STATE_DB && typeof STATE_DB.close === 'function') STATE_DB.close(); } catch { /* ignore */ }
+  STATE_DB = null;
+}
+
+// Fallback (vieux déploiement, LECTURE SEULE) : charge data/sessions.json — jamais écrit.
+function loadSessionsJson() {
+  const raw = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'sessions.json'), 'utf8'));
+  return Array.isArray(raw) ? raw : raw && Array.isArray(raw.sessions) ? raw.sessions : [];
+}
+
+// Métadonnées des sessions (id/gateway/source/cronJobId) selon le mode actif — utilisées par
+// allowedSessionIds (scoping S6) : SELECT en mode db, sessions.json en fallback.
+async function listSessionMetas() {
+  await initSessionsStore();
+  if (SESSIONS_MODE === 'db') {
+    return STATE_DB.prepare('SELECT id, gateway, source, cron_job_id AS cronJobId FROM sessions').all();
+  }
+  // P2.2c — mode 'db-error' (state.db existe mais illisible) → ensemble VIDE (fail-closed :
+  // aucune session scoping depuis une vue JSON périmée) ; les outils sessions rendront de
+  // toute façon isError via dbErrorResult.
+  if (SESSIONS_MODE === 'db-error') return [];
+  try { return loadSessionsJson(); } catch { return []; }
+}
+
+// Colonnes de la table sessions (mêmes que store.js) + helpers d'insert/lecture (mode db).
+const SESSIONS_COLS = 'id, created_at, updated_at, title, kind, profile, gateway, source, cron_job_id, pinned, active_run_id, vibe_session_id, meta';
+const SESSION_SELECT_SQL = `SELECT ${SESSIONS_COLS} FROM sessions WHERE id = ?`;
+const SESSION_INSERT_SQL = `INSERT INTO sessions (${SESSIONS_COLS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`;
+
+// args d'insert d'une session (mêmes colonnes que store.js : meta = JSON de la session SANS entries)
+function sessionInsertArgs(s) {
+  const o = s && typeof s === 'object' ? s : {};
+  const { entries, ...rest } = o;
+  return [
+    String(o.id),
+    o.createdAt != null ? o.createdAt : null,
+    o.updatedAt != null ? o.updatedAt : null,
+    o.title != null ? String(o.title) : null,
+    o.kind != null ? String(o.kind) : null,
+    o.profile != null ? String(o.profile) : null,
+    typeof o.gateway === 'string' && o.gateway ? o.gateway : null,
+    typeof o.source === 'string' && o.source ? o.source : null,
+    o.cronJobId != null ? String(o.cronJobId) : null,
+    o.pinned ? 1 : 0,
+    o.activeRunId != null ? String(o.activeRunId) : null,
+    o.vibeSessionId != null ? String(o.vibeSessionId) : null,
+    JSON.stringify(rest),
+  ];
+}
+
+// ligne sessions → objet meta (sans entries) ; les colonnes surclassent le meta JSON
+function rowToSession(row) {
+  let s = {};
+  try {
+    const m = row && row.meta ? JSON.parse(row.meta) : null;
+    if (m && typeof m === 'object' && !Array.isArray(m)) s = m;
+  } catch { /* meta illisible : on repart de {} */ }
+  s.id = row.id;
+  if (row.title != null) s.title = row.title;
+  if (row.kind != null) s.kind = row.kind;
+  if (row.profile != null) s.profile = row.profile;
+  if (row.gateway) s.gateway = row.gateway;
+  return s;
+}
+
 /* Ensemble des ids de sessions lisibles pour ce run, ou null = accès complet (web / hors run).
- * Fail-closed : source gateway sans room retrouvée → ensemble vide. */
-function allowedSessionIds(sessions) {
+ * Fail-closed : source gateway sans room retrouvée → ensemble vide.
+ * P2.9 — la liste des sessions vient du mode actif (state.db en mode db, sessions.json en
+ * fallback lecture seule) via listSessionMetas(). */
+async function allowedSessionIds() {
   const src = runSource();
   if (!src.active || src.kind === 'web') return null;
+  const sessions = await listSessionMetas();
   const ids = new Set();
   if (src.kind === 'gateway') {
     // sessions de la même room : data/gateway.json → <platform>.chats[<chatId>].sessionId
@@ -298,12 +623,20 @@ const enabledTools = () => loadTools().filter((t) => t.enabled !== false);
  * Exposés à vibe en plus des outils custom de tools.json (qui, eux, sont exposés sous le
  * préfixe « vcwx_<name> » — F4 — pour que le glob '*vcw_*' ne matche que les natifs ci-dessous).
  * Toujours résolus côté serveur :
- * - vcw_sessions_search : recherche plein texte dans data/sessions.json (discussions passées)
- * - vcw_sessions_read   : lit une session par id ; vcw_sessions_fork : fork (copie le transcript)
+ * - vcw_sessions_search : recherche plein texte dans l'historique des conversations —
+ *   P2.9/P2.8 : dans data/state.db (entries_fts FTS5 bm25+snippet, repli LIKE < 3 car.), scopée au
+ *   périmètre du run ; si state.db est ABSENT (vieux déploiement) → repli LECTURE SEULE sur
+ *   data/sessions.json (warning stderr, jamais d'écriture JSON)
+ * - vcw_sessions_read   : lit une session par id (sessions + entries en base, P2.9)
+ * - vcw_sessions_fork   : fork (copie le transcript) — P2.9 : insert de la session + copie des
+ *   entries DANS UNE TRANSACTION (tx()) sur state.db ; en repli JSON → refusé (isError)
  * - vcw_profile_memory  : lit la mémoire d'un profil (profiles/<nom>/memory/)
  * - vcw_profiles_list   : liste les profils disponibles
  * - vcw_memory_read / vcw_soul_read (v9 §48.1) : lisent MEMORY.md / USER.md / SOUL.md d'un profil ;
- *   vcw_memory_write accepte un kind? optionnel (memory|user|soul, défaut memory)
+ *   vcw_memory (P4.2 : add|patch|remove sur les entrées « § » de MEMORY.md/USER.md, plafonds P4.1,
+ *   verrou cross-process, contrôle anti-injection P4.3) ; vcw_memory_write reste accepté comme
+ *   ALIAS de « vcw_memory » action=add (rétrocompat, documenté dans tools/list) et accepte un
+ *   kind? optionnel (memory|user|soul, défaut memory)
  * Aucun secret n'est jamais loggé (stderr uniquement, sans contenu).
  *
  * F6 (audit S6 + S6b + S6c) — contexte du run : le serveur pose VCW_RUN_PROFILE / VCW_RUN_SOURCE /
@@ -331,41 +664,89 @@ function readTextSafe(file, max = MAX_TEXT) {
   } catch { return ''; }
 }
 
-function nativeSessionsSearch(args) {
+// P2.8 — l'échappement LIKE (\, %, _) vit dans src/core/search.js (likeEscape, repli LIKE
+// < 3 car. de searchSessions) : la requête est toujours passée en paramètre SQL, jamais concaténée.
+
+// P2.res — repli JSON de vcw_sessions_search (vieux déploiement, state.db absent) :
+// balayage en mémoire des sessions de sessions.json. ANTI-FUITE : le match et le snippet
+// portent sur entryIndexText(entry) (texte affichable indexé, tronqué) + snippetAround —
+// JAMAIS sur JSON.stringify(entry) brut (un secret dans un champ non indexé — detail, data,
+// meta… — n'était ni trouvé ni exposé en clair dans le snippet).
+export function fallbackSearchSessions(sessions, q, { limit = 20, before = 120, after = 240 } = {}) {
+  // même moteur que la voie en mémoire de searchSessions (phrase exacte, puis tous les mots,
+  // puis au moins un) ; forme des hits inchangée (pas de projectId)
+  const r = searchSessions(Array.isArray(sessions) ? sessions : [], q, { limit, before, after });
+  return { ...r, hits: r.hits.map(({ projectId: _p, ...h }) => h) };
+}
+
+// P2.res — dernières `maxEntries` entrées d'une session SANS charger tout le transcript :
+// SELECT … ORDER BY seq DESC LIMIT ? puis reverse (évite de charger 100 000 lignes pour en
+// copier 5 000). Retourne les lignes en ordre chronologique (seq croissant).
+export function selectLastEntryRows(tx, sessionId, maxEntries) {
+  const n = Math.max(0, Math.floor(Number(maxEntries)) || 0);
+  return tx.prepare(
+    'SELECT seq, entry_id, run_id, role, type, text, ts, data FROM entries WHERE session_id = ? ORDER BY seq DESC LIMIT ?'
+  ).all(String(sessionId), n).reverse();
+}
+
+// précise au modèle comment les résultats ont été trouvés (requête à plusieurs mots)
+function searchModeNote(mode) {
+  if (mode === 'all-words') return ' — expression exacte, puis messages contenant tous les mots';
+  if (mode === 'any-word') return ' — aucun message ne contient tous les mots : messages contenant au moins un mot, classés par pertinence';
+  return '';
+}
+
+async function nativeSessionsSearch(args) {
   const q = String((args && args.q) || '').trim().toLowerCase();
   if (!q || q.length < 2) return { isError: true, text: 'paramètre q requis (>= 2 caractères)' };
-  let sessions = [];
-  try {
-    const raw = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'sessions.json'), 'utf8'));
-    sessions = Array.isArray(raw) ? raw : raw && Array.isArray(raw.sessions) ? raw.sessions : [];
-  } catch { return { isError: true, text: 'sessions.json illisible' }; }
+  await initSessionsStore();
+  // P2.2c — fail-closed : state.db existe mais n'a pas pu être ouvert → isError, JAMAIS de
+  // lecture de secours sur sessions.json
+  if (SESSIONS_MODE === 'db-error') return dbErrorResult('vcw_sessions_search');
   // F6 (S6) — en contexte de run non-web, la recherche est restreinte aux sessions autorisées
   // (même room gateway, même job cron, ou même source) ; null = accès complet (web / hors run)
-  const allowed = allowedSessionIds(sessions);
-  const scoped = allowed ? sessions.filter((s) => s && allowed.has(String(s.id))) : sessions;
-  const hits = [];
-  for (const s of scoped) {
-    for (const e of s.entries || []) {
-      const blob = JSON.stringify(e);
-      const i = blob.toLowerCase().indexOf(q);
-      if (i < 0) continue;
-      hits.push({
-        sessionId: s.id,
-        title: s.title || null,
-        kind: s.kind || 'vibe',
-        profile: s.profile || null,
-        ts: e.ts || e.createdAt || null,
-        snippet: blob.slice(Math.max(0, i - 120), i + 240),
-      });
-      if (hits.length >= 20) break;
-    }
-    if (hits.length >= 20) break;
+  const allowed = await allowedSessionIds();
+  if (SESSIONS_MODE === 'db') {
+    // P2.8 — search en base par FTS5 (entries_fts trigram, bm25 + snippet, repli LIKE < 3 car.)
+    // via searchSessions(STATE_DB, …) (src/core/search.js), scopé au périmètre du run
+    // (sessionIds = allowedSessionIds, S6 — ensemble vide = fail-closed, aucun hit).
+    // AUCUN accès à sessions.json ici.
+    const total = Number(STATE_DB.prepare('SELECT COUNT(*) AS c FROM sessions').get().c) || 0;
+    const scopedCount = allowed ? allowed.size : total;
+    const result = searchSessions(STATE_DB, q, { limit: 20, sessionIds: allowed || undefined });
+    // extrait affichable long (120/240 car.) depuis entries.text autour du match — le snippet
+    // FTS (12 trigrammes) sert au highlight, ici on veut le contexte lisible complet
+    const textStmt = STATE_DB.prepare('SELECT text FROM entries WHERE session_id = ? AND seq = ?');
+    const hits = result.hits.map((h) => {
+      let snippet = h.snippet;
+      if (h.seq != null) {
+        const row = textStmt.get(h.sessionId, h.seq);
+        if (row && row.text != null) snippet = snippetForQuery(row.text, q);
+      }
+      return { ...h, snippet };
+    });
+    const scopeNote = allowed
+      ? ` — accès restreint à votre source/room (${scopedCount}/${total} session(s) visibles, source « ${RUN_SOURCE_RAW} »)`
+      : '';
+    return {
+      text: `Recherche « ${q} » dans ${scopedCount} session(s)${scopeNote} : ${hits.length} occurrence(s)${hits.length >= 20 ? ' (tronqué à 20)' : ''}${searchModeNote(result.mode)}\n\n` +
+        hits.map((h) => `[${h.sessionId}${h.title ? ' — ' + h.title : ''}${h.profile ? ' — profil ' + h.profile : ''}] ${h.ts || ''}\n${h.snippet}`).join('\n\n'),
+    };
   }
+  // Fallback (vieux déploiement, state.db absent) — LECTURE SEULE sur sessions.json
+  let sessions = [];
+  try {
+    sessions = loadSessionsJson();
+  } catch { return { isError: true, text: 'sessions.json illisible' }; }
+  const scoped = allowed ? sessions.filter((s) => s && allowed.has(String(s.id))) : sessions;
+  // P2.res — repli en mémoire via fallbackSearchSessions : snippet depuis entryIndexText +
+  // snippetAround, JAMAIS de JSON.stringify(entry) brut (anti-fuite, voir helper ci-dessous).
+  const { hits, mode } = fallbackSearchSessions(scoped, q, { limit: 20 });
   const scopeNote = allowed
     ? ` — accès restreint à votre source/room (${scoped.length}/${sessions.length} session(s) visibles, source « ${RUN_SOURCE_RAW} »)`
     : '';
   return {
-    text: `Recherche « ${q} » dans ${scoped.length} session(s)${scopeNote} : ${hits.length} occurrence(s)${hits.length >= 20 ? ' (tronqué à 20)' : ''}\n\n` +
+    text: `Recherche « ${q} » dans ${scoped.length} session(s)${scopeNote} : ${hits.length} occurrence(s)${hits.length >= 20 ? ' (tronqué à 20)' : ''}${searchModeNote(mode)}\n\n` +
       hits.map((h) => `[${h.sessionId}${h.title ? ' — ' + h.title : ''}${h.profile ? ' — profil ' + h.profile : ''}] ${h.ts || ''}\n${h.snippet}`).join('\n\n'),
   };
 }
@@ -394,6 +775,14 @@ function nativeProfileMemory(args) {
   };
 }
 
+// Profil par défaut des outils mémoire : en contexte de run avec un profil actif, un paramètre
+// `profile` absent vaut le profil du run (l'agent n'a pas à connaître sa clé de profil).
+function profileArgOrRun(args) {
+  const raw = String((args && args.profile) || '').trim();
+  if (!raw && HAS_RUN_CTX && RUN_PROFILE) return RUN_PROFILE;
+  return raw;
+}
+
 /* vcw_memory_read (v9 §48.1) : lit un document de mémoire/persona d'un profil.
  * kind ∈ memory|user|soul (défaut memory) → profiles/<name>/memory/MEMORY.md | memory/USER.md | SOUL.md.
  * Réponse : JSON { profile, kind, content }. */
@@ -402,7 +791,7 @@ function nativeMemoryRead(args) {
   // profil lisible (même règle que vcw_memory_search) ; web sans profil → accès complet (admin)
   const guard = noActiveProfileReadGuard('vcw_memory_read');
   if (guard) return guard;
-  let profile = String((args && args.profile) || '').trim();
+  let profile = profileArgOrRun(args);
   if (!RE_ID.test(profile)) return { isError: true, text: 'profile invalide (attendu ^[A-Za-z0-9_-]{1,64}$)' };
   // F6 (S6) — en contexte de run avec un profil actif, le paramètre profile est IGNORÉ et forcé
   // à VCW_RUN_PROFILE : on ne lit jamais la mémoire d'un autre profil que celui du run courant
@@ -425,7 +814,7 @@ function nativeSoulRead(args) {
   // profil lisible (même règle que vcw_memory_search) ; web sans profil → accès complet (admin)
   const guard = noActiveProfileReadGuard('vcw_soul_read');
   if (guard) return guard;
-  let profile = String((args && args.profile) || '').trim();
+  let profile = profileArgOrRun(args);
   if (!RE_ID.test(profile)) return { isError: true, text: 'profile invalide (attendu ^[A-Za-z0-9_-]{1,64}$)' };
   // F6 (S6) — idem : forcé au profil actif du run (jamais le SOUL d'un autre profil)
   if (HAS_RUN_CTX && RUN_PROFILE) profile = RUN_PROFILE;
@@ -439,81 +828,264 @@ function nativeSoulRead(args) {
   return { text: JSON.stringify({ profile, content }) };
 }
 
-/* vcw_memory_write (v8, étendu v9 §48.1) : l'agent écrit lui-même dans la mémoire persistante de
- * son profil. kind optionnel (défaut "memory", rétrocompatible) :
- *   - kind "memory" | "user" → append dans memory/MEMORY.md / memory/USER.md (plafond 100 000 car.)
- *     + régénère context/AGENTS.md (lu par vibe à la session suivante) ;
- *   - kind "soul" → remplace SOUL.md (persona) + resynchronise le prompt vibe si l'agent est sync.
- * L'écriture elle-même passe par writeDoc (core/memory.js : atomique tmp+rename, mode 0600). */
-const MEMORY_MAX = 100_000;
+/* vcw_memory (P4.2) + vcw_memory_write (v8, alias rétrocompatible de « vcw_memory » action=add) :
+ * l'agent gère lui-même la mémoire persistante de son profil, PAR ENTRÉES « § » (P4.1) :
+ *   - action "add"    → addEntry (core/memory.js) : refus des doublons exacts (409), refus si le
+ *                       plafond du kind est dépassé (413 — consolider/supprimer DANS LE MÊME TOUR,
+ *                       pas de compaction automatique), validation anti-injection (P4.3), écriture
+ *                       sous verrou cross-process ;
+ *   - action "patch"  → patchEntry { find, replace } : remplace une sous-chaîne UNIQUE dans UNE
+ *                       entrée ; 0 ou 2+ correspondances → refus explicite ;
+ *   - action "remove" → removeEntry { contains } : supprime l'entrée contenant une sous-chaîne
+ *                       unique ; ambigu → refus explicite ;
+ *   - kind "soul"     → add remplace SOUL.md entier (persona, writeDoc) + resynchronise le prompt
+ *                       vibe si l'agent est sync (les entrées « § » ne concernent que memory|user).
+ * kind "memory" (défaut) | "user" → memory/MEMORY.md | memory/USER.md + régénère context/AGENTS.md
+ * (lu par vibe à la session suivante).
+ * Scoping profil identique à vcw_memory_read (F6/S6) : en contexte de run (VCW_RUN_SOURCE posé),
+ * une écriture vers un AUTRE profil que VCW_RUN_PROFILE est refusée explicitement ; sans profil
+ * actif → écriture refusée (lecture seule) ; en source « web » sans profil → admin (accès complet).
+ * Les écritures passent par core/memory.js (atomique tmp+rename 0600, verrou <file>.lock). */
 const KIND_LABEL = { memory: 'MEMORY.md', user: 'USER.md', soul: 'SOUL.md' };
 
-async function nativeMemoryWrite(args) {
-  const name = String((args && args.profile) || '').trim();
-  const content = String((args && args.content) || '').trim();
-  const kind = args && args.kind !== undefined && args.kind !== null && args.kind !== '' ? String(args.kind) : 'memory';
-  if (!RE_ID.test(name)) return { isError: true, text: 'profile invalide (attendu ^[A-Za-z0-9_-]{1,64}$)' };
-  if (!RE_KIND.test(kind)) return { isError: true, text: `kind invalide (attendu ${MEMORY_KINDS.join('|')}, défaut memory)` };
+// Résout le profil autorisé pour une ÉCRITURE mémoire (scoping F6/S6, identique à vcw_memory_read :
+// VCW_RUN_PROFILE en run ; web sans profil = admin). Retourne { profile } ou { error } (résultat isError).
+function memoryWriteScope(rawProfile) {
+  const name = profileArgOrRun({ profile: rawProfile });
+  if (!RE_ID.test(name)) return { error: { isError: true, text: 'profile invalide (attendu ^[A-Za-z0-9_-]{1,64}$)' } };
   // F6 (S6) — écriture scopée au profil actif du run : en contexte de run, une écriture vers un
   // AUTRE profil est refusée explicitement ; sans profil actif → écriture refusée (lecture seule)
   if (HAS_RUN_CTX) {
     if (!RUN_PROFILE) {
-      return { isError: true, text: 'écriture mémoire refusée : ce run n\'a pas de profil actif (VCW_RUN_PROFILE non défini) — pont limité à la lecture seule (F6/S6)' };
+      return { error: { isError: true, text: 'écriture mémoire refusée : ce run n\'a pas de profil actif (VCW_RUN_PROFILE non défini) — pont limité à la lecture seule (F6/S6)' } };
     }
     if (name !== RUN_PROFILE) {
-      return { isError: true, text: `écriture vers le profil « ${name} » refusée : seul le profil actif de ce run (« ${RUN_PROFILE} ») est modifiable (F6/S6)` };
+      return { error: { isError: true, text: `écriture vers le profil « ${name} » refusée : seul le profil actif de ce run (« ${RUN_PROFILE} ») est modifiable (F6/S6)` } };
     }
   }
-  if (!content || content.length > 8000) return { isError: true, text: 'content requis (1..8000 caractères)' };
-  let current;
-  try {
-    current = readDoc(MEM_CTX, name, kind);
-  } catch (e) {
-    return { isError: true, text: String((e && e.message) || e).slice(0, 200) };
-  }
-  if (current === null) return { isError: true, text: `profil « ${name} » introuvable` };
-  // soul → remplacement de la persona ; memory/user → append (rétrocompatible v8)
-  let next;
+  return { profile: name };
+}
+
+// Effets de bord après écriture mémoire (identiques à l'historique v8/v9) :
+// kind=soul → resync du prompt vibe (~/.vibe/prompts/<name>.md = SOUL.md) si l'agent est sync ;
+// memory|user → régénère context/AGENTS.md.
+// F4 (verify-p4) — aligné sur contextAgentsMd (src/features/profiles.js, P4.4) : AGENTS.md du
+// contexte = POINTEUR sans contenu mémoire (ni MEMORY.md/USER.md/SESSIONS.md) — le snapshot
+// gelé injecté dans le préfixe du prompt au 1er run de chaque session reste la SEULE injection
+// (plus de double injection pont + snapshot).
+function memoryPostWrite(kind, name) {
+  const dir = path.join(HOME_DIR, 'profiles', name);
   if (kind === 'soul') {
-    next = content + '\n';
-  } else {
-    next = (current ? current.replace(/\s*$/, '') + '\n\n' : '') + content + '\n';
-    if (next.length > MEMORY_MAX) next = next.slice(next.length - MEMORY_MAX);
+    const agentToml = path.join(VIBE_HOME_DIR, '.vibe', 'agents', `${name}.toml`);
+    if (fs.existsSync(agentToml)) {
+      const promptsDir = path.join(VIBE_HOME_DIR, '.vibe', 'prompts');
+      fs.mkdirSync(promptsDir, { recursive: true });
+      const pf = path.join(promptsDir, `${name}.md`);
+      const next = readTextSafe(path.join(dir, 'SOUL.md'));
+      const tmp = `${pf}.tmp-${randomUUID()}`;
+      fs.writeFileSync(tmp, next, { mode: 0o600 });
+      fs.chmodSync(tmp, 0o600);
+      fs.renameSync(tmp, pf);
+    }
+    return ' ; prompt vibe resynchronisé';
+  }
+  const toml = readTextSafe(path.join(dir, 'profile.toml'), 4000);
+  const dm = /display_name\s*=\s*"((?:[^"\\]|\\.)*)"/m.exec(toml);
+  const display = dm ? dm[1] : name;
+  // F4 — même construction que profiles.js contextAgentsMd (P4.4) : pointeur, SANS la mémoire
+  const agentsMd = contextAgentsMd({ name, displayName: display });
+  fs.mkdirSync(path.join(dir, 'context'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'context', 'AGENTS.md'), agentsMd, { mode: 0o600 });
+  return ' ; AGENTS.md régénéré (pointeur sans mémoire, P4.4 — snapshot gelé = seule injection)';
+}
+
+/* vcw_memory (P4.2) : action add|patch|remove sur les entrées « § » de MEMORY.md / USER.md. */
+async function nativeMemory(args) {
+  const action = String((args && args.action) || 'add');
+  if (!['add', 'patch', 'remove'].includes(action)) {
+    return { isError: true, text: `action invalide (attendu add|patch|remove, défaut add)` };
+  }
+  const kind = args && args.kind !== undefined && args.kind !== null && args.kind !== '' ? String(args.kind) : 'memory';
+  if (!RE_KIND.test(kind)) return { isError: true, text: `kind invalide (attendu ${MEMORY_KINDS.join('|')}, défaut memory)` };
+  // scoping profil identique à vcw_memory_read / vcw_memory_write (F6/S6)
+  const scope = memoryWriteScope(args && args.profile);
+  if (scope.error) return scope.error;
+  const name = scope.profile;
+  // P4.5 — file de validation : si la source du run est soumise à approbation
+  // (settings.v9 memory.writeApproval, défaut true pour gateway/cron, false pour web) →
+  // PAS d'écriture disque : la demande est insérée dans memory_pending (state.db) et un
+  // statut explicite « en attente d'approbation » est retourné à l'agent. La source est lue
+  // dans state.db (session VCW_RUN_SESSION) avec env de repli. Les règles complètes P4.2/P4.3
+  // (doublon, plafond, ambiguïté, anti-injection) sont rejouées à l'APPROBATION par
+  // applyPendingRow (features/memory.js) ; ici validation minimale à l'enfilage.
+  const srcKind = await runSourceKind();
+  if (writeApprovalFor('memory', srcKind, RUN_SOURCE_RAW)) {
+    const payload = {};
+    if (action === 'add') {
+      const text = String((args && (args.text !== undefined ? args.text : args.content)) || '').trim();
+      if (!text || text.length > 8000) return { isError: true, text: 'text requis (1..8000 caractères)' };
+      try {
+        validateEntryContent(text); // P4.3 — refus dès l'enfilage si contenu injecté
+      } catch (e) {
+        return { isError: true, text: String((e && e.message) || e).slice(0, 400) };
+      }
+      payload.text = text;
+    } else if (action === 'patch') {
+      if (!args || typeof args.find !== 'string' || typeof args.replace !== 'string') {
+        return { isError: true, text: 'find et replace requis (chaînes)' };
+      }
+      try {
+        validateEntryContent(args.replace); // P4.3 — refus dès l'enfilage si « replace » est injecté (F2)
+      } catch (e) {
+        return { isError: true, text: String((e && e.message) || e).slice(0, 400) };
+      }
+      payload.find = args.find;
+      payload.replace = args.replace;
+    } else { // remove
+      if (!args || typeof args.contains !== 'string' || !String(args.contains).trim()) {
+        return { isError: true, text: 'contains requis (chaîne non vide)' };
+      }
+      payload.contains = String(args.contains);
+    }
+    if (kind === 'soul' && action !== 'add') {
+      return { isError: true, text: 'kind=soul : seule l\'action add est supportée (remplacement entier de SOUL.md)' };
+    }
+    return queuePendingWrite({ profile: name, kind, action, payload, sourceKind: srcKind });
   }
   try {
-    await writeDoc(MEM_CTX, name, kind, next); // atomique 0600
-    const dir = path.join(HOME_DIR, 'profiles', name);
-    if (kind === 'soul') {
-      // resync du prompt vibe (~/.vibe/prompts/<name>.md) si l'agent vibe est synchronisé
-      const agentToml = path.join(VIBE_HOME_DIR, '.vibe', 'agents', `${name}.toml`);
-      if (fs.existsSync(agentToml)) {
-        const promptsDir = path.join(VIBE_HOME_DIR, '.vibe', 'prompts');
-        fs.mkdirSync(promptsDir, { recursive: true });
-        const pf = path.join(promptsDir, `${name}.md`);
-        const tmp = `${pf}.tmp-${randomUUID()}`;
-        fs.writeFileSync(tmp, next, { mode: 0o600 });
-        fs.chmodSync(tmp, 0o600);
-        fs.renameSync(tmp, pf);
+    if (action === 'add') {
+      const text = String((args && (args.text !== undefined ? args.text : args.content)) || '').trim();
+      if (!text || text.length > 8000) return { isError: true, text: 'text requis (1..8000 caractères)' };
+      if (kind === 'soul') {
+        // add sur soul = remplacement de la persona (document entier, writeDoc : lock + P4.3 + 0600)
+        const w = await writeDoc(MEM_CTX, name, 'soul', text + '\n');
+        if (!w) return { isError: true, text: `profil « ${name} » introuvable` };
+        const extra = memoryPostWrite('soul', name);
+        return { text: `Document « SOUL.md » du profil « ${name} » mis à jour (${w.bytes} octets, mode 0600)${extra}.` };
       }
-    } else {
-      // régénère context/AGENTS.md (la mémoire sera injectée à la prochaine session)
-      const toml = readTextSafe(path.join(dir, 'profile.toml'), 4000);
-      const dm = /display_name\s*=\s*"((?:[^"\\]|\\.)*)"/m.exec(toml);
-      const display = dm ? dm[1] : name;
-      const memDir = path.join(dir, 'memory');
-      const agentsMd =
-        `# Contexte du profil « ${display} » — généré par Skiron\n\n` +
-        `## Mémoire de l'agent (MEMORY.md)\n\n${readTextSafe(path.join(memDir, 'MEMORY.md')) || '(vide)'}\n\n` +
-        `## Profil utilisateur (USER.md)\n\n${readTextSafe(path.join(memDir, 'USER.md')) || '(vide)'}\n\n` +
-        `## Sessions récentes (SESSIONS.md)\n\n${readTextSafe(path.join(memDir, 'SESSIONS.md')) || '(vide)'}\n`;
-      fs.mkdirSync(path.join(dir, 'context'), { recursive: true });
-      fs.writeFileSync(path.join(dir, 'context', 'AGENTS.md'), agentsMd, { mode: 0o600 });
+      const r = addEntry(MEM_CTX, name, kind, text); // P4.2 : verrou + doublon + plafond + P4.3
+      if (!r) return { isError: true, text: `profil « ${name} » introuvable` };
+      const extra = memoryPostWrite(kind, name);
+      return {
+        text: `Entrée ajoutée à « ${KIND_LABEL[kind]} » du profil « ${name} » : « ${r.added.split('\n', 1)[0]} » (document : ${r.bytes} octets, ${r.entries} entrée(s), plafond ${maxCharsForKind(kind)} car.)${extra}.`,
+      };
     }
-    const extra = kind === 'soul' ? ' ; prompt vibe resynchronisé' : ' ; AGENTS.md régénéré, injecté à la prochaine session';
-    return { text: `Document « ${KIND_LABEL[kind]} » du profil « ${name} » mis à jour (${Buffer.byteLength(next, 'utf8')} octets, mode 0600)${extra}.` };
+    if (action === 'patch') {
+      const r = patchEntry(MEM_CTX, name, kind, { find: args && args.find, replace: args && args.replace });
+      if (!r) return { isError: true, text: `profil « ${name} » introuvable` };
+      const extra = memoryPostWrite(kind, name);
+      return { text: `Entrée patchée dans « ${KIND_LABEL[kind]} » du profil « ${name} » (document : ${r.bytes} octets)${extra}.` };
+    }
+    // action === 'remove'
+    const r = removeEntry(MEM_CTX, name, kind, { contains: args && args.contains });
+    if (!r) return { isError: true, text: `profil « ${name} » introuvable` };
+    const extra = memoryPostWrite(kind, name);
+    return { text: `Entrée supprimée de « ${KIND_LABEL[kind]} » du profil « ${name} » (document : ${r.bytes} octets)${extra}.` };
   } catch (e) {
-    return { isError: true, text: 'écriture mémoire impossible: ' + String((e && e.message) || e).slice(0, 120) };
+    // erreurs duck-typées de core/memory.js (400/409/413 : injection, doublon, plafond, ambigu…)
+    return { isError: true, text: String((e && e.message) || e).slice(0, 400) };
   }
+}
+
+/* vcw_memory_write (v8/v9) — ALIAS RÉTROCOMPATIBLE de « vcw_memory » action=add (documenté dans
+ * tools/list) : { profile, content, kind? } → add (entrée « § ») pour memory|user, remplacement
+ * de SOUL.md pour kind=soul. */
+async function nativeMemoryWrite(args) {
+  return nativeMemory({ ...(args || {}), action: 'add', text: args && args.content });
+}
+
+/* vcw_notes_* — notes de l'agent (src/core/notes.js, table notes de state.db) : mémoire d'archive
+ * ILLIMITÉE et recherchable, par profil. Scoping identique à la mémoire (F6/S6) : en contexte de
+ * run, toujours le profil du run (lecture forcée, écriture vers un autre profil refusée) ; sans
+ * profil actif → écriture refusée, lecture refusée hors source web. Pas de file de validation
+ * (contrairement à MEMORY/USER, une note n'est jamais injectée automatiquement dans le contexte) ;
+ * contenu filtré (invisibles, secrets) par validateNoteContent. */
+async function notesDb(tool) {
+  await initSessionsStore();
+  if (SESSIONS_MODE === 'db' && STATE_DB) return { db: STATE_DB };
+  if (SESSIONS_MODE === 'db-error') return { error: dbErrorResult(tool) };
+  return { error: { isError: true, text: `${tool} indisponible : data/state.db absent — démarrez le serveur Skiron une fois pour créer la base` } };
+}
+
+function notesReadProfile(args, tool) {
+  const guard = noActiveProfileReadGuard(tool);
+  if (guard) return { error: guard };
+  let profile = profileArgOrRun(args);
+  if (HAS_RUN_CTX && RUN_PROFILE) profile = RUN_PROFILE;
+  if (!RE_ID.test(profile)) return { error: { isError: true, text: 'profile requis (aucun profil actif pour ce run)' } };
+  return { profile };
+}
+
+function notesError(e) {
+  return { isError: true, text: String((e && e.message) || e).slice(0, 400) };
+}
+
+const noteSummary = (n) => ({ id: n.id, title: n.title, tags: n.tags, updatedAt: n.updatedAt, chars: n.body.length });
+
+async function nativeNotesAdd(args) {
+  const scope = memoryWriteScope(args && args.profile);
+  if (scope.error) return scope.error;
+  const { db, error } = await notesDb('vcw_notes_add');
+  if (error) return error;
+  try {
+    const n = addNote(db, { profile: scope.profile, title: args && args.title, body: args && args.body, tags: args && args.tags, sessionId: RUN_SESSION || undefined });
+    return { text: JSON.stringify({ ok: true, note: noteSummary(n) }) };
+  } catch (e) { return notesError(e); }
+}
+
+async function nativeNotesSearch(args) {
+  const sc = notesReadProfile(args, 'vcw_notes_search');
+  if (sc.error) return sc.error;
+  const { db, error } = await notesDb('vcw_notes_search');
+  if (error) return error;
+  try {
+    const limit = Number.isInteger(args && args.limit) ? args.limit : undefined;
+    const r = searchNotes(db, { profile: sc.profile, q: args && args.q, tag: args && args.tag, limit });
+    return { text: JSON.stringify({ profile: sc.profile, totalNotes: r.total, mode: r.mode, hits: r.hits }) };
+  } catch (e) { return notesError(e); }
+}
+
+async function nativeNotesRead(args) {
+  const sc = notesReadProfile(args, 'vcw_notes_read');
+  if (sc.error) return sc.error;
+  const { db, error } = await notesDb('vcw_notes_read');
+  if (error) return error;
+  try {
+    const n = getNote(db, sc.profile, String((args && args.id) || ''));
+    if (!n) return { isError: true, text: 'note introuvable (id inconnu pour ce profil) — retrouve-la avec vcw_notes_search' };
+    return { text: JSON.stringify(n) };
+  } catch (e) { return notesError(e); }
+}
+
+async function nativeNotesUpdate(args) {
+  const scope = memoryWriteScope(args && args.profile);
+  if (scope.error) return scope.error;
+  const { db, error } = await notesDb('vcw_notes_update');
+  if (error) return error;
+  try {
+    const n = updateNote(db, {
+      profile: scope.profile,
+      id: String((args && args.id) || ''),
+      title: args && args.title,
+      body: args && args.body,
+      append: args && args.append,
+      tags: args && args.tags,
+    });
+    if (!n) return { isError: true, text: 'note introuvable (id inconnu pour ce profil) — rien modifié' };
+    return { text: JSON.stringify({ ok: true, note: noteSummary(n) }) };
+  } catch (e) { return notesError(e); }
+}
+
+async function nativeNotesRemove(args) {
+  const scope = memoryWriteScope(args && args.profile);
+  if (scope.error) return scope.error;
+  const { db, error } = await notesDb('vcw_notes_remove');
+  if (error) return error;
+  try {
+    const ok = removeNote(db, scope.profile, String((args && args.id) || ''));
+    if (!ok) return { isError: true, text: 'note introuvable (id inconnu pour ce profil) — rien supprimé' };
+    return { text: JSON.stringify({ ok: true, removed: String(args.id) }) };
+  } catch (e) { return notesError(e); }
 }
 
 function nativeProfilesList() {
@@ -590,16 +1162,45 @@ function nativeSkillRead(args) {
 /* v9 — self-improvement façon Hermes : l'agent écrit/met à jour LUI-MÊME une skill dans
  * ~/.vibe/skills/<name>/SKILL.md (la 1re base, inscriptible ; ~/.agents/skills reste read-only).
  * Écriture 0600 atomique via writeSkillFile (validation nom, taille, anti-symlink). */
-function nativeSkillWrite(args) {
-  // F6 (S6b) — en contexte de run, une source NON « web » (gateway, cron, système, équipe…) ne
-  // peut PAS écrire de skill : une skill écrite depuis un chat/cron serait préchargée dans TOUTES
-  // les futures sessions (empoisonnement persistant cross-profils). Seule la source web (admin)
-  // conserve vcw_skill_write. Hors contexte de run (pont standalone) → comportement historique.
-  if (HAS_RUN_CTX && runSource().kind !== 'web') {
-    return {
-      isError: true,
-      text: `écriture de skill refusée depuis la source « ${RUN_SOURCE_RAW} » : l'empoisonnement persistant de skills est réservé à la source web (admin) — F6/S6`,
-    };
+async function nativeSkillWrite(args) {
+  // F6 (S6b) + P4.5 — en contexte de run, une source NON « web » (gateway, cron, système,
+  // équipe…) ne peut écrire de skill QUE via la file de validation : une skill écrite depuis un
+  // chat/cron serait préchargée dans TOUTES les futures sessions (empoisonnement persistant
+  // cross-profils). Par défaut (settings.v9 skills.writeApproval, défaut true hors web), la
+  // demande est enfilée dans memory_pending (kind=skill, action=write_skill) — PAS d'écriture
+  // disque, réponse « en attente d'approbation ». Si l'admin a désactivé la validation pour
+  // cette source (writeApproval=false), retombe sur l'écriture directe ci-dessous (choix
+  // explicite). Source web (admin) → écriture directe. Hors contexte de run (pont standalone)
+  // → comportement historique (écriture directe).
+  if (HAS_RUN_CTX) {
+    const srcKind = await runSourceKind();
+    if (srcKind !== 'web' && writeApprovalFor('skills', srcKind, RUN_SOURCE_RAW)) {
+      const name = String((args && args.name) || '').trim();
+      const description = String((args && args.description) || '').trim();
+      const content = String((args && args.content) || '');
+      const nameErr = validateSkillName(name);
+      if (nameErr) return { isError: true, text: nameErr };
+      if (!content.trim()) return { isError: true, text: 'content vide — rien à écrire' };
+      if (content.length > MAX_SKILL_CONTENT) {
+        return { isError: true, text: `content trop long (max ${MAX_SKILL_CONTENT} car.)` };
+      }
+      // F2 (verify-p4) — P4.3 à l'ENFILAGE : le contenu (et la description) de la skill sont validés
+      // AVANT insertion dans memory_pending → un contenu injecté est refusé tout de suite
+      // (aucune ligne pending créée ; rejoué aussi à l'approbation, applyPendingRow → 422).
+      try {
+        validateEntryContent(content);
+        validateEntryContent(description);
+      } catch (e) {
+        return { isError: true, text: String((e && e.message) || e).slice(0, 400) };
+      }
+      return queuePendingWrite({
+        profile: RUN_PROFILE || null,
+        kind: 'skill',
+        action: 'write_skill',
+        payload: { name, description, content },
+        sourceKind: srcKind,
+      });
+    }
   }
   const name = String((args && args.name) || '').trim();
   const description = String((args && args.description) || '').trim();
@@ -638,6 +1239,508 @@ function nativeCronList() {
     );
   });
   return { text: `Tâches planifiées (${jobs.length}) :\n\n${lines.join('\n\n')}` };
+}
+
+/* ================= P5.3 — cron depuis le chat (vcw_cron_create/update/pause/remove) =================
+ * Le pont écrit DIRECTEMENT dans le store partagé data/cron.json, sous verrou cross-process
+ * (<cron.json>.lock, withLockSync de core/lock.js — même mutex que features/cron.js) : le serveur
+ * recharge le fichier quand son mtime change (reloadIfChanged) → le job créé depuis le chat est
+ * visible au prochain tick et au prochain GET /api/cron. Schéma du job = celui de POST /api/cron.
+ * - schedule : chaîne FR/EN (« tous les jours à 9h », « dans 30 min », « every day at 9am »…) ou
+ *   expression cron (« 0 9 * * * ») ou objet { kind:'cron'|'interval'|'once', … } — parsé par le
+ *   parseur pur de core/cron.js (parseScheduleText) ;
+ * - delivery par défaut = la ROOM D'ORIGINE de la session du run (VCW_RUN_SESSION → ligne
+ *   sessions en base → colonne gateway = plateforme, chatId via data/gateway.json) →
+ *   { type:'gateway', platform, chatId } ; sans room gateway → { type:'session', sessionId } ;
+ * - INTERDIT depuis une session cron (VCW_RUN_SOURCE='cron:<jobId>' ou cron_job_id posé sur la
+ *   session) — pas de jobs qui créent des jobs — sauf settings.v9.cron.allowAgentScheduling=true
+ *   (lu à chaque appel depuis data/settings.json, éditable à chaud) ;
+ * - prompt validé (longueur + anti-injection light P4.3 via validateEntryContent). */
+const CRON_FILE = path.join(DATA_DIR, 'cron.json');
+const CRON_LOCK = CRON_FILE + '.lock';
+const CRON_MAX_JOBS = 200; // même plafond que POST /api/cron
+const CRON_MAX_PROMPT = 20_000; // idem features/cron.js
+const RE_JOB_NAME = /^[\p{L}\p{N}_ .-]{1,80}$/u;
+
+function loadCronJobs() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(CRON_FILE, 'utf8'));
+    const arr = Array.isArray(raw) ? raw : raw && Array.isArray(raw.jobs) ? raw.jobs : [];
+    return arr.filter((j) => j && typeof j === 'object' && RE_ID.test(String(j.id || '')));
+  } catch {
+    return [];
+  }
+}
+
+function saveCronJobs(jobs) {
+  try { fs.mkdirSync(path.dirname(CRON_FILE), { recursive: true }); } catch { /* ignore */ }
+  const tmp = `${CRON_FILE}.tmp-${randomUUID()}`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify({ jobs }, null, 2), { mode: 0o600 });
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, CRON_FILE);
+    try { fs.chmodSync(CRON_FILE, 0o600); } catch { /* ignore */ }
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw new Error(`persistance cron.json impossible: ${String((e && e.message) || e).slice(0, 120)}`);
+  }
+}
+
+// read-modify-write de data/cron.json en exclusion mutuelle cross-process (avec le serveur web)
+function mutateCron(fn) {
+  return withLockSync(CRON_LOCK, fn);
+}
+
+// P5.3 — schedule pour le store : { kind:'cron', expr } | { kind:'interval', everySec } |
+// { kind:'once', runAt } (le champ `parsed` — Sets — reste runtime-only, jamais persisté).
+function scheduleForStore(s) {
+  if (s.kind === 'cron') return { kind: 'cron', expr: s.expr };
+  if (s.kind === 'interval') return { kind: 'interval', everySec: s.everySec };
+  return { kind: 'once', runAt: s.runAt };
+}
+
+// Normalise l'argument `schedule` d'un outil vcw_cron_* : chaîne (texte FR/EN ou expr cron) ou
+// objet. Retourne { schedule } (forme parseSchedule) ou { error }.
+function normalizeScheduleArg(raw) {
+  if (typeof raw === 'string') {
+    const r = parseScheduleText(raw); // parseur pur FR/EN (core/cron.js)
+    if (!r.ok) return { error: r.error };
+    if (r.schedule.once) {
+      if (r.schedule.runAt <= Date.now()) return { error: 'job ponctuel dans le passé (runAt <= maintenant)' };
+      return { schedule: { kind: 'once', runAt: r.schedule.runAt } };
+    }
+    return { schedule: { kind: 'cron', expr: r.schedule.cron, parsed: parseCronExpr(r.schedule.cron) } };
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    let s;
+    try { s = parseSchedule(raw); } catch (e) { return { error: String((e && e.message) || e) }; }
+    if (s.kind === 'once' && s.runAt <= Date.now()) return { error: 'job ponctuel dans le passé (runAt <= maintenant)' };
+    return { schedule: s };
+  }
+  return { error: 'schedule requis (chaîne FR/EN, expression cron « 0 9 * * * », ou objet { kind, … })' };
+}
+
+// P5.3 — room gateway d'origine du run : VCW_RUN_SESSION → ligne sessions (colonne gateway) →
+// chatId via data/gateway.json (chats[<chatId>].sessionId === VCW_RUN_SESSION) ; repli env
+// VCW_RUN_SOURCE='gateway:<pf>:<chatId>' + VCW_RUN_CHAT. Retourne { platform, chatId } ou null.
+async function originGatewayRoom() {
+  await initSessionsStore();
+  let platform = '';
+  let chatId = RUN_CHAT_RAW;
+  if (SESSIONS_MODE === 'db' && STATE_DB && RUN_SESSION) {
+    try {
+      const row = STATE_DB.prepare('SELECT gateway FROM sessions WHERE id = ?').get(RUN_SESSION);
+      if (row && typeof row.gateway === 'string' && RE_RUN_PLATFORM.test(row.gateway)) platform = row.gateway;
+    } catch { /* repli env */ }
+  }
+  if (!platform) {
+    const src = runSource();
+    if (src.kind === 'gateway' && RE_RUN_PLATFORM.test(src.platform)) platform = src.platform;
+  }
+  if (platform && !chatId && RUN_SESSION) {
+    try {
+      const gw = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'gateway.json'), 'utf8'));
+      const chats = gw && gw[platform] && typeof gw[platform].chats === 'object' && !Array.isArray(gw[platform].chats) ? gw[platform].chats : null;
+      if (chats) {
+        for (const [rid, m] of Object.entries(chats)) {
+          if (m && m.sessionId === RUN_SESSION && RE_ID.test(rid)) { chatId = rid; break; }
+        }
+      }
+    } catch { /* gateway.json absent/illisible → repli env ci-dessous */ }
+  }
+  if (platform && chatId && RE_RUN_PLATFORM.test(platform) && RE_ID.test(chatId)) return { platform, chatId };
+  const src = runSource();
+  if (src.kind === 'gateway' && src.platform && src.chatId) return { platform: src.platform, chatId: src.chatId };
+  return null;
+}
+
+// P5.3 — le run courant est-il une session cron ? env VCW_RUN_SOURCE='cron:<jobId>' OU ligne
+// sessions avec cron_job_id renseigné (VCW_RUN_SESSION).
+async function isCronRun() {
+  if (runSource().kind === 'cron') return true;
+  await initSessionsStore();
+  if (SESSIONS_MODE === 'db' && STATE_DB && RUN_SESSION) {
+    try {
+      const row = STATE_DB.prepare('SELECT cron_job_id AS cronJobId FROM sessions WHERE id = ?').get(RUN_SESSION);
+      if (row && row.cronJobId) return true;
+    } catch { /* ignore */ }
+  }
+  return false;
+}
+
+// settings.v9.cron.allowAgentScheduling (lu à chaque appel depuis data/settings.json — à chaud)
+function allowAgentScheduling() {
+  const v9 = readSettingsV9();
+  const c = v9 && typeof v9.cron === 'object' && !Array.isArray(v9.cron) ? v9.cron : null;
+  return !!(c && c.allowAgentScheduling === true);
+}
+
+// Valide le prompt d'un job cron (longueur + anti-injection light P4.3). Retourne null si OK,
+// sinon le message d'erreur.
+function validateCronPrompt(prompt) {
+  if (typeof prompt !== 'string' || !prompt.trim()) return 'prompt requis (chaîne non vide)';
+  if (prompt.length > CRON_MAX_PROMPT) return `prompt trop long (> ${CRON_MAX_PROMPT} car.)`;
+  try {
+    validateEntryContent(prompt); // mêmes motifs que la mémoire (injection, secrets, invisibles)
+  } catch (e) {
+    return `prompt rejeté (anti-injection) : ${String((e && e.message) || e).slice(0, 200)}`;
+  }
+  return null;
+}
+
+// Résout la delivery d'un job créé depuis le chat : args.delivery explicite (validé) ou défaut =
+// room d'origine gateway, sinon session courante. Retourne { delivery } ou { error }.
+async function resolveCronDelivery(args) {
+  if (args && args.delivery !== undefined && args.delivery !== null && args.delivery !== '') {
+    let d;
+    try {
+      d = validateDelivery(args.delivery); // core/cron.js (whitelist plateformes, chatId RE_ID)
+    } catch (e) {
+      return { error: `delivery invalide : ${String((e && e.message) || e)}` };
+    }
+    if (d.type === 'session' && d.sessionId) {
+      await initSessionsStore();
+      const known = SESSIONS_MODE === 'db' && STATE_DB
+        ? STATE_DB.prepare('SELECT id FROM sessions WHERE id = ?').get(d.sessionId)
+        : null;
+      if (!known) return { error: `delivery.sessionId inconnu : ${d.sessionId}` };
+    }
+    return { delivery: d };
+  }
+  const room = await originGatewayRoom();
+  if (room) return { delivery: { type: 'gateway', platform: room.platform, chatId: room.chatId } };
+  return { delivery: { type: 'session', sessionId: RUN_SESSION || null } };
+}
+
+function fmtScheduleText(s) {
+  if (!s) return '(invalide)';
+  if (s.kind === 'once') return `ponctuel runAt=${new Date(s.runAt).toISOString()}`;
+  if (s.kind === 'interval') return `toutes les ${s.everySec} s`;
+  return `cron « ${s.expr} »`;
+}
+
+function fmtDeliveryText(d) {
+  if (!d) return 'session (auto)';
+  if (d.type === 'gateway') return `room ${d.platform}:${d.chatId}`;
+  return `session ${d.sessionId || '(auto)'}`;
+}
+
+async function nativeCronCreate(args) {
+  // P5.3 — interdit depuis une session cron (pas de jobs qui créent des jobs), sauf réglage explicite
+  if (await isCronRun() && !allowAgentScheduling()) {
+    return {
+      isError: true,
+      text: `vcw_cron_create refusé : ce run est une session cron (${RUN_SOURCE_RAW || 'cron_job_id posé sur la session'}) — un job cron ne peut pas planifier d'autres jobs (anti-récursion). Réglage explicite possible : settings.v9.cron.allowAgentScheduling=true`,
+    };
+  }
+  const name = String((args && args.name) || '').trim();
+  if (!RE_JOB_NAME.test(name)) return { isError: true, text: 'name invalide (1..80 car., lettres/chiffres/_/espace/.-)' };
+  const promptErr = validateCronPrompt(String((args && args.prompt) || ''));
+  if (promptErr) return { isError: true, text: promptErr };
+  const prompt = String(args.prompt);
+  const sched = normalizeScheduleArg(args && args.schedule);
+  if (sched.error) return { isError: true, text: `schedule invalide : ${sched.error}` };
+  let tz = null;
+  if (args && args.timezone !== undefined && args.timezone !== null && args.timezone !== '') {
+    try { tz = validateTimezone(String(args.timezone)); } catch (e) { return { isError: true, text: `timezone invalide : ${String((e && e.message) || e)}` }; }
+  }
+  const del = await resolveCronDelivery(args);
+  if (del.error) return { isError: true, text: del.error };
+  // P5.5 — budget du job (verify-p5 F2) : maxPrice/maxTokens acceptés ici aussi (comme POST /api/cron)
+  for (const k of ['maxPrice', 'maxTokens']) {
+    const v = args && args[k];
+    if (v !== undefined && v !== null && !(typeof v === 'number' && Number.isFinite(v) && v >= 0)) {
+      return { isError: true, text: `${k} invalide (nombre fini >= 0 ou null)` };
+    }
+  }
+  const jb = sanitizeJobBudget({ maxPrice: args && args.maxPrice, maxTokens: args && args.maxTokens });
+  const enabled = args && args.enabled !== undefined ? Boolean(args.enabled) : true;
+  return mutateCron(() => {
+    const jobs = loadCronJobs();
+    if (jobs.length >= CRON_MAX_JOBS) return { isError: true, text: `trop de jobs cron (max ${CRON_MAX_JOBS})` };
+    const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+    const job = {
+      id: randomUUID(),
+      name,
+      prompt,
+      schedule: scheduleForStore(sched.schedule),
+      sessionId: null,
+      deliver: null, // §24 legacy — la livraison v9 passe par `delivery`
+      delivery: del.delivery,
+      freshSession: true, // F16/B13
+      timezone: tz,
+      maxPrice: jb && jb.maxPrice !== undefined ? jb.maxPrice : null, // P5.5 — budget du job
+      maxTokens: jb && jb.maxTokens !== undefined ? jb.maxTokens : null,
+      enabled,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      nextRunAt: enabled ? nextRunFor(sched.schedule, now, tz) : null,
+      lastRunAt: null,
+      lastRunId: null,
+      lastStatus: null,
+      lastError: null,
+      runCount: 0,
+      history: [],
+    };
+    jobs.push(job);
+    saveCronJobs(jobs);
+    // audit-like sur stderr : ids uniquement, JAMAIS le prompt
+    log(`vcw_cron_create: job ${job.id} « ${name} » créé (delivery=${fmtDeliveryText(del.delivery)}, schedule=${fmtScheduleText(sched.schedule)})`);
+    return {
+      text:
+        `Job cron créé : id=${job.id} « ${name} »\n` +
+        `schedule : ${fmtScheduleText(sched.schedule)}\n` +
+        `prochaine exécution : ${job.nextRunAt ? new Date(job.nextRunAt).toISOString() : '— (désactivé)'}\n` +
+        `livraison : ${fmtDeliveryText(del.delivery)}\n` +
+        `enabled : ${job.enabled}`,
+    };
+  });
+}
+
+async function nativeCronUpdate(args) {
+  if (await isCronRun() && !allowAgentScheduling()) {
+    return { isError: true, text: 'vcw_cron_update refusé depuis une session cron (sauf settings.v9.cron.allowAgentScheduling=true)' };
+  }
+  const id = String((args && args.id) || '').trim();
+  if (!RE_ID.test(id)) return { isError: true, text: 'id invalide (^[A-Za-z0-9_-]{1,64}$)' };
+  return mutateCron(() => {
+    const jobs = loadCronJobs();
+    const job = jobs.find((j) => j && j.id === id);
+    if (!job) return { isError: true, text: `job « ${id} » introuvable` };
+    if (args.name !== undefined) {
+      const name = String(args.name).trim();
+      if (!RE_JOB_NAME.test(name)) return { isError: true, text: 'name invalide (1..80 car., lettres/chiffres/_/espace/.-)' };
+      job.name = name;
+    }
+    if (args.prompt !== undefined) {
+      const promptErr = validateCronPrompt(String(args.prompt));
+      if (promptErr) return { isError: true, text: promptErr };
+      job.prompt = String(args.prompt);
+    }
+    if (args.schedule !== undefined) {
+      const sched = normalizeScheduleArg(args.schedule);
+      if (sched.error) return { isError: true, text: `schedule invalide : ${sched.error}` };
+      job.schedule = scheduleForStore(sched.schedule);
+    }
+    if (args.timezone !== undefined) {
+      if (args.timezone === null || args.timezone === '') job.timezone = null;
+      else {
+        try { job.timezone = validateTimezone(String(args.timezone)); } catch (e) { return { isError: true, text: `timezone invalide : ${String((e && e.message) || e)}` }; }
+      }
+    }
+    if (args.delivery !== undefined) {
+      if (args.delivery === null || args.delivery === '') job.delivery = { type: 'session', sessionId: null };
+      else {
+        let d;
+        try { d = validateDelivery(args.delivery); } catch (e) { return { isError: true, text: `delivery invalide : ${String((e && e.message) || e)}` }; }
+        job.delivery = d;
+      }
+    }
+    if (args.enabled !== undefined) job.enabled = Boolean(args.enabled);
+    // P5.5 — budget du job (verify-p5 F2) : maxPrice/maxTokens modifiables ici aussi
+    for (const k of ['maxPrice', 'maxTokens']) {
+      const v = args[k];
+      if (v !== undefined && v !== null && !(typeof v === 'number' && Number.isFinite(v) && v >= 0)) {
+        return { isError: true, text: `${k} invalide (nombre fini >= 0 ou null pour effacer)` };
+      }
+    }
+    if (args.maxPrice !== undefined) job.maxPrice = args.maxPrice === null ? null : (sanitizeJobBudget({ maxPrice: args.maxPrice }) || {}).maxPrice ?? null;
+    if (args.maxTokens !== undefined) job.maxTokens = args.maxTokens === null ? null : (sanitizeJobBudget({ maxTokens: args.maxTokens }) || {}).maxTokens ?? null;
+    job.updatedAt = new Date().toISOString();
+    try {
+      job.nextRunAt = job.enabled ? nextRunFor(parseSchedule(job.schedule), Date.now(), job.timezone || null) : null;
+    } catch { job.nextRunAt = null; }
+    saveCronJobs(jobs);
+    log(`vcw_cron_update: job ${id} mis à jour (enabled=${job.enabled})`);
+    return {
+      text: `Job ${id} « ${job.name} » mis à jour : schedule=${fmtScheduleText(job.schedule)}, enabled=${job.enabled}, prochaine exécution=${job.nextRunAt ? new Date(job.nextRunAt).toISOString() : '—'}, livraison=${fmtDeliveryText(job.delivery)}`,
+    };
+  });
+}
+
+async function nativeCronPause(args) {
+  if (await isCronRun() && !allowAgentScheduling()) {
+    return { isError: true, text: 'vcw_cron_pause refusé depuis une session cron (sauf settings.v9.cron.allowAgentScheduling=true)' };
+  }
+  const id = String((args && args.id) || '').trim();
+  if (!RE_ID.test(id)) return { isError: true, text: 'id invalide (^[A-Za-z0-9_-]{1,64}$)' };
+  return mutateCron(() => {
+    const jobs = loadCronJobs();
+    const job = jobs.find((j) => j && j.id === id);
+    if (!job) return { isError: true, text: `job « ${id} » introuvable` };
+    job.enabled = false;
+    job.nextRunAt = null;
+    job.updatedAt = new Date().toISOString();
+    saveCronJobs(jobs);
+    log(`vcw_cron_pause: job ${id} désactivé`);
+    return { text: `Job ${id} « ${job.name} » désactivé (pause). Reprendre : vcw_cron_update { id, enabled: true }.` };
+  });
+}
+
+async function nativeCronRemove(args) {
+  if (await isCronRun() && !allowAgentScheduling()) {
+    return { isError: true, text: 'vcw_cron_remove refusé depuis une session cron (sauf settings.v9.cron.allowAgentScheduling=true)' };
+  }
+  const id = String((args && args.id) || '').trim();
+  if (!RE_ID.test(id)) return { isError: true, text: 'id invalide (^[A-Za-z0-9_-]{1,64}$)' };
+  return mutateCron(() => {
+    const jobs = loadCronJobs();
+    const i = jobs.findIndex((j) => j && j.id === id);
+    if (i < 0) return { isError: true, text: `job « ${id} » introuvable` };
+    const [job] = jobs.splice(i, 1);
+    saveCronJobs(jobs);
+    log(`vcw_cron_remove: job ${id} supprimé`);
+    return { text: `Job ${id} « ${job.name} » supprimé.` };
+  });
+}
+
+/* ================= P5.4 — vcw_send_message : envoi vers une room approuvée =================
+ * Le pont (process fils) n'a NI le token serveur NI les tokens bot (denylist env) : il dépose le
+ * message dans l'OUTBOX data/gateway-outbox.json (verrou cross-process <fichier>.lock) et le
+ * SERVEUR le livre via sendToPlatform (export gateway.js §48.2 — gate de livraison S1d re-vérifié
+ * à l'envoi, voir le poller d'outbox dans features/gateway.js).
+ * - par défaut, seule la ROOM D'ORIGINE de la session du run est autorisée (même règle que la
+ *   delivery cron) ; une autre room exige le réglage explicite settings.v9.sendMessage.allowAnyRoom=true ;
+ * - la room doit être approuvée (miroir du gate gateway.js : allowlist H2
+ *   VIBECODEWEB_GATEWAY_ALLOWED_CHATS + pairing.json gateApplies/isApproved, pairing désactivé
+ *   si VIBECODEWEB_PAIRING=0) → sinon refus explicite ;
+ * - plafond de messages PAR RUN (compteur in-memory par runId/session, défaut 10, max 100 ;
+ *   réglable settings.v9.sendMessage.maxPerRun) → au-delà isError. */
+const OUTBOX_FILE = path.join(DATA_DIR, 'gateway-outbox.json');
+const OUTBOX_LOCK = OUTBOX_FILE + '.lock';
+const SEND_MAX_PER_RUN = 10;
+const SEND_TEXT_MAX = 20_000;
+const OUTBOX_MAX_PENDING = 500;
+const OUTBOX_KEEP_DONE = 100;
+const sendCountByRun = new Map(); // runKey (sessionId | source) → nb d'envois de CE process pont
+
+function loadOutbox() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(OUTBOX_FILE, 'utf8'));
+    const arr = raw && Array.isArray(raw.messages) ? raw.messages : [];
+    return { messages: arr.filter((m) => m && typeof m === 'object' && typeof m.id === 'string') };
+  } catch {
+    return { messages: [] };
+  }
+}
+
+function saveOutbox(ob) {
+  try { fs.mkdirSync(path.dirname(OUTBOX_FILE), { recursive: true }); } catch { /* ignore */ }
+  const tmp = `${OUTBOX_FILE}.tmp-${randomUUID()}`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(ob, null, 2), { mode: 0o600 });
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, OUTBOX_FILE);
+    try { fs.chmodSync(OUTBOX_FILE, 0o600); } catch { /* ignore */ }
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw new Error(`persistance gateway-outbox.json impossible: ${String((e && e.message) || e).slice(0, 120)}`);
+  }
+}
+
+function sendMessageSettings() {
+  const v9 = readSettingsV9();
+  const sm = v9 && typeof v9.sendMessage === 'object' && !Array.isArray(v9.sendMessage) ? v9.sendMessage : null;
+  return sm || {};
+}
+
+// Gate « room approuvée » côté pont (miroir de deliveryGateDenies, gateway.js, sans le userId) :
+// retourne null si OK, sinon la raison du refus.
+function roomSendGate(platform, chatId) {
+  if (!PAIRING_PLATFORMS.includes(platform)) return 'platform-inconnue';
+  // H2 — allowlist VIBECODEWEB_GATEWAY_ALLOWED_CHATS (même parsing CSV « platform:roomId,… »)
+  const csv = String(process.env.VIBECODEWEB_GATEWAY_ALLOWED_CHATS || '').trim();
+  if (csv) {
+    const set = new Set();
+    for (const part of csv.split(',')) {
+      const e = part.trim();
+      if (!e) continue;
+      const sep = e.indexOf(':');
+      if (sep > 0) set.add(`${e.slice(0, sep).trim().toLowerCase()}:${e.slice(sep + 1).trim()}`);
+    }
+    if (set.size > 0 && !set.has(`${platform}:${chatId}`)) return 'room-not-allowed';
+  }
+  // pairing : barrière active sauf VIBECODEWEB_PAIRING=0 (même règle que gateway.js)
+  if (String(process.env.VIBECODEWEB_PAIRING || '') !== '0') {
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'pairing.json'), 'utf8'));
+      const st = normalizePairingState(raw);
+      if (gateApplies(st, true) && !isApproved(st, platform, chatId)) return 'not-approved';
+    } catch { /* pairing.json absent → barrière non initialisée : on laisse le gate serveur décider à la livraison */ }
+  }
+  return null;
+}
+
+async function nativeSendMessage(args) {
+  const text = String((args && args.text) || '');
+  if (!text.trim()) return { isError: true, text: 'text requis (chaîne non vide)' };
+  if (text.length > SEND_TEXT_MAX) return { isError: true, text: `text trop long (> ${SEND_TEXT_MAX} car.)` };
+  const platform = String((args && args.platform) || '').trim().toLowerCase();
+  const chatId = String((args && args.chatId) || '').trim();
+  const room = await originGatewayRoom();
+  let target;
+  if (platform || chatId) {
+    if (!platform || !chatId) return { isError: true, text: 'platform et chatId sont requis tous les deux (ou aucun : la room d\'origine est utilisée)' };
+    if (!RE_RUN_PLATFORM.test(platform)) return { isError: true, text: `platform invalide (${PAIRING_PLATFORMS.join('|')})` };
+    if (!RE_ID.test(chatId)) return { isError: true, text: 'chatId invalide (^[A-Za-z0-9_-]{1,64}$)' };
+    target = { platform, chatId };
+  } else {
+    if (!room) {
+      return { isError: true, text: 'aucune room d\'origine gateway pour ce run (session web ?) — pour envoyer vers une room explicite, passez platform+chatId (soumis au réglage settings.v9.sendMessage.allowAnyRoom)' };
+    }
+    target = room;
+  }
+  const sm = sendMessageSettings();
+  const allowAnyRoom = sm.allowAnyRoom === true;
+  // limité par défaut à la room d'origine de la session
+  const isOrigin = room && target.platform === room.platform && target.chatId === room.chatId;
+  if (!isOrigin && !allowAnyRoom) {
+    return {
+      isError: true,
+      text: `envoi refusé : room ${target.platform}:${target.chatId} ≠ room d'origine de cette session${room ? ` (${room.platform}:${room.chatId})` : ' (aucune)'} — une autre room exige le réglage explicite settings.v9.sendMessage.allowAnyRoom=true`,
+    };
+  }
+  // room approuvée ?
+  const why = roomSendGate(target.platform, target.chatId);
+  if (why) {
+    return { isError: true, text: `envoi refusé : room ${target.platform}:${target.chatId} non approuvée (${why}) — approuvez-la d'abord (pairing) ou ajustez l'allowlist VIBECODEWEB_GATEWAY_ALLOWED_CHATS` };
+  }
+  // plafond de messages par run (compteur in-memory par runKey = session/source de CE pont)
+  const max = Number.isInteger(sm.maxPerRun) ? Math.min(100, Math.max(1, sm.maxPerRun)) : SEND_MAX_PER_RUN;
+  const runKey = RUN_SESSION || RUN_SOURCE_RAW || 'noctx';
+  const n = (sendCountByRun.get(runKey) || 0) + 1;
+  if (n > max) return { isError: true, text: `plafond de messages atteint pour ce run (${max} max) — ce ${n}e envoi est refusé` };
+  const msg = {
+    id: 'gm-' + randomUUID(),
+    platform: target.platform,
+    chatId: target.chatId,
+    text: text.slice(0, SEND_TEXT_MAX),
+    sessionId: RUN_SESSION || null,
+    source: RUN_SOURCE_RAW || null,
+    createdAt: new Date().toISOString(),
+    status: 'pending',
+    attempts: 0,
+  };
+  try {
+    withLockSync(OUTBOX_LOCK, () => {
+      const ob = loadOutbox();
+      ob.messages.push(msg);
+      // ring buffer : 500 pending max, 100 dernières finalisées conservées
+      const pending = ob.messages.filter((m) => m.status === 'pending' || m.status === 'sending');
+      const done = ob.messages.filter((m) => m.status !== 'pending' && m.status !== 'sending');
+      ob.messages = [...pending.slice(-OUTBOX_MAX_PENDING), ...done.slice(-OUTBOX_KEEP_DONE)];
+      saveOutbox(ob);
+    });
+  } catch (e) {
+    return { isError: true, text: `envoi impossible (outbox indisponible) : ${String((e && e.message) || e).slice(0, 160)}` };
+  }
+  sendCountByRun.set(runKey, n);
+  // stderr : ids + room uniquement, JAMAIS le contenu du message
+  log(`vcw_send_message: ${msg.id} enfilé vers ${target.platform}:${target.chatId} (run ${runKey}, ${n}/${max})`);
+  return {
+    text: `Message mis en file pour livraison vers ${target.platform}:${target.chatId} (id=${msg.id}, ${n}/${max} pour ce run) — le serveur le livre via sendToPlatform (gate de livraison re-vérifié à l'envoi).`,
+  };
 }
 
 /* ================= Kanban façon Hermes (data/kanban.json) =================
@@ -816,70 +1919,160 @@ function nativeKanbanRead(args) {
   };
 }
 
-/* vcw_delegate : délègue une sous-tâche à un run vibe ISOLÉ (workdir temporaire, propre session) et
- * retourne sa réponse finale — façon Hermes « delegate ». spawn en args tableau (jamais de shell),
- * env assaini, timeout VIBECODEWEB_DELEGATE_TIMEOUT_SEC (défaut 300 s) puis SIGKILL, tmp nettoyé
- * en finally. La tâche n'est jamais logguée (longueur seulement). */
+/* vcw_delegate : délègue une sous-tâche à un run vibe ISOLÉ et retourne sa réponse finale —
+ * façon Hermes « delegate ». F15/B12 :
+ *   (a) workdir du PARENT : si VCW_RUN_WORKDIR est posé (contexte de run), le sous-run travaille
+ *       DANS le workdir du parent — `--workdir <parent>` (le pont n'y écrit JAMAIS : lecture
+ *       seule, les artefacts du sous-run vont dans le tmp via --output-dir), ou `vibe --worktree`
+ *       (worktree git isolé sous $VIBE_HOME/worktrees, checkout parent intact) quand le workdir
+ *       est un dépôt git ; hors contexte de run → workdir temporaire historique `vcw-delegate-*` ;
+ *   (b) la réponse finale est extraite via entryText (gère `text` ET `content`, string ou blocs) ;
+ *   (c) l'exécution sort de la file sérialisée du pont (main() : ASYNC_NATIVE_TOOLS) — les autres
+ *       outils répondent pendant la délégation (jusqu'à 300 s) ;
+ *   (d) le sous-run est enregistré comme SESSION ENFANT dans state.db (source « delegate »,
+ *       parentSessionId = VCW_RUN_SESSION) avec son transcript → visible dans l'UI.
+ * spawn en args tableau (jamais de shell), env assaini (+ VCW_RUN_SESSION / VCW_RUN_WORKDIR posés
+ * pour le fils, afin que le pont MCP du sous-run hérite du même contexte de run), timeout
+ * VIBECODEWEB_DELEGATE_TIMEOUT_SEC (défaut 300 s) puis SIGKILL, tmp nettoyé en finally.
+ * La tâche n'est jamais logguée (longueur seulement). */
 const DELEGATE_APPROVALS = ['ask', 'accept-edits', 'smart-approve', 'auto-approve'];
 
-function nativeDelegate(args) {
-  return new Promise((resolve) => {
-    const task = String((args && args.task) || '').trim();
-    if (!task || task.length > 20_000) {
-      resolve({ isError: true, text: 'task requis (1..20000 car.)' });
-      return;
-    }
-    const agent = String((args && args.agent) || '').trim();
-    if (agent && !RE_ID.test(agent)) {
-      resolve({ isError: true, text: 'agent invalide (^[A-Za-z0-9_-]{1,64}$)' });
-      return;
-    }
-    // F6 (S6b) — en contexte de run, la délégation est scopée à l'agent/profil actif du run :
-    // un agent différent de VCW_RUN_PROFILE est refusé explicitement (pas de sous-agent
-    // cross-profils depuis un chat/cron/système/équipe)
-    if (HAS_RUN_CTX && agent && agent !== RUN_PROFILE) {
-      resolve({
-        isError: true,
-        text: `délégation vers l'agent « ${agent} » refusée : en contexte de run (source « ${RUN_SOURCE_RAW} »), seul l'agent actif du run (« ${RUN_PROFILE || 'aucun'} ») est autorisé — F6/S6`,
-      });
-      return;
-    }
-    const model = String((args && args.model) || '').trim();
-    if (model && model.length > 100) {
-      resolve({ isError: true, text: 'model invalide (> 100 car.)' });
-      return;
-    }
-    let maxTurns = Number.parseInt(String((args && args.maxTurns) || ''), 10);
-    if (!Number.isInteger(maxTurns) || maxTurns < 1) maxTurns = 25;
-    if (maxTurns > 100) maxTurns = 100;
-    const approval = String(process.env.VIBECODEWEB_DELEGATE_APPROVAL || 'smart-approve');
-    if (!DELEGATE_APPROVALS.includes(approval)) {
-      resolve({ isError: true, text: `VIBECODEWEB_DELEGATE_APPROVAL invalide (${DELEGATE_APPROVALS.join('|')})` });
-      return;
-    }
-    const timeoutSec = Number.parseInt(process.env.VIBECODEWEB_DELEGATE_TIMEOUT_SEC || '300', 10);
-    const timeoutMs = (Number.isInteger(timeoutSec) && timeoutSec >= 10 && timeoutSec <= 3600 ? timeoutSec : 300) * 1000;
+/* F15/B12(d) — enregistre la session enfant d'une délégation dans state.db (mode 'db' uniquement ;
+ * json-fallback / db-error → null : la délégation continue, juste sans session visible).
+ * Jamais bloquant : une erreur d'enregistrement ne tue pas la délégation. */
+function createDelegateSession({ agent, model, maxTurns }) {
+  if (SESSIONS_MODE !== 'db' || !STATE_DB) return null;
+  try {
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    const s = {
+      id,
+      // titre sans contenu de la tâche (jamais logguée) : « delegate · <agent|profil> »
+      title: ('delegate' + (agent || RUN_PROFILE ? ' · ' + (agent || RUN_PROFILE) : '')).slice(0, 120),
+      titleAuto: false,
+      kind: 'vibe',
+      profile: RUN_PROFILE || agent || null,
+      workdir: RUN_WORKDIR || null,
+      model: model || null,
+      agent: agent || '',
+      source: 'delegate', // colonne source : session « delegate » (visible en web, hors périmètre run)
+      createdAt: now,
+      updatedAt: now,
+      activeRunId: 'delegate-' + id,
+      vibeSessionId: null,
+      parentSessionId: RUN_SESSION || null, // pas de colonne dédiée → meta JSON
+      delegate: { parentSessionId: RUN_SESSION || null, agent: agent || null, model: model || null, maxTurns, workdir: RUN_WORKDIR || null, startedAt: now },
+    };
+    STATE_DB.prepare(SESSION_INSERT_SQL).run(...sessionInsertArgs(s));
+    return { id, startedAt: now };
+  } catch (e) {
+    log('vcw_delegate: session enfant non enregistrée:', String((e && e.message) || e).slice(0, 160));
+    return null;
+  }
+}
 
+/* F15/B12(d) — clôture la session enfant à la fin du sous-run : transcript dans entries +
+ * active_run_id remis à null. Tout ou rien (tx), jamais bloquant. */
+function finishDelegateSession(child, entries) {
+  if (!child || SESSIONS_MODE !== 'db' || !STATE_DB) return;
+  try {
+    STATE_DB.tx((tx) => {
+      const insE = tx.prepare('INSERT INTO entries (session_id, seq, entry_id, run_id, role, type, text, ts, data) VALUES (?,?,?,?,?,?,?,?,?)');
+      let seq = 1;
+      for (const e of entries.slice(-2000)) { // plafond anti-fuite mémoire
+        insE.run(
+          child.id,
+          seq++,
+          e && e.id != null ? String(e.id) : randomUUID(), // entry_id NOT NULL (migration v2)
+          e && e.runId != null ? String(e.runId) : null,
+          e && e.role != null ? String(e.role) : null,
+          e && e.type != null ? String(e.type) : null,
+          entryText(e) || null,
+          e && e.ts != null ? e.ts : Date.now(),
+          JSON.stringify(e)
+        );
+      }
+      tx.prepare('UPDATE sessions SET active_run_id = NULL, updated_at = ? WHERE id = ?').run(new Date().toISOString(), child.id);
+    });
+  } catch (e) {
+    log('vcw_delegate: clôture de la session enfant échouée:', String((e && e.message) || e).slice(0, 160));
+  }
+}
+
+async function nativeDelegate(args) {
+  const task = String((args && args.task) || '').trim();
+  if (!task || task.length > 20_000) {
+    return { isError: true, text: 'task requis (1..20000 car.)' };
+  }
+  const agent = String((args && args.agent) || '').trim();
+  if (agent && !RE_ID.test(agent)) {
+    return { isError: true, text: 'agent invalide (^[A-Za-z0-9_-]{1,64}$)' };
+  }
+  // F6 (S6b) — en contexte de run, la délégation est scopée à l'agent/profil actif du run :
+  // un agent différent de VCW_RUN_PROFILE est refusé explicitement (pas de sous-agent
+  // cross-profils depuis un chat/cron/système/équipe)
+  if (HAS_RUN_CTX && agent && agent !== RUN_PROFILE) {
+    return {
+      isError: true,
+      text: `délégation vers l'agent « ${agent} » refusée : en contexte de run (source « ${RUN_SOURCE_RAW} »), seul l'agent actif du run (« ${RUN_PROFILE || 'aucun'} ») est autorisé — F6/S6`,
+    };
+  }
+  const model = String((args && args.model) || '').trim();
+  if (model && model.length > 100) {
+    return { isError: true, text: 'model invalide (> 100 car.)' };
+  }
+  let maxTurns = Number.parseInt(String((args && args.maxTurns) || ''), 10);
+  if (!Number.isInteger(maxTurns) || maxTurns < 1) maxTurns = 25;
+  if (maxTurns > 100) maxTurns = 100;
+  const approval = String(process.env.VIBECODEWEB_DELEGATE_APPROVAL || 'smart-approve');
+  if (!DELEGATE_APPROVALS.includes(approval)) {
+    return { isError: true, text: `VIBECODEWEB_DELEGATE_APPROVAL invalide (${DELEGATE_APPROVALS.join('|')})` };
+  }
+  const timeoutSec = Number.parseInt(process.env.VIBECODEWEB_DELEGATE_TIMEOUT_SEC || '300', 10);
+  const timeoutMs = (Number.isInteger(timeoutSec) && timeoutSec >= 10 && timeoutSec <= 3600 ? timeoutSec : 300) * 1000;
+
+  // F15/B12(d) — session enfant « delegate » dans state.db (si le pont est en mode db)
+  await initSessionsStore();
+  const child = createDelegateSession({ agent, model, maxTurns });
+
+  return new Promise((resolve) => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-delegate-'));
     const vibeBin = process.env.VIBECODEWEB_VIBE_BIN || 'vibe';
-    const runArgs = [
-      '--workdir', tmp,
+    // F15/B12(a) — workdir du parent si contexte de run, sinon tmp historique. Si le workdir
+    // parent est un dépôt git → `vibe --worktree` (worktree isolé ; le checkout parent est
+    // lu mais jamais modifié par le sous-run).
+    const useParent = RUN_WORKDIR !== '';
+    const isGitRepo = useParent && fs.existsSync(path.join(RUN_WORKDIR, '.git'));
+    const runArgs = [];
+    if (useParent && isGitRepo) runArgs.push('--worktree');
+    else runArgs.push('--workdir', useParent ? RUN_WORKDIR : tmp);
+    runArgs.push(
       '-p', task,
       '--output', 'streaming',
       '--max-turns', String(maxTurns),
       '--approval-policy', approval,
-      '--output-dir', path.join(tmp, 'runs'),
-    ];
+      '--output-dir', path.join(tmp, 'runs') // artefacts du sous-run dans le tmp, JAMAIS dans le workdir parent
+    );
     if (model) runArgs.push('--model', model);
     if (agent) runArgs.push('--agent', agent);
+
+    // env fils : assaini + contexte du run transmis au sous-run (son pont MCP hérite du même
+    // scoping F6) + VCW_RUN_SESSION = session enfant (délégations imbriquées) + VCW_RUN_WORKDIR
+    const childEnv = sanitizedChildEnv();
+    if (child) childEnv.VCW_RUN_SESSION = child.id;
+    if (useParent) childEnv.VCW_RUN_WORKDIR = RUN_WORKDIR;
 
     const cleanup = () => {
       try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore */ }
     };
 
-    let child;
+    let proc;
     try {
-      child = spawn(vibeBin, runArgs, { env: sanitizedChildEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+      proc = spawn(vibeBin, runArgs, {
+        env: childEnv,
+        ...(useParent ? { cwd: RUN_WORKDIR } : {}), // --worktree : vibe détecte le dépôt depuis le cwd
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
     } catch (e) {
       cleanup();
       resolve({ isError: true, text: 'spawn vibe impossible: ' + String(e.message).slice(0, 120) });
@@ -888,72 +2081,129 @@ function nativeDelegate(args) {
     let pending = '';
     let stderrBuf = '';
     const entries = [];
-    child.stdout.on('data', (d) => {
+    let lastVibeSid = '';
+    proc.stdout.on('data', (d) => {
       pending += d.toString('utf8');
       let i;
       while ((i = pending.indexOf('\n')) >= 0) {
         const line = pending.slice(0, i).trim();
         pending = pending.slice(i + 1);
         if (!line) continue;
-        try { entries.push(JSON.parse(line)); } catch { /* ligne non JSON ignorée */ }
-      }
-    });
-    child.stderr.on('data', (d) => { if (stderrBuf.length < 8000) stderrBuf += d.toString('utf8'); });
-    const killer = setTimeout(() => {
-      try { child.kill('SIGKILL'); } catch { /* ignore */ }
-    }, timeoutMs);
-    if (typeof killer.unref === 'function') killer.unref();
-    child.on('error', (e) => {
-      clearTimeout(killer);
-      cleanup();
-      resolve({ isError: true, text: 'spawn vibe a échoué: ' + String(e.message).slice(0, 120) });
-    });
-    child.on('close', (code) => {
-      clearTimeout(killer);
-      if (pending.trim()) {
-        try { entries.push(JSON.parse(pending.trim())); } catch { /* ignore */ }
-      }
-      let last = '';
-      for (let i = entries.length - 1; i >= 0; i--) {
-        const e = entries[i];
-        if (e && e.role === 'assistant' && typeof e.text === 'string' && e.text.trim()) {
-          last = e.text;
-          break;
+        let e;
+        try { e = JSON.parse(line); } catch { /* ligne non JSON ignorée */ continue; }
+        entries.push(e);
+        // F15/B12(d) — vibeSessionId du sous-run retenu sur la session enfant (id validé, jamais un chemin)
+        if (child && e && typeof e.sessionId === 'string' && RE_RUN_ID.test(e.sessionId) && e.sessionId !== lastVibeSid) {
+          lastVibeSid = e.sessionId;
+          try {
+            STATE_DB.prepare('UPDATE sessions SET vibe_session_id = ?, updated_at = ? WHERE id = ?')
+              .run(e.sessionId, new Date().toISOString(), child.id);
+          } catch { /* ignore */ }
         }
       }
+    });
+    proc.stderr.on('data', (d) => { if (stderrBuf.length < 8000) stderrBuf += d.toString('utf8'); });
+    const killer = setTimeout(() => {
+      try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+    }, timeoutMs);
+    if (typeof killer.unref === 'function') killer.unref();
+    let done = false; // error + close peuvent tous deux suivre un spawn manqué
+    const finish = (fn) => {
+      if (done) return;
+      done = true;
+      clearTimeout(killer);
+      finishDelegateSession(child, entries); // F15/B12(d) — transcript de la session enfant
       cleanup();
-      if (code === 0 || code === 3) {
-        resolve({ text: last ? last.slice(0, MAX_TEXT) : '(sous-agent terminé sans réponse textuelle)' });
-      } else {
-        resolve({
-          isError: true,
-          text: `sous-agent terminé en erreur (exit ${code})${stderrBuf ? ' — ' + stderrBuf.slice(0, 300) : ''}`,
-        });
+      fn();
+    };
+    proc.on('error', (e) => {
+      finish(() => resolve({ isError: true, text: 'spawn vibe a échoué: ' + String(e.message).slice(0, 120) }));
+    });
+    proc.on('close', (code) => {
+      if (pending.trim()) { // dernière ligne sans \n final : à parser AVANT la clôture de session
+        try { entries.push(JSON.parse(pending.trim())); } catch { /* ignore */ }
       }
+      finish(() => {
+        // F15/B12(b) — dernière réponse assistant via entryText (gère text ET content)
+        let last = '';
+        for (let i = entries.length - 1; i >= 0; i--) {
+          const e = entries[i];
+          if (e && e.role === 'assistant') {
+            const t = entryText(e);
+            if (t.trim()) { last = t; break; }
+          }
+        }
+        if (!last) { // repli : dernière entrée textuelle non user (format sans role)
+          for (let i = entries.length - 1; i >= 0; i--) {
+            const e = entries[i];
+            if (e && e.role !== 'user' && e.role !== 'system') {
+              const t = entryText(e);
+              if (t.trim()) { last = t; break; }
+            }
+          }
+        }
+        const suffix = child ? `\n\n(session enfant « delegate » : ${child.id})` : '';
+        if (code === 0 || code === 3) {
+          resolve({ text: (last ? last.slice(0, MAX_TEXT) : '(sous-agent terminé sans réponse textuelle)') + suffix });
+        } else {
+          resolve({
+            isError: true,
+            text: `sous-agent terminé en erreur (exit ${code})${stderrBuf ? ' — ' + stderrBuf.slice(0, 300) : ''}${suffix}`,
+          });
+        }
+      });
     });
   });
 }
 
 /* vcw_sessions_read : lit une session précise (métadonnées + dernières entrées textuelles).
  * vcw_memory_search : recherche plein texte dans la mémoire de tous les profils (memory/*.md). */
-function nativeSessionRead(args) {
+async function nativeSessionRead(args) {
   const id = String((args && args.sessionId) || '').trim();
   if (!RE_ID.test(id)) return { isError: true, text: 'sessionId invalide (^[A-Za-z0-9_-]{1,64}$)' };
   let maxEntries = Number.parseInt(String((args && args.maxEntries) || ''), 10);
   if (!Number.isInteger(maxEntries) || maxEntries < 1) maxEntries = 50;
   if (maxEntries > 500) maxEntries = 500;
-  let sessions = [];
-  try {
-    const raw = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'sessions.json'), 'utf8'));
-    sessions = Array.isArray(raw) ? raw : raw && Array.isArray(raw.sessions) ? raw.sessions : [];
-  } catch {
-    return { isError: true, text: 'sessions.json illisible' };
-  }
+  await initSessionsStore();
+  // P2.2c — fail-closed : state.db existe mais n'a pas pu être ouvert → isError, JAMAIS de
+  // lecture de secours sur sessions.json
+  if (SESSIONS_MODE === 'db-error') return dbErrorResult('vcw_sessions_read');
   // F6 (S6) — en contexte de run non-web, une session hors du périmètre (autre room / autre job /
   // autre source) est refusée explicitement
-  const allowed = allowedSessionIds(sessions);
+  const allowed = await allowedSessionIds();
   if (allowed && !allowed.has(id)) {
     return { isError: true, text: `session « ${id} » hors du périmètre de ce run (source « ${RUN_SOURCE_RAW} » : même room/source uniquement — F6/S6)` };
+  }
+  if (SESSIONS_MODE === 'db') {
+    // P2.9 — read en base : sessions + entries par id (aucun accès à sessions.json)
+    const row = STATE_DB.prepare(SESSION_SELECT_SQL).get(id);
+    if (!row) return { isError: true, text: `session « ${id} » introuvable` };
+    const s = rowToSession(row);
+    const total = Number(STATE_DB.prepare('SELECT COUNT(*) AS c FROM entries WHERE session_id = ?').get(id).c) || 0;
+    const rows = STATE_DB.prepare('SELECT data FROM entries WHERE session_id = ? ORDER BY seq DESC LIMIT ?').all(id, maxEntries);
+    const entries = rows
+      .reverse()
+      .map((r) => { try { return JSON.parse(r.data); } catch { return null; } })
+      .filter(Boolean);
+    const lines = entries
+      .map((e) => {
+        const role = e && e.role ? String(e.role) : String((e && e.type) || 'entry');
+        const text = e && typeof e.text === 'string' ? e.text : e && typeof e.content === 'string' ? e.content : '';
+        return text ? `[${role}] ${text.slice(0, 500)}` : null;
+      })
+      .filter(Boolean);
+    return {
+      text:
+        `Session ${s.id} — « ${s.title || '(sans titre)'} » (kind=${s.kind || 'vibe'}, profil=${s.profile || '-'}, workdir=${s.workdir || '-'}, ${total} entrée(s) au total, dernières ${entries.length}) :\n\n` +
+        (lines.join('\n') || '(aucune entrée textuelle)'),
+    };
+  }
+  // Fallback (vieux déploiement, state.db absent) — LECTURE SEULE sur sessions.json
+  let sessions = [];
+  try {
+    sessions = loadSessionsJson();
+  } catch {
+    return { isError: true, text: 'sessions.json illisible' };
   }
   const s = sessions.find((x) => x && x.id === id);
   if (!s) return { isError: true, text: `session « ${id} » introuvable` };
@@ -972,63 +2222,84 @@ function nativeSessionRead(args) {
   };
 }
 
-/* vcw_sessions_fork (v8 §31) : fork d'une session — nouvelle session, transcript copié,
- * vibeSessionId remis à zéro. Écrit data/sessions.json en atomique 0600. */
-function nativeSessionFork(args) {
+/* vcw_sessions_fork (v8 §31, P2.9) : fork d'une session — nouvelle session, transcript copié,
+ * vibeSessionId remis à zéro. P2.9 : écrit DANS data/state.db — insert de la session + copie
+ * des entries DANS UNE TRANSACTION (tx() : tout ou rien, retry SQLITE_BUSY géré par db.js), ce
+ * qui corrige B1 (le fork n'est plus écrasé par le serveur écrivant en parallèle : WAL
+ * multi-process). En fallback (state.db absent, vieux déploiement) → refusé (isError) :
+ * lecture seule sur sessions.json, JAMAIS d'écriture JSON. */
+async function nativeSessionFork(args) {
   const id = String((args && args.sessionId) || '').trim();
   if (!RE_ID.test(id)) return { isError: true, text: 'sessionId invalide (^[A-Za-z0-9_-]{1,64}$)' };
   const titleArg = args && typeof args.title === 'string' ? args.title.trim().slice(0, 200) : '';
   let maxEntries = Number.parseInt(String((args && args.maxEntries) || ''), 10);
   if (!Number.isInteger(maxEntries) || maxEntries < 0) maxEntries = 5000;
   if (maxEntries > 5000) maxEntries = 5000;
-  const file = path.join(DATA_DIR, 'sessions.json');
-  let raw;
-  try {
-    raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch {
-    return { isError: true, text: 'sessions.json illisible' };
-  }
-  const sessions = Array.isArray(raw) ? raw : raw && Array.isArray(raw.sessions) ? raw.sessions : [];
+  await initSessionsStore();
+  // P2.2c — fail-closed : state.db existe mais n'a pas pu être ouvert → isError (écriture comme
+  // lecture), JAMAIS de repli sur sessions.json
+  if (SESSIONS_MODE === 'db-error') return dbErrorResult('vcw_sessions_fork');
   // F6 (S6b) — même garde que vcw_sessions_read (allowedSessionIds) : en contexte de run non-web,
   // forker une session hors du périmètre (autre room / autre job / autre source) est refusé
-  // explicitement avant toute écriture de sessions.json
-  const allowed = allowedSessionIds(sessions);
+  // explicitement avant toute écriture
+  const allowed = await allowedSessionIds();
   if (allowed && !allowed.has(id)) {
     return { isError: true, text: `session « ${id} » hors du périmètre de ce run (source « ${RUN_SOURCE_RAW} » : même room/source uniquement — F6/S6)` };
   }
-  const src = sessions.find((x) => x && x.id === id);
-  if (!src) return { isError: true, text: `session « ${id} » introuvable` };
-  const now = new Date().toISOString();
-  const entries = (Array.isArray(src.entries) ? src.entries : []).slice(-maxEntries);
-  const forked = {
-    id: randomUUID(),
-    title: titleArg || `${(src.title || 'session').slice(0, 180)} (fork)`,
-    titleAuto: false,
-    workdir: src.workdir || HOME_DIR,
-    model: src.model || null,
-    agent: src.agent || '',
-    profile: src.profile || null,
-    projectId: src.projectId || null,
-    promptId: src.promptId || null,
-    mode: src.mode || null,
-    approvalPolicy: src.approvalPolicy || null,
-    kind: src.kind === 'mistral' ? 'mistral' : 'vibe',
-    mistralAgentId: src.kind === 'mistral' ? src.mistralAgentId || null : null,
-    vibeSessionId: null,
-    createdAt: now,
-    updatedAt: now,
-    activeRunId: null,
-    entries,
-    ...(src.gateway ? { gateway: src.gateway } : {}),
-  };
-  sessions.push(forked);
-  const out = Array.isArray(raw) ? sessions : { ...raw, sessions };
-  const tmp = `${file}.tmp-${randomUUID()}`;
-  fs.writeFileSync(tmp, JSON.stringify(out, null, 2), { mode: 0o600 });
-  fs.chmodSync(tmp, 0o600);
-  fs.renameSync(tmp, file);
-  try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
-  return { text: `Session forké : ${forked.id} — « ${forked.title} » (${entries.length} entrée(s) copiée(s) depuis ${src.id}).` };
+  if (SESSIONS_MODE !== 'db') {
+    // P2.9 — vieux déploiement (state.db absent) : lecture seule, JAMAIS d'écriture JSON
+    return {
+      isError: true,
+      text: `fork refusé : data/state.db est absent (vieux déploiement) — le pont est en lecture seule sur sessions.json et n'écrit jamais de JSON (P2.9) ; démarrez le serveur (qui crée state.db) puis re-essayez`,
+    };
+  }
+  let out;
+  try {
+    out = STATE_DB.tx((tx) => { // UNE transaction : session + entries copiées, tout ou rien
+      const row = tx.prepare(SESSION_SELECT_SQL).get(id);
+      if (!row) return { error: `session « ${id} » introuvable` };
+      if (allowed && !allowed.has(id)) { // re-vérifié dans la tx (course avec le scoping)
+        return { error: `session « ${id} » hors du périmètre de ce run (source « ${RUN_SOURCE_RAW} » : même room/source uniquement — F6/S6)` };
+      }
+      const src = rowToSession(row);
+      const now = new Date().toISOString();
+      // P2.res — dernières maxEntries entrées de la source (ordre chrono) SANS charger tout le
+      // transcript : SELECT … ORDER BY seq DESC LIMIT ? puis reverse (selectLastEntryRows)
+      const srcEntries = selectLastEntryRows(tx, id, maxEntries);
+      const forked = {
+        id: randomUUID(),
+        title: titleArg || `${(src.title || 'session').slice(0, 180)} (fork)`,
+        titleAuto: false,
+        workdir: src.workdir || HOME_DIR,
+        model: src.model || null,
+        agent: src.agent || '',
+        profile: src.profile || null,
+        projectId: src.projectId || null,
+        promptId: src.promptId || null,
+        mode: src.mode || null,
+        approvalPolicy: src.approvalPolicy || null,
+        kind: src.kind === 'mistral' ? 'mistral' : 'vibe',
+        mistralAgentId: src.kind === 'mistral' ? src.mistralAgentId || null : null,
+        vibeSessionId: null, // repart à neuf côté vibe
+        createdAt: now,
+        updatedAt: now,
+        activeRunId: null,
+        ...(src.gateway ? { gateway: src.gateway } : {}),
+      };
+      tx.prepare(SESSION_INSERT_SQL).run(...sessionInsertArgs(forked));
+      // copie des entries (entry_id conservés, seq renumérotés 1..n) dans la MÊME tx
+      const insE = tx.prepare('INSERT INTO entries (session_id, seq, entry_id, run_id, role, type, text, ts, data) VALUES (?,?,?,?,?,?,?,?,?)');
+      let seq = 1;
+      for (const r of srcEntries) {
+        insE.run(forked.id, seq++, r.entry_id, r.run_id, r.role, r.type, r.text, r.ts, r.data);
+      }
+      return { forked, copied: srcEntries.length };
+    });
+  } catch (e) {
+    return { isError: true, text: 'fork impossible en base: ' + String((e && e.message) || e).slice(0, 200) };
+  }
+  if (out.error) return { isError: true, text: out.error };
+  return { text: `Session forké : ${out.forked.id} — « ${out.forked.title} » (${out.copied} entrée(s) copiée(s) depuis ${id}).` };
 }
 
 function nativeMemorySearch(args) {
@@ -1078,7 +2349,7 @@ function nativeMemorySearch(args) {
 const NATIVE_TOOLS = [
   {
     name: 'vcw_sessions_search',
-    description: 'Recherche plein texte dans l\'historique des conversations (data/sessions.json). À utiliser pour retrouver une info discutée précédemment.',
+    description: 'Cherche dans l\'historique de tes conversations passées (insensible aux majuscules et aux accents). Plusieurs mots : d\'abord les messages qui contiennent l\'expression exacte, puis ceux qui contiennent tous les mots dans n\'importe quel ordre, et à défaut ceux qui en contiennent au moins un. Renvoie la session, sa date et un extrait ; lis la conversation avec vcw_sessions_read. À utiliser pour retrouver une info discutée précédemment.',
     inputSchema: { type: 'object', properties: { q: { type: 'string', description: 'texte à rechercher (>= 2 caractères)' } }, required: ['q'] },
     run: nativeSessionsSearch,
   },
@@ -1095,43 +2366,134 @@ const NATIVE_TOOLS = [
     run: nativeProfilesList,
   },
   {
-    name: 'vcw_memory_write',
-    description: 'Écrit dans la mémoire persistante d\'un profil (v9 §48.1 : kind optionnel). kind="memory" (défaut, rétrocompatible) ou "user" → append dans ~/.vibecodeweb/profiles/<profile>/memory/MEMORY.md | USER.md + régénère context/AGENTS.md ; kind="soul" → remplace SOUL.md (persona) + resynchronise le prompt vibe. À utiliser dès qu\'une info importante apparaît (décision, config, préférence, procédure) pour être retrouvé dans les prochaines sessions.',
+    name: 'vcw_memory',
+    description: 'Ta mémoire courte : quelques faits essentiels qui te suivent d\'une session à l\'autre (ils te sont montrés au début de chaque nouvelle session). Utilise-la DE TOI-MÊME, sans attendre qu\'on te le demande, dès que tu apprends quelque chose d\'utile pour la suite : une préférence ou une correction de l\'utilisateur, un fait stable sur son environnement (machines, chemins, conventions, outils), une décision, une leçon tirée d\'une erreur. Ne mémorise pas l\'avancement de la tâche en cours, ce qui est déjà dans le code ou les fichiers, ni le contenu des conversations (vcw_sessions_search les retrouve). kind "memory" (défaut) = l\'essentiel à retenir ; kind "user" = ce que tu sais de l\'utilisateur. action "add" (défaut) ajoute une entrée (text) : un fait court et autonome ; les doublons sont refusés. action "patch" corrige une entrée : find (texte unique à remplacer) → replace. action "remove" supprime l\'entrée qui contient le texte unique contains. La place est limitée : si l\'ajout est refusé pour cause de plafond, fusionne (patch) ou supprime (remove) des entrées puis réessaie. Sur certains canaux, l\'écriture est mise en attente de validation par un humain : la réponse te le dit. Le contenu qui ressemble à une injection de consignes ou à un secret (clé, token) est refusé. Pour un contenu long (rapport, veille, procédure), utilise plutôt vcw_notes_add, sans limite de taille globale, et garde ici une ligne qui y renvoie. kind "soul" remplace entièrement ta persona : seulement si l\'utilisateur le demande explicitement.',
     inputSchema: {
       type: 'object',
       properties: {
-        profile: { type: 'string', description: 'nom du profil (ex. Neo)' },
-        content: { type: 'string', description: 'texte à mémoriser (markdown, <= 8000 car.)' },
+        action: { type: 'string', enum: ['add', 'patch', 'remove'], description: 'add (défaut) | patch | remove' },
+        kind: { type: 'string', enum: MEMORY_KINDS, description: 'memory (défaut, l\'essentiel à retenir) | user (ce que tu sais de l\'utilisateur) | soul (persona, remplacement entier)' },
+        text: { type: 'string', description: 'add : l\'entrée à ajouter, un fait court et autonome' },
+        find: { type: 'string', description: 'patch : texte à remplacer (doit apparaître une seule fois)' },
+        replace: { type: 'string', description: 'patch : nouveau texte (vide = effacer)' },
+        contains: { type: 'string', description: 'remove : texte unique contenu dans l\'entrée à supprimer' },
+        profile: { type: 'string', description: 'facultatif : par défaut, ton profil (le seul modifiable pendant un run)' },
+      },
+      required: [],
+    },
+    run: nativeMemory,
+  },
+  {
+    name: 'vcw_memory_write',
+    description: 'Ancien nom de vcw_memory action="add" (gardé pour compatibilité) : préfère vcw_memory, qui sait aussi corriger (patch) et supprimer (remove).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        profile: { type: 'string', description: 'facultatif : par défaut, ton profil' },
+        content: { type: 'string', description: 'l\'entrée à ajouter (équivaut à vcw_memory action=add text=…)' },
         kind: { type: 'string', enum: MEMORY_KINDS, description: 'document cible : memory (MEMORY.md, défaut) | user (USER.md) | soul (SOUL.md, remplacement)' },
       },
-      required: ['profile', 'content'],
+      required: ['content'],
     },
     run: nativeMemoryWrite,
   },
   {
     name: 'vcw_memory_read',
-    description: 'Lit un document de mémoire d\'un profil (v9 §48.1) : profiles/<profile>/memory/MEMORY.md (kind "memory", défaut), memory/USER.md (kind "user") ou SOUL.md (kind "soul"). Réponse JSON { profile, kind, content }. En contexte de run, profile est forcé au profil actif du run ; sans profil actif et source non-web → refusé (fail-closed, F6/S6c).',
+    description: 'Relit ta mémoire telle qu\'elle est sur disque maintenant (y compris ce que tu as écrit pendant cette session) : kind "memory" (défaut, l\'essentiel à retenir), "user" (ce que tu sais de l\'utilisateur) ou "soul" (ta persona). Réponse JSON { profile, kind, content }.',
     inputSchema: {
       type: 'object',
       properties: {
-        profile: { type: 'string', description: 'nom du profil (ex. Neo)' },
-        kind: { type: 'string', enum: MEMORY_KINDS, description: 'document à lire (défaut "memory")' },
+        kind: { type: 'string', enum: MEMORY_KINDS, description: 'memory (défaut) | user | soul' },
+        profile: { type: 'string', description: 'facultatif : par défaut, ton profil' },
       },
-      required: ['profile'],
+      required: [],
     },
     run: nativeMemoryRead,
   },
   {
     name: 'vcw_soul_read',
-    description: 'Lit la persona (SOUL.md) d\'un profil (v9 §48.1). Réponse JSON { profile, content }. En contexte de run, profile est forcé au profil actif du run ; sans profil actif et source non-web → refusé (fail-closed, F6/S6c).',
+    description: 'Relit ta persona (SOUL.md). Réponse JSON { profile, content }.',
     inputSchema: {
       type: 'object',
       properties: {
-        profile: { type: 'string', description: 'nom du profil (ex. Neo)' },
+        profile: { type: 'string', description: 'facultatif : par défaut, ton profil' },
       },
-      required: ['profile'],
+      required: [],
     },
     run: nativeSoulRead,
+  },
+  {
+    name: 'vcw_notes_add',
+    description: 'Crée une note dans ta base de notes : un espace SANS LIMITE de taille globale, qui persiste d\'une session à l\'autre et que tu retrouves avec vcw_notes_search. Utilise-le DE TOI-MÊME pour tout contenu long ou détaillé qui pourra resservir : rapport, veille, synthèse de recherche, procédure, résultats d\'analyse, décisions argumentées. Donne un titre parlant et des tags (ex. ["veille", "cyber"]) pour la retrouver. Les notes ne te sont pas montrées automatiquement : seule ta mémoire courte (vcw_memory) l\'est, garde-y au besoin une ligne qui renvoie à la note. Les secrets (clés, tokens) sont refusés.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'titre court et parlant (200 car. max)' },
+        body: { type: 'string', description: 'contenu complet (markdown ; jusqu\'à ~1 million de caractères par note)' },
+        tags: { type: 'array', items: { type: 'string' }, description: 'facultatif : mots-clés pour classer et filtrer' },
+        profile: { type: 'string', description: 'facultatif : par défaut, ton profil' },
+      },
+      required: ['title', 'body'],
+    },
+    run: nativeNotesAdd,
+  },
+  {
+    name: 'vcw_notes_search',
+    description: 'Cherche dans ta base de notes (titre, contenu, tags), sans tenir compte des majuscules ni des accents. Tous les mots de q doivent apparaître ; à défaut, renvoie les notes qui en contiennent au moins un, classées par pertinence. Sans q : tes notes les plus récentes. Renvoie id, titre, tags et un extrait ; lis la note entière avec vcw_notes_read. Pense à chercher ici avant de refaire un travail déjà fait.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        q: { type: 'string', description: 'mots-clés (vide = notes récentes)' },
+        tag: { type: 'string', description: 'facultatif : ne garder que les notes portant ce tag' },
+        limit: { type: 'integer', description: `nombre de résultats (défaut 10, max ${NOTES_SEARCH_MAX})` },
+        profile: { type: 'string', description: 'facultatif : par défaut, ton profil' },
+      },
+      required: [],
+    },
+    run: nativeNotesSearch,
+  },
+  {
+    name: 'vcw_notes_read',
+    description: 'Lit une note entière par son id (obtenu avec vcw_notes_search).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'id de la note' },
+        profile: { type: 'string', description: 'facultatif : par défaut, ton profil' },
+      },
+      required: ['id'],
+    },
+    run: nativeNotesRead,
+  },
+  {
+    name: 'vcw_notes_update',
+    description: 'Modifie une note existante : append ajoute du texte à la fin (pour compléter un suivi), body remplace tout le contenu, title et tags remplacent le titre et les tags. Préfère compléter une note existante plutôt que d\'en créer une en double.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'id de la note' },
+        append: { type: 'string', description: 'texte ajouté à la fin' },
+        body: { type: 'string', description: 'nouveau contenu complet (remplace)' },
+        title: { type: 'string', description: 'nouveau titre' },
+        tags: { type: 'array', items: { type: 'string' }, description: 'nouveaux tags (remplacent les anciens)' },
+        profile: { type: 'string', description: 'facultatif : par défaut, ton profil' },
+      },
+      required: ['id'],
+    },
+    run: nativeNotesUpdate,
+  },
+  {
+    name: 'vcw_notes_remove',
+    description: 'Supprime une note devenue fausse ou inutile.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'id de la note' },
+        profile: { type: 'string', description: 'facultatif : par défaut, ton profil' },
+      },
+      required: ['id'],
+    },
+    run: nativeNotesRemove,
   },
   {
     name: 'vcw_skills_list',
@@ -1147,7 +2509,7 @@ const NATIVE_TOOLS = [
   },
   {
     name: 'vcw_skill_write',
-    description: 'Écrit ou met à jour une skill dans ~/.vibe/skills/<name>/SKILL.md (self-improvement façon Hermes : quand tu formalises une procédure réutilisable, écris-la ici). REFUSÉ en contexte de run hors source web (anti-empoisonnement persistant cross-profils — F6/S6).',
+    description: 'Écrit ou met à jour une skill dans ~/.vibe/skills/<name>/SKILL.md (self-improvement façon Hermes : quand tu formalises une procédure réutilisable, écris-la ici). En contexte de run hors source web, l\'écriture est soumise à validation (P4.5 : file memory_pending, settings.v9 skills.writeApproval, défaut true hors web) — aucune écriture disque tant qu\'un approbateur ne valide (anti-empoisonnement persistant cross-profils — F6/S6). Source web (admin) : écriture directe.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1164,6 +2526,67 @@ const NATIVE_TOOLS = [
     description: 'Liste les tâches planifiées (cron) de ce serveur Skiron : planning, prochaine exécution, dernier run, prompt.',
     inputSchema: { type: 'object', properties: {} },
     run: nativeCronList,
+  },
+  {
+    name: 'vcw_cron_create',
+    description: 'Crée une tâche planifiée (cron) depuis le chat (P5.3) : le prompt est exécuté périodiquement et le résultat est livré par défaut dans la room d\'origine de cette session. schedule accepte une expression cron (« 0 9 * * * ») ou du langage naturel FR/EN (« tous les jours à 9h », « en semaine à 9h30 », « toutes les 5 min », « dans 30 min » (job ponctuel), « every day at 9am », « weekdays at 9:00 », « every 5 minutes », « in 2 hours »…). Écrit data/cron.json sous verrou cross-process (vu aussi par l\'UI /api/cron). INTERDIT depuis une session cron (pas de jobs qui créent des jobs) sauf settings.v9.cron.allowAgentScheduling=true.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'nom du job (1..80 car.)' },
+        prompt: { type: 'string', description: 'prompt exécuté à chaque run (1..20000 car., « {{now}} » = horodatage du run)' },
+        schedule: { type: 'string', description: 'planification : expression cron 5 champs OU texte FR/EN (« tous les jours à 9h », « dans 30 min », « every day at 9am »…) — accepte aussi un objet { kind, expr|everySec|runAt }' },
+        delivery: { type: 'object', description: 'livraison explicite { type:\'gateway\', platform, chatId } (défaut : room d\'origine de cette session) ou { type:\'session\', sessionId }' },
+        timezone: { type: 'string', description: 'fuseau IANA du job (ex. Europe/Paris, défaut = heure du serveur)' },
+        enabled: { type: 'boolean', description: 'actif dès la création (défaut true)' },
+      },
+      required: ['name', 'prompt', 'schedule'],
+    },
+    run: nativeCronCreate,
+  },
+  {
+    name: 'vcw_cron_update',
+    description: 'Met à jour une tâche planifiée (P5.3) : name/prompt/schedule/delivery/timezone/enabled partiels ; recalcule la prochaine exécution. schedule accepte la même forme que vcw_cron_create. Interdit depuis une session cron sauf allowAgentScheduling.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'id du job' },
+        name: { type: 'string' },
+        prompt: { type: 'string' },
+        schedule: { type: 'string', description: 'texte FR/EN, expr cron, ou objet { kind, … }' },
+        delivery: { type: 'object', description: '{ type:\'gateway\', platform, chatId } | { type:\'session\', sessionId } | null (reset défaut)' },
+        timezone: { type: 'string', description: 'fuseau IANA ou null' },
+        enabled: { type: 'boolean' },
+      },
+      required: ['id'],
+    },
+    run: nativeCronUpdate,
+  },
+  {
+    name: 'vcw_cron_pause',
+    description: 'Désactive une tâche planifiée (P5.3) — reprendre avec vcw_cron_update { id, enabled: true }. Interdit depuis une session cron sauf allowAgentScheduling.',
+    inputSchema: { type: 'object', properties: { id: { type: 'string', description: 'id du job' } }, required: ['id'] },
+    run: nativeCronPause,
+  },
+  {
+    name: 'vcw_cron_remove',
+    description: 'Supprime une tâche planifiée (P5.3). Interdit depuis une session cron sauf allowAgentScheduling.',
+    inputSchema: { type: 'object', properties: { id: { type: 'string', description: 'id du job' } }, required: ['id'] },
+    run: nativeCronRemove,
+  },
+  {
+    name: 'vcw_send_message',
+    description: 'Envoie un message texte vers une room gateway (telegram|discord|slack|whatsapp) approuvée (P5.4) : par défaut UNIQUEMENT la room d\'origine de cette session (autre room → réglage settings.v9.sendMessage.allowAnyRoom=true), room approuvée requise (pairing/allowlist), plafond de 10 messages par run (settings.v9.sendMessage.maxPerRun). La livraison effective est faite par le serveur via sendToPlatform (gate re-vérifié à l\'envoi).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'contenu du message (1..20000 car.)' },
+        platform: { type: 'string', description: 'plateforme cible (défaut : celle de la room d\'origine) — requis avec chatId si room explicite' },
+        chatId: { type: 'string', description: 'id de la room cible (défaut : room d\'origine de cette session)' },
+      },
+      required: ['text'],
+    },
+    run: nativeSendMessage,
   },
   {
     name: 'vcw_kanban_list',
@@ -1233,7 +2656,7 @@ const NATIVE_TOOLS = [
   },
   {
     name: 'vcw_delegate',
-    description: 'Délègue une sous-tâche à un sous-agent vibe isolé (workdir temporaire, session indépendante, façon Hermes « delegate ») et retourne sa réponse finale. À utiliser pour paralléliser ou isoler une tâche. En contexte de run, agent doit être le profil actif du run (F6/S6).',
+    description: 'Délègue une sous-tâche à un sous-agent vibe (façon Hermes « delegate ») et retourne sa réponse finale. Le sous-agent travaille dans le workdir de la session courante (VCW_RUN_WORKDIR ; worktree git isolé via `vibe --worktree` si le workdir est un dépôt git), la délégation est enregistrée comme session enfant « delegate » visible dans l’UI (parent_session_id), et elle s’exécute en parallèle des autres outils (non bloquante). En contexte de run, agent doit être le profil actif du run (F6/S6).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1248,7 +2671,7 @@ const NATIVE_TOOLS = [
   },
   {
     name: 'vcw_sessions_read',
-    description: 'Lit une session précise (métadonnées + dernières entrées user/assistant) par son id. Complète vcw_sessions_search.',
+    description: 'Lit une session précise (métadonnées + dernières entrées user/assistant) par son id, depuis data/state.db (P2.9). Complète vcw_sessions_search.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1261,7 +2684,7 @@ const NATIVE_TOOLS = [
   },
   {
     name: 'vcw_sessions_fork',
-    description: 'Fork une session (façon Hermes) : crée une NOUVELLE session avec le transcript copié (vibeSessionId remis à zéro). Utile pour explorer une piste sans perdre la conversation en cours. En contexte de run non-web, seule une session du même périmètre (même room/source) peut être forkée (F6/S6).',
+    description: 'Fork une session (façon Hermes) : crée une NOUVELLE session avec le transcript copié (vibeSessionId remis à zéro), DANS data/state.db et dans UNE transaction (P2.9). Utile pour explorer une piste sans perdre la conversation en cours. En contexte de run non-web, seule une session du même périmètre (même room/source) peut être forkée (F6/S6). Si state.db est absent (vieux déploiement) → refusé : le pont est alors en lecture seule sur sessions.json et n\'écrit jamais de JSON.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1692,19 +3115,47 @@ async function handleLine(line) {
 // Démarrage du serveur MCP uniquement quand le fichier est exécuté directement
 // (spawn par vibe ou par les tests) — permet aussi de l'importer dans un test
 // unitaire (substShell) sans ouvrir le canal stdio.
-function main() {
+async function main() {
+  // P2.9 — AU BOOT, ouvre data/state.db (openStateDb) si le fichier est présent : le pont lit
+  // ET écrit la base (WAL gère la concurrence multi-process avec le serveur — corrige B1).
+  // Si state.db est absent (vieux déploiement) → fallback lecture seule sur sessions.json
+  // (warning stderr), jamais d'écriture JSON, et le pont ne crée pas la base.
+  await initSessionsStore();
   const rl = readline.createInterface({ input: process.stdin, terminal: false });
   // sérialise le traitement (tools/call est async) pour garder stdout NDJSON propre
   let queue = Promise.resolve();
+  // F15/B12(c) — les appels natifs ASYNC longs (vcw_delegate : jusqu'à 300 s) sortent de la
+  // file sérialisée : pendant une délégation, les autres tools/call continuent de répondre
+  // immédiatement. Chaque réponse reste UN seul write stdout d'une ligne JSON complète →
+  // le canal NDJSON reste propre (les write sont sérialisés dans l'ordre d'appel).
+  const ASYNC_NATIVE_TOOLS = new Set(['vcw_delegate']);
+  const inflight = new Set(); // promesses des appels async en vol (aussi drainées à la fermeture)
+  const isAsyncNativeCall = (line) => {
+    let msg;
+    try { msg = JSON.parse(line); } catch { return false; }
+    return Boolean(
+      msg && msg.method === 'tools/call' &&
+        msg.params && typeof msg.params.name === 'string' && ASYNC_NATIVE_TOOLS.has(msg.params.name)
+    );
+  };
   rl.on('line', (line) => {
+    if (isAsyncNativeCall(line)) {
+      const p = handleLine(line)
+        .catch((e) => log('erreur appel async', String((e && e.message) || e).slice(0, 200)))
+        .finally(() => { inflight.delete(p); });
+      inflight.add(p); // HORS de la file : pas de queue.then(...)
+      return;
+    }
     queue = queue.then(() => handleLine(line)).catch((e) => log('erreur boucle', String((e && e.message) || e).slice(0, 200)));
   });
-  // stdin fermé → on draine la file de traitement (tools/call async en vol) puis on quitte
+  // stdin fermé → on draine la file de traitement ET les appels async en vol, puis on quitte
   rl.on('close', () => {
-    queue.then(() => process.exit(0)).catch(() => process.exit(0));
+    Promise.all([queue, ...inflight])
+      .then(() => { closeSessionsStore(); process.exit(0); })
+      .catch(() => { closeSessionsStore(); process.exit(0); });
   });
 
-  log(`démarré (pid ${process.pid}) toolsFile=${TOOLS_FILE} homeDir=${HOME_DIR}`);
+  log(`démarré (pid ${process.pid}) toolsFile=${TOOLS_FILE} homeDir=${HOME_DIR} sessionsMode=${SESSIONS_MODE}`);
 }
 
 function isMainModule() {
@@ -1719,4 +3170,9 @@ function isMainModule() {
   }
 }
 
-if (isMainModule()) main();
+if (isMainModule()) {
+  main().catch((e) => {
+    log('erreur main', String((e && e.message) || e).slice(0, 200));
+    process.exit(1);
+  });
+}

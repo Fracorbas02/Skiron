@@ -5,6 +5,12 @@
 // Les notifications session/update (agent_message_chunk / agent_thought_chunk / tool_call*)
 // sont converties en entrées du journal (texte CUMULÉ par id) et diffusées en SSE :
 // le frontend met à jour la bulle/ligne live par id (msgEls/thoughtEls) → rendu token par token.
+// P5.5 (audit ligne 335) — budgets : le budget effectif du run (resolveRunBudget, runopts.js :
+// job/explicite > platformBudgets[source] > v9.budgets) est posé via set_config_option
+// max_price/max_tokens en best-effort (catch → warn) ; EN PLUS, la surveillance serveur de
+// l'usage remonté par le stream (usage_update : usage.total_cost / total_tokens) arrête le run
+// côté serveur sur dépassement (état 'stopped' + entrée assistant explicite « run arrêté :
+// budget dépassé (…) » livrée sur la gateway par le mécanisme existant, audit sans contenu).
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -12,8 +18,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { sanitizedChildEnv } from './config.js';
 import { assertWorkdir, RE_ID } from './paths.js';
+import { saveSessionMeta } from './store.js'; // P2.2c — saves meta-only (aucun resync d'entries ; store.js n'importe pas vibe-acp, aucun cycle)
 import { parseToml } from '../features/mcp.js'; // parseur TOML du kit (même import que vibeconfig.js, aucun cycle)
-import { resolveSessionRunOptions, APPROVAL_POLICIES } from './runopts.js'; // addendum v9 §48.5 (B5) — options de run façon Hermes (module pur) ; APPROVAL_POLICIES = whitelist des policies connues (F2b)
+import { resolveSessionRunOptions, resolveRunBudget, APPROVAL_POLICIES } from './runopts.js'; // addendum v9 §48.5 (B5) — options de run façon Hermes (module pur) ; APPROVAL_POLICIES = whitelist des policies connues (F2b) ; P5.5 — resolveRunBudget (budget effectif du run)
+import { readDoc, maxCharsForKind } from './memory.js'; // P4.4 — lecture seule de MEMORY.md/USER.md d'un profil (aucun cycle : memory.js n'importe que paths.js)
 import { readProfileSoul } from '../features/profiles.js'; // §48.5 — SOUL du profil de l'agent (lecture seule ; aucun cycle : profiles.js n'importe que mcp.js → core/config.js)
 
 const STDERR_MAX = 64 * 1024;
@@ -21,6 +29,8 @@ const KILL_GRACE_MS = 5000;
 const DETECT_TIMEOUT_MS = 8000;
 const SUBAGENT_POLL_MS = 2000;
 const NDJSON_MAX = 1024 * 1024; // M14 — plafond du buffer NDJSON en lecture (1 Mo)
+// P2.6 — période du flush différé des entrées streamées, par session (voir createAcpBridge)
+const FLUSH_MS = 1000;
 
 /* ================= Subagents (sessions filles du harness unified) =================
  * Les subagents spawnés (task / tools.agents.spawn) ont leur propre session sous
@@ -311,7 +321,9 @@ export function scanSubagents(parentSessionId, { withEntries = false, maxEntries
  * Au spawn de vibe-acp (et du pont headless, src/core/vibe.js), le serveur pose :
  *   - VCW_RUN_PROFILE : profil actif de la session du run (session.profile || session.agent) ;
  *   - VCW_RUN_SOURCE  : 'web' | 'gateway:<platform>[:<chatId>]' | 'cron:<jobId>' | <source> ;
- *   - VCW_RUN_CHAT    : roomId si la source est gateway.
+ *   - VCW_RUN_CHAT    : roomId si la source est gateway ;
+ *   - VCW_RUN_SESSION : id de la session du run (pour les sessions enfants, ex. vcw_delegate — F15) ;
+ *   - VCW_RUN_WORKDIR : workdir de la session du run (cwd du sous-run délégué — F15/B12).
  * Le process vibe les hérite, et le pont MCP stdio qu'il spawn (src/mcp-tools-server.js) s'en sert
  * pour n'autoriser que le profil de la session courante (mémoire/SOUL) et restreindre
  * vcw_sessions_search/read aux sessions de la même source/room (web = accès complet). */
@@ -344,7 +356,8 @@ function roomOfSession(dataDir, sessionId) {
  * @param {object} config  config serveur (champ lu : dataDir)
  * @param {object} opts    opts du startRun (gateway / cronJobId passés par gateway.js / cron.js
  *                         servent de renfort quand la session n'a pas les champs)
- * @returns {object} ex. { VCW_RUN_PROFILE: 'neo', VCW_RUN_SOURCE: 'gateway:telegram:123', VCW_RUN_CHAT: '123' }
+ * @returns {object} ex. { VCW_RUN_PROFILE: 'neo', VCW_RUN_SOURCE: 'gateway:telegram:123', VCW_RUN_CHAT: '123',
+ *                          VCW_RUN_SESSION: '…', VCW_RUN_WORKDIR: '/abs/path' }
  *                   — VCW_RUN_SOURCE est TOUJOURS posé ('web' par défaut) : c'est le marqueur
  *                   "contexte de run" pour le pont (écritures mémoire scopées même en web).
  */
@@ -354,6 +367,13 @@ export function runContextEnv(session, config, opts = {}) {
   // profil actif de la session (profil lié, sinon agent) — validé, jamais un chemin
   const profile = cleanRunEnvVal(sess.profile || sess.agent || '', 64);
   if (profile && RE_ID.test(profile)) env.VCW_RUN_PROFILE = profile;
+  // F15/B12 — id de la session du run (sessions enfants « delegate » : parent_session_id) — id validé
+  const sessId = cleanRunEnvVal(sess.id != null ? String(sess.id) : '', 64);
+  if (sessId && RE_ID.test(sessId)) env.VCW_RUN_SESSION = sessId;
+  // F15/B12 — workdir de la session (cwd du sous-run vcw_delegate) : chemin ABSOLU uniquement,
+  // caractères de contrôle retirés, jamais résolu ici (le pont revalide l'existence)
+  const wd = cleanRunEnvVal(typeof sess.workdir === 'string' ? sess.workdir : '', 4096);
+  if (wd && path.isAbsolute(wd)) env.VCW_RUN_WORKDIR = wd;
   const gw = cleanRunEnvVal(
     typeof sess.gateway === 'string' && sess.gateway ? sess.gateway : typeof opts.gateway === 'string' ? opts.gateway : '',
     20
@@ -379,8 +399,96 @@ export function runContextEnv(session, config, opts = {}) {
   return env;
 }
 
-export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
+// P5.6 — `approvals` (registre d'approbations de server.js, passé via le ctx du pont) :
+// permet de soumettre une demande de permission à un humain (web SSE + gateway) au lieu de
+// refuser immédiatement. Sans `approvals` (pont autonome headless) → comportement F2
+// inchangé (cancelled).
+export function createAcpBridge({ config, store, logger, sse, audit, emit, approvals }) {
   const runs = new Map(); // runId -> run
+
+  /* ---------- P2.6 — persistance différée (debounce) du streaming ----------
+   * pushEntry met à jour la session EN MÉMOIRE + broadcast SSE immédiatement, mais
+   * l'écriture en base est DIFFÉRÉE : les entrées sont empilées dans un pending par
+   * session (dédup par id, dernier gagne) et écrites via store.upsertEntry à chaque
+   * flush — un flush par session toutes les FLUSH_MS ms, plus un flush final garanti
+   * dans finish(). Plus de saveSession (resync complet du transcript) à chaque chunk.
+   * Les mises à jour de meta (activeRunId, updatedAt, vibeSessionId) passent toujours
+   * par saveSession, mais debouncées aussi (flag meta dans le pending, jamais par chunk).
+   * Conséquence crash (kill -9) : au plus ~FLUSH_MS de texte streamé perdu, et la base
+   * reste intègre (WAL, une tx par entrée). */
+  const pendings = new Map(); // sessionId -> { dirty: Map(key -> { entry, runId }), meta, timer, seq, session }
+
+  function pendingFor(session) {
+    const id = String(session.id);
+    let p = pendings.get(id);
+    if (!p) {
+      p = { dirty: new Map(), meta: false, timer: null, seq: 0, session };
+      pendings.set(id, p);
+    }
+    p.session = session; // objet le plus récent (meta à persister)
+    return p;
+  }
+
+  function scheduleFlush(sessionId) {
+    const p = pendings.get(sessionId);
+    if (!p || p.timer) return;
+    p.timer = setTimeout(() => {
+      p.timer = null;
+      flushSession(sessionId);
+    }, FLUSH_MS);
+    if (typeof p.timer.unref === 'function') p.timer.unref();
+  }
+
+  // Entrée streamée : écrite en base au prochain flush (pas maintenant)
+  function markEntry(session, entry, runId) {
+    const p = pendingFor(session);
+    const key = entry && entry.id != null ? 'id:' + String(entry.id) : 'n:' + (++p.seq);
+    p.dirty.set(key, { entry, runId: runId != null ? String(runId) : null });
+    scheduleFlush(String(session.id));
+  }
+
+  // Meta (activeRunId / updatedAt / vibeSessionId) : saveSession au prochain flush
+  function markMeta(session) {
+    const p = pendingFor(session);
+    p.meta = true;
+    scheduleFlush(String(session.id));
+  }
+
+  // Flush d'une session : toutes les entrées pendantes → store.upsertEntry (une tx par
+  // entrée, dédup par id), puis la meta si pendante → saveSession d'un objet meta-only
+  // (sans la clé entries : pas de resync complet). Appelé par le timer (toutes les
+  // FLUSH_MS ms) et par finish() (flush final garanti).
+  function flushSession(sessionId) {
+    const id = String(sessionId);
+    const p = pendings.get(id);
+    if (!p) return;
+    if (p.timer) {
+      clearTimeout(p.timer);
+      p.timer = null;
+    }
+    const dirty = [...p.dirty.values()];
+    p.dirty.clear();
+    for (const { entry, runId } of dirty) {
+      try {
+        store.upsertEntry(id, entry, { runId });
+      } catch (e) {
+        logger.warn('flush entrée ACP échoué (' + id + '):', String((e && e.message) || e).slice(0, 200));
+      }
+    }
+    if (p.meta) {
+      p.meta = false;
+      const s = p.session || store.getSession(id);
+      if (s) {
+        const { entries, ...meta } = s; // meta-only : saveSession ne resync PAS les entrées
+        try {
+          store.saveSession(meta);
+        } catch (e) {
+          logger.warn('flush meta ACP échoué (' + id + '):', String((e && e.message) || e).slice(0, 200));
+        }
+      }
+    }
+    if (p.dirty.size === 0 && !p.meta && !p.timer) pendings.delete(id);
+  }
 
   // addendum v9 §48.5 (B5) — options de run « façon Hermes » résolues pour chaque run.
   // readSoul lit le SOUL.md du profil de l'agent (readProfileSoul, lecture seule) ;
@@ -388,8 +496,57 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
   const readSoul = (name) => {
     try { return readProfileSoul({ config }, name); } catch { return ''; }
   };
+  // P4.4 — snapshot mémoire GELÉ au premier run : pour une session ayant un profil
+  // (session.profile || session.agent) et sans vibeSessionId (1er run, détecté ici avant
+  // session/new), on lit UNE FOIS MEMORY.md + USER.md via readDoc (src/core/memory.js,
+  // lecture seule) et on stocke le snapshot sur la session (champ memorySnapshot
+  // { memory, user, at }, persisté via la colonne meta de state.db). Les runs suivants
+  // RÉUTILISENT ce snapshot tel quel — JAMAIS relu depuis le disque. Fonctionne quel que
+  // soit le workdir (web, gateway, cron) : l'injection passe par le préfixe du prompt
+  // (runopts), pas par AGENTS.md du workdir.
+  function ensureMemorySnapshot(session) {
+    const sess = session || {};
+    const profile =
+      typeof sess.profile === 'string' && RE_ID.test(sess.profile) ? sess.profile
+        : typeof sess.agent === 'string' && RE_ID.test(sess.agent) ? sess.agent
+          : '';
+    if (!profile) return;
+    if (sess.memorySnapshot || sess.vibeSessionId) return; // snapshot déjà gelé, ou run pas premier
+    let memory = '';
+    let user = '';
+    try {
+      const m = readDoc({ config }, profile, 'memory');
+      if (typeof m === 'string') memory = m; // null (profil inconnu) → ''
+    } catch { /* profil illisible → mémoire vide, le run n'est pas bloqué */ }
+    try {
+      const u = readDoc({ config }, profile, 'user');
+      if (typeof u === 'string') user = u;
+    } catch { /* idem */ }
+    // plafonds du moment, pour afficher la place utilisée dans le bloc mémoire (buildMemoryBlock)
+    let limits;
+    try { limits = { memory: maxCharsForKind('memory'), user: maxCharsForKind('user') }; } catch { limits = undefined; }
+    sess.memorySnapshot = { memory, user, at: new Date().toISOString(), ...(limits ? { limits } : {}) };
+    sess.updatedAt = new Date().toISOString();
+    try { saveSessionMeta(store, sess); } catch { /* persisté au prochain flush meta de toute façon */ }
+  }
   function runOptsFor(session, opts = {}) {
-    return resolveSessionRunOptions({ config, store, session, gateway: opts.gateway, readSoul });
+    ensureMemorySnapshot(session); // P4.4 — capture une fois au 1er run, puis snapshot gelé
+    const runOpts = resolveSessionRunOptions({
+      config, store, session, gateway: opts.gateway, readSoul,
+      // source brute du run (VCW_RUN_SOURCE) : sert au mode d'écriture annoncé dans le bloc mémoire
+      runSource: runContextEnv(session, config, opts).VCW_RUN_SOURCE,
+    });
+    // P5.5 — budget EFFECTIF du run, résolu ici : explicite/job (opts.maxPrice/maxTokens, ex.
+    // job cron ou curator P4.6) > platformBudgets[kind de source] (settings.v9) > budgets
+    // global (settings.v9.budgets) > rien. 0 = « pas de budget » → champ non résolu (null).
+    runOpts.budget = resolveRunBudget({
+      session,
+      settings: store && typeof store.getSettings === 'function' ? store.getSettings() : {},
+      source: runOpts.source,
+      gateway: opts.gateway,
+      budget: { maxPrice: opts.maxPrice, maxTokens: opts.maxTokens },
+    });
+    return runOpts;
   }
 
   // Détection au boot : `vibe-acp --version` exit 0 → ACP dispo
@@ -436,14 +593,17 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
     }
   }
 
-  // Pousse/met à jour une entrée du journal (par id) + persiste + broadcast SSE
-  function pushEntry(session, entry) {
+  // Pousse/met à jour une entrée du journal (par id) : mise à jour EN MÉMOIRE + broadcast
+  // SSE immédiats ; l'écriture en base est DIFFÉRÉE (P2.6 : markEntry → flush ≤ 1 s +
+  // flush final dans finish()), via store.upsertEntry — jamais de saveSession par chunk.
+  function pushEntry(session, entry, runId) {
     const arr = session.entries;
     const i = entry.id != null ? arr.findIndex((e) => e && e.id === entry.id) : -1;
     if (i >= 0) arr[i] = entry;
     else arr.push(entry);
     session.updatedAt = new Date().toISOString();
-    store.saveSession(session);
+    markEntry(session, entry, runId);
+    markMeta(session); // updatedAt : persisté au prochain flush (debouncé)
     sse.broadcast(session.id, 'entry', entry);
   }
 
@@ -460,6 +620,27 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
     runs.delete(runId);
     if (run.timer) clearTimeout(run.timer);
     if (run.subTimer) clearInterval(run.subTimer);
+    // Appels d'outils restés « en cours » (le fils n'a jamais envoyé leur tool_call_update final :
+    // autorisation expirée, refus en cascade, run arrêté…) → passés en échec, sinon l'UI les
+    // affiche indéfiniment en cours alors que plus rien ne tourne.
+    const sLive = store.getSession(run.sessionId);
+    if (sLive && Array.isArray(sLive.entries)) {
+      const prefix = 'acp-tool-' + runId + '-';
+      for (const e of sLive.entries.slice()) {
+        if (!e || typeof e.id !== 'string' || !e.id.startsWith(prefix)) continue;
+        if (e.status !== 'in_progress' && e.status !== 'pending') continue;
+        pushEntry(sLive, { ...e, status: 'failed', error: 'interrompu : le run s\'est terminé sans résultat pour cet appel (autorisation non accordée ou appel abandonné)', ts: Date.now() }, runId);
+      }
+    }
+    // Demandes d'autorisation encore ouvertes pour ce run : sans objet une fois le run fini
+    // (cartes retirées de l'UI, aucune entrée « Permission refusée » tardive).
+    if (approvals && typeof approvals.cancelRun === 'function') {
+      try { approvals.cancelRun(runId); } catch { /* best-effort */ }
+    }
+    // P2.6 — flush final garanti : toutes les entrées streamées encore pendantes partent
+    // en base (store.upsertEntry) AVANT la mise à jour de meta, quoi qu'il arrive
+    // (fin normale, stop, erreur, kill du fils…)
+    flushSession(run.sessionId);
     // scan final : les subagents passent à « terminé » côté UI dès la fin du run
     if (run.acpSessionId) {
       const s0 = store.getSession(run.sessionId);
@@ -469,7 +650,9 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
     if (session) {
       session.activeRunId = null;
       session.updatedAt = new Date().toISOString();
-      store.saveSession(session);
+      // meta-only : les entrées viennent d'être flushées, pas de resync complet ici
+      const { entries, ...meta } = session;
+      store.saveSession(meta);
     }
     sse.broadcast(run.sessionId, 'status', {
       runId,
@@ -513,8 +696,10 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
       'source=' + runOpts.source,
       'policy=' + runOpts.approvalPolicy,
       'toolsets=' + runOpts.toolGlobs.length,
-      'soul=' + (runOpts.promptPrefix ? runOpts.promptPrefix.length + ' car.' : 'non')
-    ); // jamais de contenu (SOUL, prompt, globs) loggué
+      'soul=' + (runOpts.promptPrefix ? runOpts.promptPrefix.length + ' car.' : 'non'),
+      'memory=' + (runOpts.memoryPrefix ? runOpts.memoryPrefix.length + ' car.' : 'non'),
+      'budget=' + (runOpts.budget && (runOpts.budget.maxPrice > 0 || runOpts.budget.maxTokens > 0) ? 'oui' : 'non') // P5.5 — montants jamais loggués ici
+    ); // jamais de contenu (SOUL, mémoire, prompt, globs) loggué
     // §16.1.3 — premier run d'une session neuve : le prompt sera préfixé des skills préchargées
     // (capturé ici car session.vibeSessionId est renseigné juste après session/new)
     const firstRun = !session.vibeSessionId;
@@ -523,26 +708,32 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
       stopRequested: false, timedOut: false, finished: false, ndjsonOverflow: false,
       ip: opts.ip || '-', acc: new Map(), timer: null, notify: null,
       subTimer: null, subs: [], subLines: {}, runOpts, // §48.5
+      budget: runOpts.budget, // P5.5 — budget effectif (job > source > global), surveillé via usage_update
+      budgetExceeded: null, // P5.5 — { kind:'max-price'|'max-tokens', limit, value } si dépassé
       permSeq: 0, // F2b — compteur d'entrées permission_denied par run (ids uniques)
     };
     runs.set(runId, run);
     session.activeRunId = runId;
     session.updatedAt = new Date().toISOString();
-    store.saveSession(session);
+    // P2.2c — save META-ONLY (activeRunId/updatedAt, sans la clé entries) : l'objet canonique
+    // porte le transcript en mémoire, un saveSession(session) ferait un resync complet O(n)
+    // (DELETE FROM entries + réinsert) au démarrage de chaque run. Les entries passent par
+    // upsertEntry (pushEntry/flush), jamais par un resync.
+    saveSessionMeta(store, session);
 
     // entrée user persistée + diffusée (le prompt ACP n'émet pas de user_message_chunk)
     // v9 vision — images jointes annotées (métadonnées seulement, jamais le base64)
     const imgMeta = Array.isArray(opts.images) && opts.images.length
       ? opts.images.map(({ name, mimeType }) => ({ name, mimeType }))
       : undefined;
-    pushEntry(session, { id: 'user-' + runId, type: 'user', role: 'user', text, ts: Date.now(), ...(imgMeta ? { images: imgMeta } : {}) });
+    pushEntry(session, { id: 'user-' + runId, type: 'user', role: 'user', text, ts: Date.now(), ...(imgMeta ? { images: imgMeta } : {}) }, runId);
 
     let stderrBuf = '';
     let child;
     try {
-      // F6 (S6) — env de contexte du run posée au spawn (héritée par le pont MCP fils du process
-      // vibe-acp) : VCW_RUN_PROFILE / VCW_RUN_SOURCE / VCW_RUN_CHAT — après sanitizedChildEnv()
-      // pour que ces valeurs explicites priment
+      // F6 (S6) + F15 (B12) — env de contexte du run posée au spawn (héritée par le pont MCP fils
+      // du process vibe-acp) : VCW_RUN_PROFILE / VCW_RUN_SOURCE / VCW_RUN_CHAT / VCW_RUN_SESSION /
+      // VCW_RUN_WORKDIR — après sanitizedChildEnv() pour que ces valeurs explicites priment
       child = spawn(config.acpBin, [], {
         cwd: workdirReal,
         env: { ...sanitizedChildEnv(), ...runContextEnv(session, config, opts) },
@@ -586,8 +777,12 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
       return 'smart-approve'; // valeur par défaut sûre
     }
 
-    // Demande de permission de l'agent : selon la politique de la session
-    function handlePermission(msg) {
+    // Demande de permission de l'agent : selon la politique de la session.
+    // P5.6 — si un registre d'approbations est disponible (ctx.approvals, server.js), la
+    // demande est soumise à un humain (web SSE 'permission-request' + boutons gateway) :
+    // la réponse ACP est résolue par decide() → 'allow_once' = selected (TOUJOURS le littéral
+    // optionId:'allow_once') / 'cancelled' = refus + entrée permission_denied (code F2).
+    async function handlePermission(msg) {
       const p = msg.params || {};
       const options = Array.isArray(p.options) ? p.options : [];
       // F2b + S2c — option « allow » acceptée UNIQUEMENT si strictement cohérente :
@@ -602,6 +797,12 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
         && o.optionId === 'allow_once'
         && (o.kind === undefined || o.kind === 'allow_once'));
       const policy = permissionPolicy();
+      // nom lisible de l'outil : titre envoyé par le fils, sinon le nom de l'appel déjà reçu
+      // (tool_call du même toolCallId), sinon « outil »
+      const tcIdRaw = p.toolCall && typeof p.toolCall.toolCallId === 'string' ? p.toolCall.toolCallId : '';
+      const knownTool = tcIdRaw ? session.entries.find((e) => e && e.id === 'acp-tool-' + runId + '-' + tcIdRaw) : null;
+      const toolTitle = (p.toolCall && typeof p.toolCall.title === 'string' && p.toolCall.title)
+        || (knownTool && typeof knownTool.name === 'string' && knownTool.name) || '';
       // F2 (S2, critique) + F2b + S2c — SÛRETÉ PAR DÉFAUT : seule la policy EXPLICITE
       // « auto-approve » accepte automatiquement, et UNIQUEMENT sur une option strictement
       // cohérente — on émet alors TOUJOURS le LITTÉRAL optionId:'allow_once' (jamais un
@@ -612,6 +813,33 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
       if (policy === 'auto-approve' && allow) {
         reply(msg.id, { outcome: { outcome: 'selected', optionId: 'allow_once' } });
         return;
+      }
+      // P5.6 — approbation interactive via le registre (si installé sur le ctx) : la demande
+      // part en SSE ('permission-request') + gateway (onRequest) ; decide() résout la Promise.
+      if (approvals && typeof approvals.request === 'function') {
+        const room = roomOfSession((config && config.dataDir) || '', String(session.id || ''));
+        let decision = 'cancelled';
+        try {
+          decision = await approvals.request({
+            id: crypto.randomUUID(),
+            sessionId: String(session.id || ''),
+            runId,
+            toolTitle,
+            options,
+            source: runOpts && runOpts.source,
+            room: room ? { platform: room.platform, chatId: room.roomId } : null,
+          });
+        } catch (e) {
+          logger.warn('approbation interactive indisponible:', String((e && e.message) || e).slice(0, 150));
+          decision = 'cancelled'; // fail-closed
+        }
+        if (run.finished) return; // run terminé pendant l'attente : plus personne à qui répondre
+        if (decision === 'allow_once') {
+          // approuvé par un humain → selected, TOUJOURS le littéral 'allow_once'
+          reply(msg.id, { outcome: { outcome: 'selected', optionId: 'allow_once' } });
+          return;
+        }
+        // 'cancelled' (refus humain ou timeout) → on tombe dans le refus F2 ci-dessous
       }
       reply(msg.id, { outcome: { outcome: 'cancelled' } });
       // F2b — id d'entrée STABLE et UNIQUE par run : « acp-perm-<runId>-<compteur> » (compteur
@@ -628,11 +856,53 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
         detail: {
           kind: 'permission_denied',
           policy,
-          message: (p.toolCall && typeof p.toolCall.title === 'string' && p.toolCall.title) || 'outil',
+          message: toolTitle || 'outil',
         },
         state: { status: 'error' },
         ts: Date.now(),
-      });
+      }, runId);
+    }
+
+    // P5.5 — surveillance serveur du budget : un événement usage_update remontant un coût /
+    // un usage SUPÉRIEUR au budget effectif du run (run.budget) → arrêt du run côté serveur
+    // (état final 'stopped' via stopRequested) + entrée assistant EXPLICITE poussée comme
+    // DERNIÈRE entrée du run — livrée telle quelle sur la gateway par le mécanisme existant
+    // (lastRunAssistantText, gateway.js + cron.js) : « run arrêté : budget dépassé (…) ».
+    // Couvre le cas où set_config_option max_price/max_tokens a été ignoré par le binaire
+    // (best-effort). Audit sans contenu (ids + kind uniquement).
+    function checkBudgetUsage(u) {
+      if (run.finished || run.budgetExceeded) return;
+      const b = run.budget || {};
+      const usage = (u && typeof u === 'object' && u.usage && typeof u.usage === 'object' && !Array.isArray(u.usage)) ? u.usage : u;
+      if (!usage || typeof usage !== 'object') return;
+      const cost = Number(usage.total_cost !== undefined ? usage.total_cost : usage.cost);
+      const tokens = Number(usage.total_tokens !== undefined ? usage.total_tokens : usage.tokens);
+      let ex = null;
+      if (Number.isFinite(b.maxPrice) && b.maxPrice > 0 && Number.isFinite(cost) && cost > b.maxPrice) {
+        ex = { kind: 'max-price', limit: b.maxPrice, value: cost };
+      } else if (Number.isFinite(b.maxTokens) && b.maxTokens > 0 && Number.isFinite(tokens) && tokens > b.maxTokens) {
+        ex = { kind: 'max-tokens', limit: b.maxTokens, value: tokens };
+      }
+      if (!ex) return;
+      run.budgetExceeded = ex;
+      const label = ex.kind === 'max-price' ? `max-price ${ex.limit} $` : `max-tokens ${ex.limit}`;
+      pushEntry(session, {
+        id: 'acp-budget-' + runId,
+        type: 'assistant',
+        role: 'assistant',
+        text: `run arrêté : budget dépassé (${label})`,
+        ts: Date.now(),
+      }, runId);
+      logger.warn('run ACP arrêté : budget dépassé', runId, ex.kind, 'limite=' + ex.limit, 'constaté=' + ex.value);
+      if (audit) audit(run.ip, 'run.budget', `${run.sessionId}/${runId}`, ex.kind); // ids + kind, jamais de contenu
+      // arrêt du run (même séquence que stopSession : cancel ACP + SIGTERM, escalade SIGKILL)
+      run.stopRequested = true; // → état final 'stopped' (stateFromStopReason / close handler)
+      try { if (run.acpSessionId && run.notify) run.notify('session/cancel', { sessionId: run.acpSessionId }); } catch {}
+      try { if (run.child) run.child.kill('SIGTERM'); } catch {}
+      const killer = setTimeout(() => {
+        try { if (run.child) run.child.kill('SIGKILL'); } catch {}
+      }, KILL_GRACE_MS);
+      if (typeof killer.unref === 'function') killer.unref();
     }
 
     // Conversion des notifications session/update → entrées journal (texte cumulé par id)
@@ -647,7 +917,9 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
           const mid = u.messageId || 'msg';
           const next = (acc.get(mid) || '') + (u.content && u.content.text ? u.content.text : '');
           acc.set(mid, next);
-          pushEntry(session, { id: 'acp-msg-' + mid, type: 'assistant', role: 'assistant', text: next, ts: now });
+          // F10 (B7) — id préfixé par le runId : sans messageId du fils, deux runs ne
+          // s'écrasent plus (upsert par id) → « acp-msg-<runId>-<mid> »
+          pushEntry(session, { id: 'acp-msg-' + runId + '-' + mid, type: 'assistant', role: 'assistant', text: next, ts: now }, runId);
           break;
         }
         case 'agent_thought_chunk': {
@@ -656,25 +928,30 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
           const key = 'reasoning';
           const next = (acc.get(key) || '') + (u.content && u.content.text ? u.content.text : '');
           acc.set(key, next);
-          pushEntry(session, { id: 'acp-reasoning-' + runId, type: 'reasoning', reasoning: next, ts: now });
+          pushEntry(session, { id: 'acp-reasoning-' + runId, type: 'reasoning', reasoning: next, ts: now }, runId);
           break;
         }
         case 'tool_call': {
+          // P2.res — id préfixé par le runId comme toutes les entrées ACP (F10) :
+          // « acp-tool-<runId>-<toolCallId> » → deux runs avec le même toolCallId ne
+          // s'écrasent plus (upsert par id).
           pushEntry(session, {
-            id: 'acp-tool-' + (u.toolCallId || crypto.randomUUID()),
+            id: 'acp-tool-' + runId + '-' + (u.toolCallId || crypto.randomUUID()),
             type: 'tool',
             name: u.title || u.name || 'outil',
             status: u.status || 'in_progress',
             input: u.rawInput,
             content: u.content,
             ts: now,
-          });
+          }, runId);
           break;
         }
         case 'tool_call_update': {
           // addendum v7 §16.1.4 — id stable par toolCallId, entrée MISE À JOUR par id
           // (pushEntry fait l'upsert ; on fusionne les champs pour garder l'input initial)
-          const id = 'acp-tool-' + u.toolCallId;
+          // P2.res — même préfixe runId que le tool_call : la fusion intra-run reste correcte
+          // (même runId → même id), et deux runs ne fusionnent plus entre eux.
+          const id = 'acp-tool-' + runId + '-' + u.toolCallId;
           const prev = session.entries.find((e) => e && e.id === id) || {};
           pushEntry(session, {
             ...prev,
@@ -686,20 +963,23 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
             content: u.content !== undefined ? u.content : prev.content,
             error: u.status === 'failed' ? String(u.rawOutput || 'failed') : undefined,
             ts: now,
-          });
+          }, runId);
           break;
         }
         case 'plan':
-          pushEntry(session, { id: 'acp-plan', type: 'plan', entries: u.entries || [], ts: now });
+          // F10 (B7) — id préfixé par le runId comme les autres entrées ACP
+          pushEntry(session, { id: 'acp-plan-' + runId, type: 'plan', entries: u.entries || [], ts: now }, runId);
           break;
         case 'usage_update':
+          checkBudgetUsage(u); // P5.5 — dépassement du budget → arrêt du run ('stopped')
+          break;
         case 'current_mode_update':
         case 'config_option_update':
         case 'available_commands_update':
         case 'session_info_update':
           break; // métadonnées : pas d'entrée journal
         default:
-          pushEntry(session, { id: 'acp-' + su + '-' + now, type: 'effect', detail: { kind: su, raw: u }, ts: now });
+          pushEntry(session, { id: 'acp-' + su + '-' + runId + '-' + now, type: 'effect', detail: { kind: su, raw: u }, ts: now }, runId);
       }
     }
 
@@ -723,8 +1003,14 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
       }
       if (!msg.method) return;
       if (msg.id !== undefined) {
-        if (msg.method === 'session/request_permission') handlePermission(msg);
-        else send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'method not found', data: { method: msg.method } } });
+        if (msg.method === 'session/request_permission') {
+          // P5.6 — handlePermission est async (await d'une approbation interactive) : toute
+          // erreur inattendue retombe en refus fail-closed ('cancelled')
+          handlePermission(msg).catch((e) => {
+            logger.warn('handlePermission erreur:', String((e && e.message) || e).slice(0, 200));
+            try { reply(msg.id, { outcome: { outcome: 'cancelled' } }); } catch {}
+          });
+        } else send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'method not found', data: { method: msg.method } } });
         return;
       }
       if (msg.method === 'session/update') handleUpdate(msg.params);
@@ -791,7 +1077,9 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
         if (!session.vibeSessionId) {
           session.vibeSessionId = acpSessionId;
           session.updatedAt = new Date().toISOString();
-          store.saveSession(session);
+          // P2.6 — meta debouncée : persistée au prochain flush (markMeta), pas de
+          // saveSession ici ; finish() la persistera de toute façon (flush final)
+          markMeta(session);
         }
 
         // §48.5 — policy résolue du run (session > platformApprovals[source] > défaut)
@@ -809,6 +1097,22 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
         }
         await request('session/set_config_option', { sessionId: acpSessionId, configId: 'max_turns', value: String(config.maxTurns) })
           .catch((e) => logger.warn('set_config_option max_turns:', e.message));
+        // P5.5 + P4.6 — budget EFFECTIF du run (runOpts.budget : explicite/job opts.maxPrice/
+        // maxTokens, ex. curator P4.6 ou job cron > platformBudgets[source] > v9.budgets global) :
+        // set_config_option max_price/max_tokens en best-effort (ignoré si le binaire ne
+        // connaît pas la clé — warn, jamais bloquant). 0 = pas de budget → rien envoyé (jamais
+        // de max_price 0). Si l'option est ignorée par le binaire, la surveillance serveur de
+        // l'usage (usage_update → checkBudgetUsage → arrêt 'stopped' sur dépassement) couvre.
+        const effMaxPrice = Number(runOpts.budget && runOpts.budget.maxPrice);
+        if (Number.isFinite(effMaxPrice) && effMaxPrice > 0) {
+          await request('session/set_config_option', { sessionId: acpSessionId, configId: 'max_price', value: String(effMaxPrice) })
+            .catch((e) => logger.warn('set_config_option max_price ignoré:', String(e.message || e).slice(0, 120)));
+        }
+        const effMaxTokens = Number(runOpts.budget && runOpts.budget.maxTokens);
+        if (Number.isFinite(effMaxTokens) && effMaxTokens > 0) {
+          await request('session/set_config_option', { sessionId: acpSessionId, configId: 'max_tokens', value: String(Math.trunc(effMaxTokens)) })
+            .catch((e) => logger.warn('set_config_option max_tokens ignoré:', String(e.message || e).slice(0, 120)));
+        }
         // §48.5 — toolsets par source : `vibe-acp` n'a pas de flag CLI (vibe-acp --help),
         // on passe par set_config_option 'enabled_tools' en best-effort (ignoré si le
         // binaire ne connaît pas cette clé — loggé en warn, jamais bloquant)
@@ -819,14 +1123,17 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
 
         // §16.1.3 + §48.5 — au premier session/prompt d'une session neuve, préfixe le prompt
         // du bloc skills ET du bloc SOUL (injecté au premier message du run uniquement)
-        const textWithSoul = (firstRun && runOpts.promptPrefix) ? runOpts.promptPrefix + text : text;
+        // ordre final = [SOUL] (identité) → bloc mémoire → message
+        const textWithMem0 = (firstRun && runOpts.memoryPrefix) ? runOpts.memoryPrefix + text : text;
+        // P4.4 — bloc mémoire (consignes + snapshot gelé [MEMORY]/[USER]) : injecté au PREMIER
+        // message de la session uniquement, comme le SOUL (la session ACP rechargée garde ce
+        // message dans son historique ; le réinjecter ajoutait une copie par tour)
+        const textWithMemory = (firstRun && runOpts.promptPrefix) ? runOpts.promptPrefix + textWithMem0 : textWithMem0;
         // v9 vision — mentionne les images dans le texte + blocs image ACP (vibe-acp les projette)
         const imgMention = (Array.isArray(opts.images) && opts.images.length)
           ? '\n\n[Images jointes : ' + opts.images.map((i) => i.name).join(', ') + ']'
           : '';
-        // v9.2 — hint de profil au 1er run (comme le SOUL) : l'agent connaît sa clé de profil
-        const hint = (firstRun && runOpts.profileHint) ? runOpts.profileHint : '';
-        const promptText = applySkillsPrefix(session, config, textWithSoul + imgMention + hint, firstRun, logger);
+        const promptText = applySkillsPrefix(session, config, textWithMemory + imgMention, firstRun, logger);
         const res = await request('session/prompt', { sessionId: acpSessionId, prompt: buildPromptBlocks(promptText, opts.images) });
         // fermeture propre : libère la session dans le catalogue (évite « Session is already open » au run suivant)
         try { await request('session/close', { sessionId: acpSessionId }); } catch {}

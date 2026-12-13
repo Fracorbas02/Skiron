@@ -20,9 +20,17 @@
  * exposé dans ctx.mistral) : POST /api/sessions/:id/messages → POST {base}/v1/agents/completions
  * { agent_id, messages:[transcript], stream:true } → parse SSE chat-completions
  * (data: {choices:[{delta:{content, role}, tool_calls?}]} puis [DONE]) → entrées normalisées
- * {type:"message", role, content:[{type:"text",text}]} (+ reasoning si présent) poussées dans
- * session.entries et broadcastées sur le hub SSE de la session (§4.1), puis status done.
+ * {type:"message", role, content:[{type:"text",text}]} (+ reasoning si présent) persistées via
+ * store.upsertEntry (state.db = source unique, dédup par id) et broadcastées sur le hub SSE de la
+ * session (§4.1), puis status done.
  * Un seul run actif par session (409), stop = destroy de la requête → status stopped.
+ * F16/B13 — la fin d'un run émet aussi `onRunFinished(fn(session, state))` (même contrat que le
+ * pont vibe, core/vibe.js), exposé sur l'objet pont : les consommateurs (ex. cron) finalisent
+ * ainsi aussi les runs des sessions kind=mistral (avant : lastStatus restait bloqué à 'running').
+ * P5.5 (audit ligne 335) — budgets : le budget effectif du run (resolveRunBudget, core/runopts.js :
+ * job/explicite > platformBudgets[source] > v9.budgets) est résolu au startRun ; `max_tokens`
+ * est posé dans la requête POST /v1/agents/completions quand un plafond de tokens est résolu
+ * (> 0). L'API n'ayant pas d'équivalent de max_price, maxPrice est ignoré ici (documenté).
  *
  * Réutilise le kit de mcp.js (wrap, auditCall, sendJson, HttpError, RE_ID).
  * Zéro dépendance externe — Node >= 20, stdlib uniquement. Voir CONTRACT.md §12.4.
@@ -38,6 +46,8 @@ import {
   auditCall,
   sendJson,
 } from './mcp.js';
+import { saveSessionMeta } from '../core/store.js'; // P2.res — copie locale supprimée : helper partagé (P2.2c, meta-only)
+import { resolveRunBudget } from '../core/runopts.js'; // P5.5 — budget effectif du run (job > platformBudgets[source] > v9.budgets) ; aucun cycle (runopts n'atteint pas features/)
 
 /* ================= Constantes ================= */
 
@@ -196,25 +206,106 @@ export function buildTranscript(session) {
 
 export function createMistralBridge({ config, store, logger, sse, audit }) {
   const runs = new Map(); // runId -> { runId, sessionId, stopRequested, req, ip }
+  // F16/B13 — hooks de fin de run, même contrat que le pont vibe (core/vibe.js) :
+  // onRunFinished(fn(session, state)) ; émis dans finish() (state = done|error|stopped), pour que
+  // les consommateurs (ex. cron) finalisent aussi les runs des sessions kind=mistral.
+  const hooks = [];
+  const emit = (session, state) => {
+    for (const h of hooks) {
+      try { h(session, state); } catch (e) {
+        if (logger) logger.warn('hook runFinished (mistral):', String((e && e.message) || e).slice(0, 150));
+      }
+    }
+  };
 
   const isConfigured = () => Boolean(config.mistral && config.mistral.apiKey);
   const hasActiveRun = (session) => Boolean(session && session.activeRunId && runs.has(session.activeRunId));
 
+  // P2.10b — persiste une entry via le store (state.db = source unique) : upsertEntry = UNE
+  // transaction, dédup par entry.id (update in place, seq conservé) ; le cache d'identité du store
+  // reflète l'écriture (l'objet session canonique est mis à jour aussi).
   function pushEntry(session, runId, entry) {
     entry.id = entry.id || crypto.randomUUID();
     entry.sessionId = session.id;
     entry.turnId = runId;
-    session.entries.push(entry);
+    store.upsertEntry(session.id, entry, { runId });
+    if (Array.isArray(session.entries) && !session.entries.includes(entry)) session.entries.push(entry); // vue locale si hors cache
     if (sse) sse.broadcast(session.id, 'entry', entry);
+  }
+
+  /* ---------- P2.res — persistance différée (debounce) du streaming ----------
+   * Même contrat que le pont ACP (P2.6, src/core/vibe-acp.js) : chaque delta SSE met à jour
+   * l'entrée EN MÉMOIRE + broadcast SSE immédiatement, mais l'écriture en base est DIFFÉRÉE.
+   * store.upsertEntry sur l'entrée cumulée (id stable) déclenche le trigger FTS5 entries_au
+   * (delete + insert de tout le texte de l'entrée, qui CROÎT à chaque delta) : persister à
+   * chaque delta est O(n²) en réindexation FTS. Les entrées sont donc empilées dans un
+   * pending par session (dédup par id, dernier gagne) et écrites via store.upsertEntry à
+   * chaque flush — un flush par session toutes les FLUSH_MS ms, plus un flush final garanti
+   * dans finish(). Conséquence crash : au plus ~FLUSH_MS de texte streamé perdu. */
+  const FLUSH_MS = 1000;
+  const pendings = new Map(); // sessionId -> { dirty: Map(key -> { entry, runId }), timer, seq, session }
+
+  function pendingFor(session) {
+    const id = String(session.id);
+    let p = pendings.get(id);
+    if (!p) {
+      p = { dirty: new Map(), timer: null, seq: 0, session };
+      pendings.set(id, p);
+    }
+    p.session = session; // objet le plus récent
+    return p;
+  }
+
+  function scheduleFlush(sessionId) {
+    const p = pendings.get(sessionId);
+    if (!p || p.timer) return;
+    p.timer = setTimeout(() => {
+      p.timer = null;
+      flushSession(sessionId);
+    }, FLUSH_MS);
+    if (typeof p.timer.unref === 'function') p.timer.unref();
+  }
+
+  // Entrée streamée : écrite en base au prochain flush (pas maintenant)
+  function markEntry(session, entry, runId) {
+    const p = pendingFor(session);
+    const key = entry && entry.id != null ? 'id:' + String(entry.id) : 'n:' + (++p.seq);
+    p.dirty.set(key, { entry, runId: runId != null ? String(runId) : null });
+    scheduleFlush(String(session.id));
+  }
+
+  // Flush d'une session : toutes les entrées pendantes → store.upsertEntry (une tx par entrée,
+  // dédup par id). Appelé par le timer (toutes les FLUSH_MS ms) et par finish() (flush final).
+  function flushSession(sessionId) {
+    const id = String(sessionId);
+    const p = pendings.get(id);
+    if (!p) return;
+    if (p.timer) {
+      clearTimeout(p.timer);
+      p.timer = null;
+    }
+    const dirty = [...p.dirty.values()];
+    p.dirty.clear();
+    for (const { entry, runId } of dirty) {
+      try {
+        store.upsertEntry(id, entry, { runId });
+      } catch (e) {
+        if (logger) logger.warn('flush entrée mistral échoué (' + id + '):', String((e && e.message) || e).slice(0, 200));
+      }
+    }
+    if (p.dirty.size === 0 && !p.timer) pendings.delete(id);
   }
 
   function finish(run, state, errMsg) {
     runs.delete(run.runId);
+    // P2.res — flush final garanti : les entrées streamées encore pendantes partent en base
+    // AVANT la mise à jour de meta (fin normale, stop, erreur…)
+    flushSession(run.sessionId);
     const session = store.getSession(run.sessionId);
     if (session) {
       session.activeRunId = null;
       session.updatedAt = new Date().toISOString();
-      store.saveSession(session);
+      saveSessionMeta(store, session); // P2.res — helper importé de store.js (meta-only)
     }
     if (sse) {
       sse.broadcast(run.sessionId, 'status', { runId: run.runId, state, ...(errMsg ? { message: errMsg } : {}) });
@@ -225,6 +316,9 @@ export function createMistralBridge({ config, store, logger, sse, audit }) {
       if (state === 'error') logger.warn('run mistral terminé en erreur', run.runId, String(errMsg || '').slice(0, 200));
       else logger.info('run mistral terminé', run.runId, 'state=', state);
     }
+    // F16/B13 — hook de fin de run (même contrat que le pont vibe) : émis APRÈS la persistance
+    // de meta, avec la session canonique (null si supprimée entre-temps → les hooks gardent)
+    emit(session || null, state);
   }
 
   /** Parse le flux SSE chat-completions → entrées normalisées poussées + broadcastées. */
@@ -253,17 +347,22 @@ export function createMistralBridge({ config, store, logger, sse, audit }) {
             sessionId: session.id,
             turnId: runId,
           };
-          session.entries.push(assistantEntry);
         }
         assistantEntry.content[0].text += text;
+        // P2.res — persisté au prochain flush (markEntry, debounce 1 s + flush final dans
+        // finish()) : un upsertEntry par delta serait une réindexation FTS O(n²) (le texte de
+        // l'entrée croît à chaque chunk). Un kill -9 ne perd qu'au plus ~1 s de texte.
+        markEntry(session, assistantEntry, runId);
+        if (Array.isArray(session.entries) && !session.entries.includes(assistantEntry)) session.entries.push(assistantEntry);
         if (sse) sse.broadcast(session.id, 'entry', assistantEntry);
       };
       const appendReasoning = (text) => {
         if (!reasoningEntry) {
           reasoningEntry = { id: `reasoning-${runId}`, type: 'reasoning', role: 'assistant', text: '', sessionId: session.id, turnId: runId };
-          session.entries.push(reasoningEntry);
         }
         reasoningEntry.text += text;
+        markEntry(session, reasoningEntry, runId); // P2.res — flush différé (debounce), comme appendAssistant
+        if (Array.isArray(session.entries) && !session.entries.includes(reasoningEntry)) session.entries.push(reasoningEntry);
         if (sse) sse.broadcast(session.id, 'entry', reasoningEntry);
       };
       const dispatch = () => {
@@ -351,17 +450,36 @@ export function createMistralBridge({ config, store, logger, sse, audit }) {
     runs.set(runId, run);
     session.activeRunId = runId;
     session.updatedAt = new Date().toISOString();
-    store.saveSession(session);
+    saveSessionMeta(store, session); // P2.10b — meta-only (les entries sont persistées via upsertEntry/flush)
 
-    // transcript depuis les entrées existantes + nouveau message user
-    const messages = buildTranscript(session);
+    // transcript depuis les entrées existantes (lu VIA LE STORE) + nouveau message user
+    const prevEntries = typeof store.getEntries === 'function' ? store.getEntries(session.id) : (session.entries || []);
+    const messages = buildTranscript({ ...session, entries: prevEntries });
     messages.push({ role: 'user', content: text });
 
     // entrée user normalisée, poussée + broadcastée
     pushEntry(session, runId, { type: 'message', role: 'user', content: [{ type: 'text', text }] });
 
     const { apiKey, base } = config.mistral;
-    const payload = JSON.stringify({ agent_id: session.mistralAgentId, messages, stream: true });
+    // P5.5 — budget effectif du run (résolu comme les ponts vibe : explicite/job
+    // opts.maxPrice/maxTokens, ex. job cron > platformBudgets[kind de source] > v9.budgets
+    // global ; 0 = pas de budget). L'API Agents completions accepte `max_tokens` dans la
+    // requête → posé quand un plafond de tokens est résolu (> 0). PAS d'équivalent de
+    // max_price (plafond de coût en $) côté API → maxPrice IGNORÉ ici (documenté) ; pas
+    // d'arrêt serveur sur usage non plus (le stream SSE chat-completions n'expose pas de
+    // total_cost exploitable) — le plafond de tokens est appliqué par l'API elle-même.
+    const runBudget = resolveRunBudget({
+      session,
+      settings: typeof store.getSettings === 'function' ? store.getSettings() : {},
+      source: session.gateway || session.source || 'web',
+      gateway: opts.gateway,
+      budget: { maxPrice: opts.maxPrice, maxTokens: opts.maxTokens },
+    });
+    const payloadObj = { agent_id: session.mistralAgentId, messages, stream: true };
+    if (runBudget.maxTokens != null && runBudget.maxTokens > 0) {
+      payloadObj.max_tokens = Math.trunc(runBudget.maxTokens);
+    }
+    const payload = JSON.stringify(payloadObj);
 
     void (async () => {
       let state = 'done';
@@ -470,7 +588,17 @@ export function createMistralBridge({ config, store, logger, sse, audit }) {
     return { text: out, raw: parsed };
   }
 
-  return { configured: isConfigured, hasActiveRun, startRun, stopSession, complete };
+  return {
+    configured: isConfigured,
+    hasActiveRun,
+    startRun,
+    stopSession,
+    complete,
+    // F16/B13 — même interface que le pont vibe : onRunFinished(fn(session, state))
+    onRunFinished(fn) {
+      if (typeof fn === 'function') hooks.push(fn);
+    },
+  };
 }
 
 /* ================= Validation POST /api/mistral/agents ================= */

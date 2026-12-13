@@ -19,6 +19,8 @@ import {
   SOUL_MAX_CHARS,
   V9_GLOBS_MAX_PER_SOURCE,
   NATIVE_READONLY_TOOLS,
+  memoryWriteApproval,
+  memorySourceKind,
 } from '../src/core/runopts.js';
 import { createStore } from '../src/core/store.js';
 
@@ -28,7 +30,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 test('resolveRunOptions — défauts (source web, policy config, pas de toolsets ni SOUL)', () => {
   const r = resolveRunOptions({ session: {}, settings: {}, config: { defaultApproval: 'smart-approve' }, soul: '' });
-  assert.deepEqual(r, { source: 'web', approvalPolicy: 'smart-approve', toolGlobs: [], promptPrefix: '', profileHint: '', toolsetFailClosed: false });
+  assert.deepEqual(r, { source: 'web', approvalPolicy: 'smart-approve', toolGlobs: [], promptPrefix: '', memoryPrefix: '', toolsetFailClosed: false });
 });
 
 test('resolveRunOptions — matrice des sources', () => {
@@ -42,8 +44,8 @@ test('resolveRunOptions — matrice des sources', () => {
   assert.equal(resolveRunOptions({ session: { gateway: 'TELEGRAM' }, settings: {}, config: cfg, soul: '' }).source, 'web');
   assert.equal(resolveRunOptions({ session: { source: 'x'.repeat(40) }, settings: {}, config: cfg, soul: '' }).source, 'web');
   // entrées non objets → défauts sûrs
-  assert.deepEqual(resolveRunOptions({}), { source: 'web', approvalPolicy: 'smart-approve', toolGlobs: [], promptPrefix: '', profileHint: '', toolsetFailClosed: false });
-  assert.deepEqual(resolveRunOptions(null), { source: 'web', approvalPolicy: 'smart-approve', toolGlobs: [], promptPrefix: '', profileHint: '', toolsetFailClosed: false });
+  assert.deepEqual(resolveRunOptions({}), { source: 'web', approvalPolicy: 'smart-approve', toolGlobs: [], promptPrefix: '', memoryPrefix: '', toolsetFailClosed: false });
+  assert.deepEqual(resolveRunOptions(null), { source: 'web', approvalPolicy: 'smart-approve', toolGlobs: [], promptPrefix: '', memoryPrefix: '', toolsetFailClosed: false });
 });
 
 test('resolveRunOptions — approvalPolicy : session > platformApprovals[source] > config.defaultApproval', () => {
@@ -460,7 +462,9 @@ test('intégration — session gateway:telegram : --approval-policy ask, --enabl
   assert.ok(p.includes(SOUL_TEXT));
   assert.ok(p.includes('\n[/SOUL]\n'));
   assert.ok(p.includes('salut tg'));
-  assert.ok(p.includes('Profil Skiron : « neo »'), 'v9.2 — hint de profil au 1er run');
+  assert.ok(p.includes('[MÉMOIRE PERSISTANTE — profil « neo »]'), 'bloc mémoire (remplace le hint de profil) au 1er run');
+  assert.ok(p.indexOf('[/SOUL]') < p.indexOf('[MÉMOIRE PERSISTANTE'), 'ordre : SOUL puis mémoire');
+  assert.ok(p.includes('lecture seule'), 'toolset défini pour telegram → mémoire annoncée en lecture seule');
   assert.ok(!args.includes('--resume'));
 
   // le log serveur ne contient JAMAIS le contenu du SOUL ni du prompt (elideArgs sur -p)
@@ -635,7 +639,7 @@ test('intégration ACP — set_mode résolu, enabled_tools, prefix SOUL au 1er p
     assert.deepEqual(toolsOpt.value, ['fs_*', ...NATIVE_READONLY_TOOLS]); // toolsets par source (S6b : '*vcw_*' du seed filtré) + F4 natifs read-only
     const prompts = reqs.filter((r) => r.method === 'session/prompt').map((r) => r.prompt[0].text);
     assert.equal(prompts.length, 1);
-    assert.ok(prompts[0].startsWith('\n\n[SOUL]\n') && prompts[0].includes(SOUL_TEXT) && prompts[0].includes('salut acp') && prompts[0].includes('Profil Skiron : « neo »'));
+    assert.ok(prompts[0].startsWith('\n\n[SOUL]\n') && prompts[0].includes(SOUL_TEXT) && prompts[0].includes('salut acp') && prompts[0].includes('[MÉMOIRE PERSISTANTE — profil « neo »]'));
 
     // 2e run : resume (session/load), PAS de SOUL dans le prompt
     const send2 = await api2('POST', '/api/sessions/sess-acp-1/messages', { text: 'deuxième acp' });
@@ -656,6 +660,8 @@ test('intégration ACP — set_mode résolu, enabled_tools, prefix SOUL au 1er p
     const prompts2 = reqs2.filter((r) => r.method === 'session/prompt').map((r) => r.prompt[0].text);
     assert.equal(prompts2.length, 2);
     assert.ok(!prompts2[1].includes('[SOUL]'), 'pas de SOUL au 2e prompt');
+    assert.ok(!prompts2[1].includes('MÉMOIRE PERSISTANTE') && !prompts2[1].includes('[MEMORY]'), 'ACP : pas de bloc mémoire au 2e prompt (1er message uniquement)');
+    assert.ok(prompts2[0].indexOf('[/SOUL]') < prompts2[0].indexOf('[MÉMOIRE PERSISTANTE'), 'ACP : ordre SOUL puis mémoire');
     assert.ok(prompts2[1].endsWith('deuxième acp'));
     const setMode2 = reqs2.filter((r) => r.method === 'session/set_mode').pop();
     assert.equal(setMode2.modeId, 'ask'); // policy de la source à chaque run
@@ -753,13 +759,68 @@ test('QA §48.5 — PUT /api/settings forward la clé v9 (sanitizeV9 via store) 
   assert.deepEqual(restore.json.v9.platformToolsets.telegram, ['fs_*'], 'S6b : *vcw_* du PUT filtré à l\'écriture (sanitizeV9 dans saveSettings)');
 });
 
-test('v9.2 — profileHint : le nom du profil de la session est injecté (agent valide), sinon vide', () => {
+test('bloc mémoire — présent dès qu’il y a un profil (même mémoire vide), consignes d’usage, profil invalide → rien', () => {
   const r = resolveRunOptions({ session: { agent: 'neo' }, settings: {}, config: {}, soul: '' });
-  assert.ok(r.profileHint.includes('« neo »'), 'hint contient le nom du profil');
-  assert.ok(r.profileHint.includes('profile="neo"'), 'hint donne la valeur du param profile');
-  // agent invalide / absent → pas de hint
-  assert.equal(resolveRunOptions({ session: { agent: '../evil' }, settings: {}, config: {}, soul: '' }).profileHint, '');
-  assert.equal(resolveRunOptions({ session: {}, settings: {}, config: {}, soul: '' }).profileHint, '');
+  assert.ok(r.memoryPrefix.startsWith('\n\n[MÉMOIRE PERSISTANTE — profil « neo »]\n'), 'en-tête avec le nom du profil');
+  assert.ok(r.memoryPrefix.includes('[MEMORY]\n(vide)\n[/MEMORY]') && r.memoryPrefix.includes('[USER]\n(vide)\n[/USER]'), 'mémoire vide affichée « (vide) »');
+  assert.match(r.memoryPrefix, /vcw_memory/, 'outil de mise à jour nommé');
+  assert.match(r.memoryPrefix, /sans attendre qu'on te le demande/, 'consigne proactive');
+  assert.match(r.memoryPrefix, /À retenir/);
+  assert.match(r.memoryPrefix, /À ne pas retenir/);
+  assert.ok(!/profile="/.test(r.memoryPrefix), 'plus de consigne obsolète « passe profile= »');
+  // session.profile prioritaire sur session.agent
+  assert.ok(resolveRunOptions({ session: { profile: 'trinity', agent: 'neo' }, settings: {}, config: {}, soul: '' }).memoryPrefix.includes('« trinity »'));
+  // profil invalide / absent (et pas de snapshot) → aucun bloc
+  assert.equal(resolveRunOptions({ session: { agent: '../evil' }, settings: {}, config: {}, soul: '' }).memoryPrefix, '');
+  assert.equal(resolveRunOptions({ session: {}, settings: {}, config: {}, soul: '' }).memoryPrefix, '');
+  assert.ok(!('profileHint' in r), 'profileHint supprimé (remplacé par le bloc mémoire)');
+});
+
+test('bloc mémoire — place utilisée / plafonds du snapshot', () => {
+  const snap = { memory: '§ a\nprod = zorglub-42', user: '§ u\naime le café', at: 'x', limits: { memory: 4000, user: 2000 } };
+  const r = resolveRunOptions({ session: { profile: 'neo' }, settings: {}, config: {}, soul: '', memorySnapshot: snap });
+  assert.ok(r.memoryPrefix.includes(`MEMORY ${snap.memory.length}/4\u202f000 car.`), r.memoryPrefix.slice(0, 300));
+  assert.ok(r.memoryPrefix.includes(`USER ${snap.user.length}/2\u202f000 car.`));
+  assert.ok(r.memoryPrefix.includes('[MEMORY]\n§ a\nprod = zorglub-42\n[/MEMORY]'));
+  // snapshot ancien (sans limits) → usage seul, sans plafond
+  const r2 = resolveRunOptions({ session: { profile: 'neo' }, settings: {}, config: {}, soul: '', memorySnapshot: { memory: 'abc', user: '', at: 'x' } });
+  assert.ok(r2.memoryPrefix.includes('MEMORY 3 car.') && r2.memoryPrefix.includes('USER 0 car.'));
+});
+
+test('bloc mémoire — mode d’écriture annoncé : direct (web), validation (gateway/cron), lecture seule (toolset)', () => {
+  const mk = (session, settings = {}, runSource) => resolveRunOptions({ session, settings, config: {}, soul: '', runSource }).memoryPrefix;
+  const APPROVAL = /validation par un humain/;
+  const RO = /lecture seule/;
+  // web : écriture directe
+  const web = mk({ profile: 'neo' });
+  assert.ok(!APPROVAL.test(web) && !RO.test(web) && /Tiens-la à jour/.test(web));
+  // gateway / cron : validation par défaut
+  assert.match(mk({ profile: 'neo', gateway: 'telegram' }), APPROVAL);
+  assert.match(mk({ profile: 'neo', cronJobId: 'job1', source: 'cron' }), APPROVAL);
+  // réglage memory.writeApproval : booléen global, par kind de source, par source brute
+  assert.ok(!APPROVAL.test(mk({ profile: 'neo', gateway: 'telegram' }, { v9: { memory: { writeApproval: false } } })));
+  assert.match(mk({ profile: 'neo' }, { v9: { memory: { writeApproval: true } } }), APPROVAL);
+  assert.ok(!APPROVAL.test(mk({ profile: 'neo', gateway: 'telegram' }, { v9: { memory: { writeApproval: { gateway: false } } } })));
+  assert.ok(!APPROVAL.test(mk({ profile: 'neo', gateway: 'telegram' }, { v9: { memory: { writeApproval: { 'gateway:telegram:42': false } } } }, 'gateway:telegram:42')));
+  assert.match(mk({ profile: 'neo', gateway: 'telegram' }, { v9: { memory: { writeApproval: { 'gateway:telegram:42': false } } } }, 'gateway:telegram:7'), APPROVAL);
+  // toolset défini pour la source → vcw_memory jamais activable → lecture seule, sans consignes d'écriture
+  const ro = mk({ profile: 'neo', gateway: 'telegram' }, { v9: { platformToolsets: { telegram: ['read_file'] } } });
+  assert.match(ro, RO);
+  assert.ok(!/Tiens-la à jour/.test(ro) && !/À retenir/.test(ro), 'pas de consigne d’écriture en lecture seule');
+});
+
+test('bloc mémoire — memoryWriteApproval identique à la règle du pont MCP (writeApprovalFor)', () => {
+  assert.equal(memoryWriteApproval({}, 'web', 'web'), false);
+  assert.equal(memoryWriteApproval({}, 'none', ''), false);
+  assert.equal(memoryWriteApproval({}, 'gateway', 'gateway:telegram:1'), true);
+  assert.equal(memoryWriteApproval({}, 'cron', 'cron:j'), true);
+  assert.equal(memoryWriteApproval({}, 'other', 'x'), true);
+  assert.equal(memoryWriteApproval({ memory: { writeApproval: { cron: false } } }, 'cron', 'cron:j'), false);
+  assert.equal(memorySourceKind({ gateway: 'slack', source: 'web' }), 'gateway');
+  assert.equal(memorySourceKind({ cronJobId: 'j' }), 'cron');
+  assert.equal(memorySourceKind({ source: 'cron' }), 'cron');
+  assert.equal(memorySourceKind({ source: 'teams' }), 'other');
+  assert.equal(memorySourceKind({}), 'web');
 });
 
 /* ================= F3 (audit §1 S3 / §5 F3) — sessions créées via les VRAIS chemins ================= */

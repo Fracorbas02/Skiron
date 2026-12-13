@@ -11,6 +11,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { openStateDb } from '../src/core/db.js'; // P2.10b — state.db = source unique des sessions (plus de lecture de sessions.json)
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = 18923;
@@ -1501,7 +1502,9 @@ test('gateway : /profile — voir, invalide, introuvable, activer (session agent
 
   // un message normal repart bien sur la session au profil choisi
   t = await send('salut profil');
-  assert.match(t, /pong\(salut profil/); // v9.2 : le prompt contient aussi le hint de profil
+  // 1er message de la session au profil : le prompt commence par le bloc mémoire du profil choisi
+  // (le faux vibe ne renvoie que les 60 premiers caractères du prompt)
+  assert.match(t, /pong\(\n\n\[MÉMOIRE PERSISTANTE — profil « testprof »\]/);
 
   t = await send('/profile none');
   assert.match(t, /défaut rétabli/);
@@ -1564,19 +1567,24 @@ test('fork de session : POST /api/sessions/:id/fork (copie transcript, nouvel id
   assert.ok(m, 'id du fork parsé: ' + cf.out);
   assert.equal((await api('GET', `/api/sessions/${m[1]}`)).status, 200);
 
-  // MCP : vcw_sessions_fork écrit data/sessions.json (visible dans le fichier, comme le kanban)
+  // MCP : vcw_sessions_fork persiste le fork dans state.db (P2.10b — source unique, plus de sessions.json)
   const res = await mcpTools([{ id: 1, name: 'vcw_sessions_fork', arguments: { sessionId: sid, title: 'fork-mcp' } }]);
   const txt = res[1].result.content[0].text;
   assert.match(txt, /Session fork/);
   const mcpId = (txt.match(/([A-Za-z0-9-]{36})/) || [])[1];
   assert.ok(mcpId, 'id du fork MCP parsé: ' + txt);
-  const rawSessions = JSON.parse(fs.readFileSync(path.join(base, 'data', 'sessions.json'), 'utf8'));
-  const arr = Array.isArray(rawSessions) ? rawSessions : rawSessions.sessions;
-  const inFile = arr.find((x) => x && x.id === mcpId);
-  assert.ok(inFile, 'fork MCP persisté dans sessions.json');
-  assert.equal(inFile.title, 'fork-mcp');
-  assert.equal(inFile.vibeSessionId, null);
-  assert.ok(inFile.entries.length >= 1);
+  const db = openStateDb(path.join(base, 'data')); // 2e handle WAL sur le state.db du serveur de test
+  try {
+    const srow = db.prepare('SELECT id, title, vibe_session_id FROM sessions WHERE id = ?').get(mcpId);
+    assert.ok(srow, 'fork MCP persisté dans state.db (table sessions)');
+    assert.equal(srow.title, 'fork-mcp');
+    assert.equal(srow.vibe_session_id, null);
+    const nEntries = Number(db.prepare('SELECT COUNT(*) AS c FROM entries WHERE session_id = ?').get(mcpId).c);
+    assert.ok(nEntries >= 1, 'entries du fork persistées dans state.db (table entries)');
+  } finally {
+    db.close();
+  }
+  assert.ok(!fs.existsSync(path.join(base, 'data', 'sessions.json')), 'aucun sessions.json (state.db = source unique)');
   // maxEntries invalide côté MCP → erreur propre
   const resBad = await mcpTools([{ id: 2, name: 'vcw_sessions_fork', arguments: { sessionId: 'bad!!' } }]);
   assert.match(resBad[2].result.content[0].text, /invalide/);
@@ -1876,7 +1884,8 @@ test('team §39 : message avec PJ + @mention → PJ écrite 0600 dans le workdir
 
 test('tools install : purge du cache descripteurs MCP « vibecodeweb-tools » (les nouveaux outils vcw_* seront découverts)', async () => {
   // faux cache de descripteurs vibe (clé = fingerprint config, TTL 24 h) : 1 entrée notre serveur + 1 leurre
-  const cacheDir = path.join(vibeHomeDir, 'logs', 'mcp-descriptors', 'unified', 'v2');
+  // emplacement réel du cache de vibe : <HOME>/.vibe/logs/mcp-descriptors (vibeHome() = parent de .vibe)
+  const cacheDir = path.join(vibeHomeDir, '.vibe', 'logs', 'mcp-descriptors', 'unified', 'v2');
   fs.mkdirSync(cacheDir, { recursive: true });
   const mine = path.join(cacheDir, 'aaaa.json');
   const other = path.join(cacheDir, 'bbbb.json');
