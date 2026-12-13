@@ -93,7 +93,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { sanitizedChildEnv } from './core/config.js';
-import { searchSessions, snippetAround, entryIndexText, foldText, entryText } from './core/search.js'; // P2.8 — recherche FTS5 (module pur, aucun import node:sqlite → aucun cycle avec le garde-fou boot) ; P2.res — entryIndexText/foldText pour le repli anti-fuite ; F15/B12 — entryText (gère text ET content) pour la réponse du sous-agent délégué
+import { searchSessions, snippetAround, snippetForQuery, entryIndexText, foldText, entryText } from './core/search.js'; // P2.8 — recherche FTS5 (module pur, aucun import node:sqlite → aucun cycle avec le garde-fou boot) ; P2.res — entryIndexText/foldText pour le repli anti-fuite ; F15/B12 — entryText (gère text ET content) pour la réponse du sous-agent délégué
 import { isBlockedIp, safeLookup } from './core/netguard.js'; // SSRF VULN-01 (définitions déplacées dans core/netguard.js)
 import { withLockSync } from './core/lock.js'; // M9 — verrou cross-process partagé avec l'API web
 import { readDoc, writeDoc, addEntry, patchEntry, removeEntry, maxCharsForKind, validateEntryContent, RE_KIND, MEMORY_KINDS } from './core/memory.js'; // v9 §48.1 + P4.1/P4.2/P4.3 — mémoire/persona des profils (entrées « § », plafonds, verrou, anti-injection) ; P4.5 : validateEntryContent à l'enfilage
@@ -673,28 +673,10 @@ function readTextSafe(file, max = MAX_TEXT) {
 // JAMAIS sur JSON.stringify(entry) brut (un secret dans un champ non indexé — detail, data,
 // meta… — n'était ni trouvé ni exposé en clair dans le snippet).
 export function fallbackSearchSessions(sessions, q, { limit = 20, before = 120, after = 240 } = {}) {
-  const query = String(q ?? '').trim().toLowerCase();
-  const list = Array.isArray(sessions) ? sessions : [];
-  const hits = [];
-  if (query.length < 2) return { q: query, totalSessions: list.length, hits };
-  for (const s of list) {
-    if (!s || typeof s !== 'object') continue;
-    for (const e of s.entries || []) {
-      const text = entryIndexText(e);
-      if (!text || foldText(text).indexOf(foldText(query)) < 0) continue;
-      hits.push({
-        sessionId: s.id,
-        title: s.title || null,
-        kind: s.kind || 'vibe',
-        profile: s.profile || null,
-        ts: e.ts || e.createdAt || null,
-        snippet: snippetAround(text, query, before, after),
-      });
-      if (hits.length >= limit) return { q: query, totalSessions: list.length, hits };
-    }
-    if (hits.length >= limit) break;
-  }
-  return { q: query, totalSessions: list.length, hits };
+  // même moteur que la voie en mémoire de searchSessions (phrase exacte, puis tous les mots,
+  // puis au moins un) ; forme des hits inchangée (pas de projectId)
+  const r = searchSessions(Array.isArray(sessions) ? sessions : [], q, { limit, before, after });
+  return { ...r, hits: r.hits.map(({ projectId: _p, ...h }) => h) };
 }
 
 // P2.res — dernières `maxEntries` entrées d'une session SANS charger tout le transcript :
@@ -705,6 +687,13 @@ export function selectLastEntryRows(tx, sessionId, maxEntries) {
   return tx.prepare(
     'SELECT seq, entry_id, run_id, role, type, text, ts, data FROM entries WHERE session_id = ? ORDER BY seq DESC LIMIT ?'
   ).all(String(sessionId), n).reverse();
+}
+
+// précise au modèle comment les résultats ont été trouvés (requête à plusieurs mots)
+function searchModeNote(mode) {
+  if (mode === 'all-words') return ' — expression exacte, puis messages contenant tous les mots';
+  if (mode === 'any-word') return ' — aucun message ne contient tous les mots : messages contenant au moins un mot, classés par pertinence';
+  return '';
 }
 
 async function nativeSessionsSearch(args) {
@@ -732,7 +721,7 @@ async function nativeSessionsSearch(args) {
       let snippet = h.snippet;
       if (h.seq != null) {
         const row = textStmt.get(h.sessionId, h.seq);
-        if (row && row.text != null) snippet = snippetAround(row.text, q);
+        if (row && row.text != null) snippet = snippetForQuery(row.text, q);
       }
       return { ...h, snippet };
     });
@@ -740,7 +729,7 @@ async function nativeSessionsSearch(args) {
       ? ` — accès restreint à votre source/room (${scopedCount}/${total} session(s) visibles, source « ${RUN_SOURCE_RAW} »)`
       : '';
     return {
-      text: `Recherche « ${q} » dans ${scopedCount} session(s)${scopeNote} : ${hits.length} occurrence(s)${hits.length >= 20 ? ' (tronqué à 20)' : ''}\n\n` +
+      text: `Recherche « ${q} » dans ${scopedCount} session(s)${scopeNote} : ${hits.length} occurrence(s)${hits.length >= 20 ? ' (tronqué à 20)' : ''}${searchModeNote(result.mode)}\n\n` +
         hits.map((h) => `[${h.sessionId}${h.title ? ' — ' + h.title : ''}${h.profile ? ' — profil ' + h.profile : ''}] ${h.ts || ''}\n${h.snippet}`).join('\n\n'),
     };
   }
@@ -752,12 +741,12 @@ async function nativeSessionsSearch(args) {
   const scoped = allowed ? sessions.filter((s) => s && allowed.has(String(s.id))) : sessions;
   // P2.res — repli en mémoire via fallbackSearchSessions : snippet depuis entryIndexText +
   // snippetAround, JAMAIS de JSON.stringify(entry) brut (anti-fuite, voir helper ci-dessous).
-  const { hits } = fallbackSearchSessions(scoped, q, { limit: 20 });
+  const { hits, mode } = fallbackSearchSessions(scoped, q, { limit: 20 });
   const scopeNote = allowed
     ? ` — accès restreint à votre source/room (${scoped.length}/${sessions.length} session(s) visibles, source « ${RUN_SOURCE_RAW} »)`
     : '';
   return {
-    text: `Recherche « ${q} » dans ${scoped.length} session(s)${scopeNote} : ${hits.length} occurrence(s)${hits.length >= 20 ? ' (tronqué à 20)' : ''}\n\n` +
+    text: `Recherche « ${q} » dans ${scoped.length} session(s)${scopeNote} : ${hits.length} occurrence(s)${hits.length >= 20 ? ' (tronqué à 20)' : ''}${searchModeNote(mode)}\n\n` +
       hits.map((h) => `[${h.sessionId}${h.title ? ' — ' + h.title : ''}${h.profile ? ' — profil ' + h.profile : ''}] ${h.ts || ''}\n${h.snippet}`).join('\n\n'),
   };
 }
@@ -2360,7 +2349,7 @@ function nativeMemorySearch(args) {
 const NATIVE_TOOLS = [
   {
     name: 'vcw_sessions_search',
-    description: 'Recherche plein texte dans l\'historique des conversations (P2.8/P2.9 : data/state.db, FTS5 bm25+snippet sur entries_fts, repli LIKE si < 3 caractères — si state.db est absent, repli lecture seule sur data/sessions.json). À utiliser pour retrouver une info discutée précédemment.',
+    description: 'Cherche dans l\'historique de tes conversations passées (insensible aux majuscules et aux accents). Plusieurs mots : d\'abord les messages qui contiennent l\'expression exacte, puis ceux qui contiennent tous les mots dans n\'importe quel ordre, et à défaut ceux qui en contiennent au moins un. Renvoie la session, sa date et un extrait ; lis la conversation avec vcw_sessions_read. À utiliser pour retrouver une info discutée précédemment.',
     inputSchema: { type: 'object', properties: { q: { type: 'string', description: 'texte à rechercher (>= 2 caractères)' } }, required: ['q'] },
     run: nativeSessionsSearch,
   },

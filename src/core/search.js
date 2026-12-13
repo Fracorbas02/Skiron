@@ -1,7 +1,8 @@
 // src/core/search.js — recherche plein texte dans les sessions (façon Hermes « sessions search »).
 // Façade unique searchSessions(source, q, opts), deux moteurs :
 // - source = handle db (openStateDb, a une méthode .prepare) → P2.8 : FTS5 sur entries_fts
-//   (trigram remove_diacritics) : MATCH en phrase exacte échappée, tri bm25(entries_fts) puis
+//   (trigram remove_diacritics) : phrase exacte, puis tous les mots, puis au moins un (chaque
+//   terme en phrase échappée), tri bm25(entries_fts) puis
 //   ts desc, snippet(entries_fts, 0, '…', '…', '…', 12) pour le highlight, jointure sessions
 //   pour les métadonnées, filtres optionnels profile/gateway/since (+ sessionIds pour le
 //   scoping S6 du pont MCP) ; repli LIKE %q% (échappé) si q < 3 car. (min d'un trigram).
@@ -22,6 +23,23 @@ export const FTS_MIN_Q = 3; // P2.8 — sous 3 car. aucun trigram n'est indexabl
 // (AND/OR/NOT/NEAR/*, préfixe *, colonne:, ^) n'est jamais interprété : recherche littérale.
 export function ftsPhrase(q) {
   return '"' + String(q ?? '').replace(/"/g, '""') + '"';
+}
+
+// Extrait autour de la requête : l'expression exacte si le texte la contient, sinon le premier
+// mot de la requête présent dans le texte (résultats « tous les mots » / « au moins un mot »).
+export function snippetForQuery(text, q, before = 120, after = 240) {
+  const f = foldText(text);
+  const fq = foldText(q);
+  if (f.includes(fq)) return snippetAround(text, q, before, after);
+  const w = queryWords(fq).find((x) => f.includes(x));
+  return snippetAround(text, w || q, before, after);
+}
+
+// Mots d'une requête à plusieurs termes (séparés par des espaces), dédoublonnés, au plus 12.
+// minLen : longueur minimale d'un mot (FTS_MIN_Q pour le trigram, sinon il n'est pas indexable).
+export function queryWords(q, minLen = 1) {
+  const words = String(q ?? '').trim().split(/\s+/).filter((w) => w.length >= minLen);
+  return [...new Set(words)].slice(0, 12);
 }
 
 // P2.8 — échappement LIKE (\, %, _) : la requête est passée en paramètre, jamais concaténée.
@@ -105,15 +123,21 @@ function searchSessionsDb(db, q, opts = {}) {
         gateway: r.gateway || null,
         source: r.source || null,
         ts: r.ts || null,
-        snippet: snippetAround(r.text, query),
+        snippet: snippetForQuery(r.text, query),
       });
     }
-    return { q: query, totalSessions, hits };
+    return { q: query, totalSessions, mode: 'like', hits };
   }
 
-  // FTS5 : MATCH en phrase exacte échappée (ftsPhrase), tri bm25(entries_fts) ASC (meilleur
-  // rang d'abord, bm25 est négatif) puis ts DESC, snippet(...) pour le highlight.
-  const rows = db.prepare(
+  // FTS5 en trois passes, chacune MATCH sur des phrases échappées (ftsPhrase : aucun opérateur
+  // FTS exposé), tri bm25(entries_fts) ASC (meilleur rang d'abord, bm25 est négatif) puis ts DESC,
+  // snippet(...) pour le highlight :
+  //   1. la requête entière en phrase exacte (résultats les plus précis, en tête) ;
+  //   2. requête à plusieurs mots : les messages contenant TOUS les mots (>= 3 car.), dans
+  //      n'importe quel ordre, complètent la liste jusqu'à `limit` (dédoublonnés) ;
+  //   3. rien trouvé : les messages contenant AU MOINS UN des mots, classés par pertinence.
+  // mode renvoyé : 'phrase' | 'all-words' | 'any-word' (| 'like' sous 3 car.).
+  const runFts = (match, n) => db.prepare(
     `SELECT e.session_id AS sessionId, e.seq AS seq, e.ts AS ts,
             bm25(entries_fts) AS rank,
             snippet(entries_fts, 0, '…', '…', '…', 12) AS snippet,
@@ -124,21 +148,41 @@ function searchSessionsDb(db, q, opts = {}) {
       WHERE entries_fts MATCH ?${whereSql}
       ORDER BY rank, e.ts DESC
       LIMIT ?`
-  ).all(ftsPhrase(query), ...params, lim);
-  for (const r of rows) {
-    hits.push({
-      sessionId: r.sessionId,
-      seq: r.seq,
-      title: r.title || null,
-      kind: r.kind || 'vibe',
-      profile: r.profile || null,
-      gateway: r.gateway || null,
-      source: r.source || null,
-      ts: r.ts || null,
-      snippet: String(r.snippet ?? ''),
-    });
+  ).all(match, ...params, n);
+  const seen = new Set();
+  const add = (rows) => {
+    for (const r of rows) {
+      if (hits.length >= lim) return;
+      const key = r.sessionId + '\u0000' + r.seq;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      hits.push({
+        sessionId: r.sessionId,
+        seq: r.seq,
+        title: r.title || null,
+        kind: r.kind || 'vibe',
+        profile: r.profile || null,
+        gateway: r.gateway || null,
+        source: r.source || null,
+        ts: r.ts || null,
+        snippet: String(r.snippet ?? ''),
+      });
+    }
+  };
+  let mode = 'phrase';
+  add(runFts(ftsPhrase(query), lim));
+  const words = queryWords(query, FTS_MIN_Q);
+  const multi = queryWords(query).length > 1 && words.length > 0;
+  if (multi && hits.length < lim) {
+    const before = hits.length;
+    add(runFts(words.map(ftsPhrase).join(' AND '), lim));
+    if (hits.length > before) mode = 'all-words';
   }
-  return { q: query, totalSessions, hits };
+  if (multi && hits.length === 0 && words.length > 1) {
+    add(runFts(words.map(ftsPhrase).join(' OR '), lim));
+    if (hits.length) mode = 'any-word';
+  }
+  return { q: query, totalSessions, mode, hits };
 }
 
 // P2.res — plafond de la façade legacy « store » (listSessions + getSession) quand aucun handle
@@ -152,27 +196,49 @@ function searchSessionsInMemory(sessions, q, { limit = SEARCH_MAX_HITS, before =
   const list = Array.isArray(sessions) ? sessions : [];
   const hits = [];
   if (query.length < SEARCH_MIN_Q) return { q: query, totalSessions: list.length, hits };
+  // P2.res — anti-fuite : le match et le snippet portent sur entryIndexText(e) (texte
+  // affichable indexé, tronqué), JAMAIS sur JSON.stringify(e) brut — un secret placé dans
+  // un champ non indexé (detail, data, meta…) n'est ni trouvé ni exposé en snippet.
+  const docs = [];
   for (const s of list) {
     if (!s || typeof s !== 'object') continue;
     for (const e of s.entries || []) {
-      // P2.res — anti-fuite : le match et le snippet portent sur entryIndexText(e) (texte
-      // affichable indexé, tronqué), JAMAIS sur JSON.stringify(e) brut — un secret placé dans
-      // un champ non indexé (detail, data, meta…) n'est ni trouvé ni exposé en snippet.
       const text = entryIndexText(e);
-      if (!text || foldText(text).indexOf(foldText(query)) < 0) continue;
-      hits.push({
-        sessionId: s.id,
-        title: s.title || null,
-        kind: s.kind || 'vibe',
-        profile: s.profile || null,
-        projectId: s.projectId || null,
-        ts: e.ts || e.createdAt || null,
-        snippet: snippetAround(text, query, before, after),
-      });
-      if (hits.length >= limit) return { q: query, totalSessions: list.length, hits };
+      if (text) docs.push({ s, e, text, folded: foldText(text) });
     }
   }
-  return { q: query, totalSessions: list.length, hits };
+  // mêmes passes que le moteur FTS : phrase exacte, puis tous les mots, puis au moins un
+  const fq = foldText(query);
+  // mots de moins de 3 car. ignorés pour l'élargissement (comme le moteur FTS, où ils ne sont
+  // pas indexables en trigram)
+  const words = queryWords(fq, FTS_MIN_Q);
+  const passes = [{ mode: 'phrase', test: (f) => f.includes(fq) }];
+  if (queryWords(fq).length > 1 && words.length > 0) {
+    passes.push({ mode: 'all-words', test: (f) => words.every((w) => f.includes(w)) });
+    if (words.length > 1) passes.push({ mode: 'any-word', test: (f) => words.some((w) => f.includes(w)), onlyIfEmpty: true });
+  }
+  const taken = new Set();
+  let mode = 'phrase';
+  for (const pass of passes) {
+    if (pass.onlyIfEmpty && hits.length) break;
+    for (const d of docs) {
+      if (hits.length >= limit) break;
+      if (taken.has(d) || !pass.test(d.folded)) continue;
+      taken.add(d);
+      if (pass.mode !== 'phrase') mode = pass.mode;
+      hits.push({
+        sessionId: d.s.id,
+        title: d.s.title || null,
+        kind: d.s.kind || 'vibe',
+        profile: d.s.profile || null,
+        projectId: d.s.projectId || null,
+        ts: d.e.ts || d.e.createdAt || null,
+        snippet: snippetForQuery(d.text, query, before, after),
+      });
+    }
+    if (hits.length >= limit) break;
+  }
+  return { q: query, totalSessions: list.length, mode, hits };
 }
 
 // Façade searchSessions(source, q, opts) — dispatch selon la source :
