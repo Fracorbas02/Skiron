@@ -42,8 +42,11 @@
 //   memoryPrefix    = bloc P4.4 construit depuis `memorySnapshot` ({ memory, user, at } — snapshot
 //                     GELÉ capturé une fois au premier run et stocké sur la session par les ponts
 //                     vibe.js / vibe-acp.js via readDoc) :
-//                     "[MEMORY]\n…\n[/MEMORY]" + "[USER]\n…\n[/USER]" (tronqué à
-//                     MEMORY_SNAPSHOT_MAX_CHARS), '' si aucune des deux mémoires n'est non vide.
+//                     "[MEMORY]\n…\n[/MEMORY]" + "[USER]\n…\n[/USER]" (plafonné à
+//                     MEMORY_SNAPSHOT_MAX_CHARS — F11 : troncature PROPRE, chaque bloc reste
+//                     correctement fermé [/TAG] même si le contenu dépasse le plafond : on coupe
+//                     le contenu INTERNE du bloc, jamais la balise fermante), '' si aucune des
+//                     deux mémoires n'est non vide.
 //                     → injecté dans le préfixe du prompt à CHAQUE run de la session (le snapshot
 //                       gelé est réutilisé, JAMAIS relu depuis le disque) : la mémoire écrite en
 //                       cours de session n'apparaît que dans la session suivante.
@@ -66,7 +69,9 @@ export const APPROVAL_POLICIES = ['ask', 'accept-edits', 'smart-approve', 'auto-
 // plafond du prefix SOUL injecté dans le prompt (§48.5 : tronqué à 8 000 car.)
 export const SOUL_MAX_CHARS = 8000;
 // P4.4 — plafond du bloc mémoire (snapshot gelé) injecté dans le prompt : MEMORY.md (plafond
-// 20 000 car. côté profil) + USER.md (8 000) + balises → tronqué à 32 000 car.
+// 20 000 car. côté profil) + USER.md (8 000) + balises → plafonné à 32 000 car.
+// F11 (relecteur verify-p4) : la troncature à ce plafond coupe le CONTENU INTERNE de chaque
+// bloc [MEMORY]/[USER] et préserve la balise fermante [/MEMORY]/[/USER] (voir resolveRunOptions).
 export const MEMORY_SNAPSHOT_MAX_CHARS = 32000;
 // glob d'outils autorisé dans platformToolsets (noms d'outils vibe : file_system.bash,
 // mcp__serveur__outil, fs_*…) — pas d'espace, pas de /, pas de contrôle, et PAS de crochets
@@ -262,7 +267,7 @@ export function resolveRunOptions(args = {}) {
 
   // P4.4 — memoryPrefix : bloc [MEMORY]/[USER] construit depuis le snapshot gelé
   // (memorySnapshot = { memory, user, at }, capturé UNE FOIS au premier run par les ponts
-  // vibe.js / vibe-acp.js via readDoc et stocké sur la session) ; tronqué à
+  // vibe.js / vibe-acp.js via readDoc et stocké sur la session) ; plafonné à
   // MEMORY_SNAPSHOT_MAX_CHARS. La mémoire écrite en cours de session n'apparaît que dans
   // la session suivante : le snapshot est réutilisé tel quel, JAMAIS relu depuis le disque.
   let memoryPrefix = '';
@@ -270,10 +275,24 @@ export function resolveRunOptions(args = {}) {
   if (snap) {
     const mem = typeof snap.memory === 'string' ? snap.memory : '';
     const usr = typeof snap.user === 'string' ? snap.user : '';
-    const parts = [];
-    if (mem.trim()) parts.push('[MEMORY]\n' + mem + '\n[/MEMORY]');
-    if (usr.trim()) parts.push('[USER]\n' + usr + '\n[/USER]');
-    if (parts.length) memoryPrefix = ('\n\n' + parts.join('\n\n') + '\n').slice(0, MEMORY_SNAPSHOT_MAX_CHARS);
+    const blocs = [];
+    if (mem.trim()) blocs.push(['MEMORY', mem]);
+    if (usr.trim()) blocs.push(['USER', usr]);
+    if (blocs.length) {
+      // F11 — troncature PROPRE à MEMORY_SNAPSHOT_MAX_CHARS : chaque bloc [TAG]…[/TAG] reste
+      // CORRECTEMENT FERMÉ même si le contenu dépasse le plafond global (on coupe le CONTENU
+      // INTERNE du bloc, jamais la balise fermante ; coupe au point de code via Array.from,
+      // jamais au milieu d'une paire UTF-16). Par construction le préfixe fait au plus
+      // MEMORY_SNAPSHOT_MAX_CHARS car. (perBloc = floor((plafond - overhead) / nbBlocs)).
+      const lead = '\n\n'.length;
+      const sep = '\n\n'.length;
+      const trail = '\n'.length;
+      const overhead = (tag) => `[${tag}]\n`.length + `\n[/${tag}]`.length;
+      const fixed = lead + trail + sep * (blocs.length - 1) + blocs.reduce((n, b) => n + overhead(b[0]), 0);
+      const perBloc = Math.max(0, Math.floor((MEMORY_SNAPSHOT_MAX_CHARS - fixed) / blocs.length));
+      const parts = blocs.map(([tag, content]) => `[${tag}]\n${Array.from(content).slice(0, perBloc).join('')}\n[/${tag}]`);
+      memoryPrefix = '\n\n' + parts.join('\n\n') + '\n';
+    }
   }
 
   // v9.2 — hint de profil : l'agent connaît sa clé de profil sans appeler vcw_profiles_list

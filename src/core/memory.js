@@ -30,8 +30,10 @@
 //                                par paragraphe, tronqué au plafond) ; false si absent/vide/déjà migré
 //   validateEntryContent(text) → true, ou lève { status:400, code:'bad_request' } (P4.3 anti-injection)
 //   withLockSync(lockFile, fn) → verrou cross-process (openSync 'wx', retry court, verrou périmé
-//                                mtime > 30 s repris, libération en finally) — utilisé par TOUTE
-//                                lecture-modification-écriture (serveur web ET pont MCP)
+//                                mtime > 30 s repris SI le détenteur est mort (pid ESRCH) — F1 :
+//                                jamais de vol d'un détenteur vivant ; libération conditionnelle
+//                                au contenu) — utilisé par TOUTE lecture-modification-écriture
+//                                (serveur web ET pont MCP)
 //   addEntry(ctx, profile, kind, text)            → { file, bytes, added, entries } (kind memory|user)
 //   patchEntry(ctx, profile, kind, {find, replace}) → { file, bytes, patched:true }
 //   removeEntry(ctx, profile, kind, {contains})    → { file, bytes, removed:1 }
@@ -63,7 +65,9 @@ const MAX_READ_CHARS = 1_000_000; // plafond de lecture (les écritures sont pla
 export const ENTRY_HEAD_RE = /^§/;
 export const DEFAULT_MEMORY_MAX_CHARS = 4_000; // VIBECODEWEB_MEMORY_MAX_CHARS (kind memory)
 export const DEFAULT_USER_MAX_CHARS = 2_000;   // VIBECODEWEB_USER_MAX_CHARS (kind user)
-// P4.2 — verrou périmé : mtime > 30 s → le lock est repris (process mort en le tenant)
+// P4.2 — verrou périmé : mtime > 30 s → le lock n'est repris QUE si son détenteur est mort
+// (F1, src/core/lock.js : pid écrit dans le lock, process.kill(pid, 0) → ESRCH = vol autorisé ;
+// vivant = attendre puis refuser ; contenu legacy illisible → unlink si stale seul)
 export const LOCK_STALE_MS = 30_000;
 
 // kind → chemin relatif du document dans le dossier du profil
@@ -310,9 +314,13 @@ const RE_SOUL_TAG = /\[\/?soul\]/i;
 // Faux en-têtes système : « system: » en début de ligne, « [SYSTEM] » n'importe où
 const RE_FAKE_SYSTEM_HEADER = /(^|\n)[ \t]*system[ \t]*:|\[system\]/i;
 // Secrets : clés API usuelles (sk-…, AIza…, ghp_/gho_/ghu_/ghs_/ghr_…, github_pat_…, xoxb-… Slack),
-// « Bearer <token> », blocs PEM « -----BEGIN … PRIVATE KEY----- »
+// « Bearer <token> », blocs PEM « -----BEGIN … PRIVATE KEY----- ».
+// F7 (relecteur verify-p4) — chaque préfixe est ANCRÉ sur une boundary : début de chaîne OU
+// caractère NON [A-Za-z0-9] juste avant le préfixe. Ainsi « disk-20260101 » ou
+// « task-abcdef12 » ne matchent plus « sk-… » (le caractère avant « sk- » y est alphanumérique),
+// tandis qu'un vrai secret en début de chaîne ou après un séparateur est toujours détecté.
 const RE_SECRET =
-  /(sk-[A-Za-z0-9][A-Za-z0-9_-]{7,}|AIza[A-Za-z0-9_-]{15,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{8,}|Bearer\s+[A-Za-z0-9._~+/=-]{8,}|-----BEGIN[ A-Z0-9]*PRIVATE KEY-----)/i;
+  /(?:^|[^A-Za-z0-9])(?:sk-[A-Za-z0-9][A-Za-z0-9_-]{7,}|AIza[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{8,}|Bearer\s+[A-Za-z0-9._~+/=-]{8,}|-----BEGIN[ A-Z0-9]*PRIVATE KEY-----)/i;
 
 /**
  * Contrôle anti-injection (P4.3) — appelé par TOUTE écriture (addEntry/patchEntry, writeDoc/PUT,
@@ -348,11 +356,30 @@ export function validateEntryContent(text) {
 /* ================= P4.1 — migration vers le format entrées ================= */
 
 /**
+ * F8 (relecteur verify-p4) — tronque un document sérialisé À LA FRONTIÈRE D'ENTRÉE : les entrées
+ * ENTIÈRES qui tiennent dans `max` sont conservées (le reste est ignoré), jamais au milieu
+ * d'une entrée ni d'un point de code (itère sur Array.from → jamais au milieu d'une paire
+ * UTF-16/surrogate). Si aucune entrée entière ne tient, on garde un préfixe du 1er bloc coupé
+ * proprement au niveau point de code.
+ */
+function truncateEntriesAtBoundary(entries, max) {
+  let out = '';
+  for (const e of entries) {
+    const piece = (out === '' ? '' : '\n') + entryText(e);
+    if (out.length + piece.length + 1 > max) break; // +1 = le '\n' final du document
+    out += piece;
+  }
+  if (out !== '') return `${out}\n`;
+  const first = entryText(entries[0]);
+  return Array.from(first).slice(0, Math.max(0, max)).join('');
+}
+
+/**
  * Migre un document existant vers le format entrées (P4.1) : sauvegarde de l'original en
  * <file>.pre-entries-<ts>, réécriture avec UNE entrée par paragraphe (séparés par une ligne vide),
- * tronquée au plafond maxChars (chaque entrée passant validateEntryContent). IDEMPOTENTE : si le
- * fichier contient déjà une ligne « § » en première ligne, ne fait rien (return false). Fichier
- * absent ou vide → false, rien écrit.
+ * tronquée au plafond maxChars (F8 : à la frontière d'entrée, jamais au milieu d'un point de code ;
+ * chaque entrée passant validateEntryContent). IDEMPOTENTE : si le fichier contient déjà une ligne
+ * « § » en première ligne, ne fait rien (return false). Fichier absent ou vide → false, rien écrit.
  * @returns {boolean} true si le fichier a été migré.
  * Lève { status:400 } si une entrée migrée est rejetée par le contrôle anti-injection (le fichier
  * original est alors conservé tel quel — validation AVANT sauvegarde/réécriture).
@@ -380,7 +407,7 @@ export function migrateDocToEntries(file, maxChars) {
   fs.writeFileSync(backup, text, { mode: 0o600 });
   try { fs.chmodSync(backup, 0o600); } catch { /* ignore */ }
   let out = serializeEntries(entries);
-  if (out.length > max) out = out.slice(0, max); // tronquée au plafond
+  if (out.length > max) out = truncateEntriesAtBoundary(entries, max); // F8 — tronqué à la frontière d'entrée, jamais mid-code-point
   writeFileAtomicSync(file, out);
   return true;
 }
@@ -513,9 +540,23 @@ export function patchEntry(ctx, profile, kind, opts) {
         throw duck(400, 'bad_request', `patch ambigu : ${total} correspondances de « ${find.slice(0, 60)} » dans ${rel} — affinez « find » pour n'en viser qu'une seule (0 ou 2+ → refus)`);
       }
       const e = entries[target];
-      const patched = e.head.includes(find) ? { ...e, head: e.head.replace(find, replace) } : { ...e, body: e.body.replace(find, replace) };
+      // F6 (relecteur verify-p4) — le replace se fait sur le TEXTE COMPLET de l'entrée
+      // (head+body) puis on re-parse : un « find » à cheval sur la frontière head/body est
+      // correctement remplacé (l'ancien code testait head.includes(find) puis body.includes(find)
+      // → aucun des deux ne matchait → {patched:true} sans rien écrire, no-op silencieux).
+      // Jamais de no-op silencieux : si rien n'est remplacé, ou si « replace » découperait
+      // l'entrée en plusieurs blocs « § », refus explicite 400 (rien écrit).
+      const before = entryText(e);
+      const replaced = before.replace(find, replace);
+      if (replaced === before) {
+        throw duck(400, 'bad_request', `patch : « ${find.slice(0, 60)} » non remplaçable dans l’entrée visée de ${rel} du profil « ${profile} » — rien écrit`);
+      }
+      const reparsed = parseEntries(replaced);
+      if (reparsed.length !== 1) {
+        throw duck(400, 'bad_request', `patch : « replace » découperait l’entrée en ${reparsed.length} blocs « § » — refusé, rien écrit`);
+      }
       const nextEntries = entries.slice();
-      nextEntries[target] = patched;
+      nextEntries[target] = reparsed[0];
       next = serializeEntries(nextEntries);
     } else {
       // document legacy : une seule entrée implicite = le document brut

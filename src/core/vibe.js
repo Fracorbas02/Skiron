@@ -87,31 +87,89 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
   // binaire l'expose (`vibe --help` contient --enabled-tools). Détection mise en cache au
   // 1er besoin ; si le flag est absent, les toolsets sont ignorés (warn) plutôt que de
   // casser le spawn avec un flag inconnu sur un vibe ancien.
-  let enabledToolsFlagP = null;
-  function enabledToolsFlagSupported() {
-    if (!enabledToolsFlagP) {
-      enabledToolsFlagP = new Promise((resolve) => {
+  // F9 (relecteur verify-p4) — même mécanisme pour --max-price/--max-tokens : texte du
+  // `vibe --help` mis en cache UNE FOIS (partagé), plus une sonde d'acceptation des options
+  // inconnues (option bidon + --version : un parser strict de binaire legacy répond
+  // « unknown option » + exit != 0 ; un binaire qui tolère les options inconnues répond 0,
+  // auquel cas passer --max-price est sans danger même s'il ne le connaît pas).
+  let helpTextP = null;
+  function vibeHelpText() {
+    if (!helpTextP) {
+      helpTextP = new Promise((resolve) => {
         let child;
         try {
           child = spawn(config.vibeBin, ['--help'], { env: sanitizedChildEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
         } catch {
-          resolve(false);
+          resolve('');
           return;
         }
         let out = '';
         const to = setTimeout(() => {
           try { child.kill('SIGKILL'); } catch {}
-          resolve(false);
+          resolve('');
         }, 8000);
         if (typeof to.unref === 'function') to.unref();
         child.stdout.on('data', (c) => { if (out.length < 256 * 1024) out += c.toString('utf8'); });
         child.stderr.on('data', () => {});
-        child.on('error', () => { clearTimeout(to); resolve(false); });
-        child.on('close', () => { clearTimeout(to); resolve(out.includes('--enabled-tools')); });
+        child.on('error', () => { clearTimeout(to); resolve(''); });
+        child.on('close', () => { clearTimeout(to); resolve(out); });
       });
     }
+    return helpTextP;
+  }
+
+  let enabledToolsFlagP = null;
+  function enabledToolsFlagSupported() {
+    if (!enabledToolsFlagP) enabledToolsFlagP = vibeHelpText().then((out) => out.includes('--enabled-tools'));
     return enabledToolsFlagP;
   }
+
+  // F9 — sonde : le binaire tolère-t-il les options inconnues ? (option bidon sans aucun
+  // sous-chaîne '-p' + --version ; exit 0 et pas de « unknown option » → tolérant).
+  // Mise en cache UNE FOIS par pont.
+  let unknownFlagToleratedP = null;
+  function unknownFlagTolerated() {
+    if (!unknownFlagToleratedP) {
+      unknownFlagToleratedP = new Promise((resolve) => {
+        let child;
+        try {
+          child = spawn(config.vibeBin, ['--vcwprobe9x', '--version'], { env: sanitizedChildEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+        } catch {
+          resolve(false);
+          return;
+        }
+        let err = '';
+        const to = setTimeout(() => {
+          try { child.kill('SIGKILL'); } catch {}
+          resolve(false);
+        }, 8000);
+        if (typeof to.unref === 'function') to.unref();
+        child.stdout.on('data', () => {});
+        child.stderr.on('data', (c) => { if (err.length < 64 * 1024) err += c.toString('utf8'); });
+        child.on('error', () => { clearTimeout(to); resolve(false); });
+        child.on('close', (code) => {
+          clearTimeout(to);
+          resolve(code === 0 && !/unknown|unrecognized|invalid|not recognized|not supported/i.test(err));
+        });
+      });
+    }
+    return unknownFlagToleratedP;
+  }
+
+  // F9 — le binaire accepte-t-il --max-price / --max-tokens ? Oui si `vibe --help` les liste,
+  // OU s'il tolère les options inconnues (passer le flag est alors sans danger). Détecté UNE
+  // FOIS (mis en cache), jamais à chaque run.
+  let budgetFlagsP = null;
+  function budgetFlagsSupported() {
+    if (!budgetFlagsP) {
+      budgetFlagsP = Promise.all([vibeHelpText(), unknownFlagTolerated()]).then(([help, tolerant]) => ({
+        maxPrice: help.includes('--max-price') || tolerant,
+        maxTokens: help.includes('--max-tokens') || tolerant,
+      }));
+    }
+    return budgetFlagsP;
+  }
+  let budgetWarned = false; // F9 — warn UNE FOIS si un budget demandé n'est pas supporté
 
   // Version mise en cache au démarrage
   function getVersion() {
@@ -154,7 +212,7 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
   //   --approval-policy (session > platformApprovals[source] > défaut), les toolsets par
   //   source (--enabled-tools <glob> répété, si le binaire l'expose) et le prefix SOUL injecté
   //   dans le -p du PREMIER run uniquement (même condition firstRun que les skills §16.1.3).
-  function buildArgs(session, text, runId, workdirReal, runOpts, toolsFlag, opts = {}) {
+  function buildArgs(session, text, runId, workdirReal, runOpts, flags, opts = {}) {
     const firstRun = !session.vibeSessionId;
     let prompt = text;
     // §48.5 — injection du SOUL au premier message du run (session neuve) uniquement
@@ -181,14 +239,17 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
       '--approval-policy', runOpts.approvalPolicy, // §48.5 — policy résolue (session > source > config.defaultApproval)
     ];
     // P4.6 — budget EXPLICITE du run (ex. curator de revue mémoire, opts.maxPrice/maxTokens) :
-    // --max-price / --max-tokens passés au binaire UNIQUEMENT quand fournis et valides en opts —
+    // --max-price / --max-tokens passés au binaire UNIQUEMENT quand fournis et valides en opts
+    // ET acceptés par le binaire (F9 : détection unique via vibe --help / sonde, mise en cache ;
+    // un binaire legacy qui répondrait « unknown option » ne reçoit JAMAIS ces flags) —
     // AUCUN budget par défaut pour les autres runs (comportement inchangé)
+    const budget = flags.budget || {};
     const optMaxPrice = Number(opts.maxPrice);
-    if (opts.maxPrice !== undefined && opts.maxPrice !== null && Number.isFinite(optMaxPrice) && optMaxPrice >= 0) {
+    if (budget.maxPrice && opts.maxPrice !== undefined && opts.maxPrice !== null && Number.isFinite(optMaxPrice) && optMaxPrice >= 0) {
       args.push('--max-price', String(optMaxPrice));
     }
     const optMaxTokens = Number(opts.maxTokens);
-    if (opts.maxTokens !== undefined && opts.maxTokens !== null && Number.isFinite(optMaxTokens) && optMaxTokens > 0) {
+    if (budget.maxTokens && opts.maxTokens !== undefined && opts.maxTokens !== null && Number.isFinite(optMaxTokens) && optMaxTokens > 0) {
       args.push('--max-tokens', String(Math.trunc(optMaxTokens)));
     }
     // /!\t--model n'est accepté par vibe que pour une NOUVELLE session
@@ -197,7 +258,7 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
     if (session.agent) args.push('--agent', session.agent);
     if (session.vibeSessionId) args.push('--resume', session.vibeSessionId);
     // §48.5 — toolsets par source : --enabled-tools <glob> (répété) si `vibe --help` l'expose
-    if (toolsFlag) for (const g of runOpts.toolGlobs) args.push('--enabled-tools', g);
+    if (flags.toolsFlag) for (const g of runOpts.toolGlobs) args.push('--enabled-tools', g);
     args.push('--output-dir', path.join(config.runsDir, runId));
     return args;
   }
@@ -254,7 +315,19 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
     if (runOpts.toolGlobs.length > 0 && !toolsFlag) {
       logger.warn('vibe sans --enabled-tools (vibe --help) : toolsets ignorés pour la source', runOpts.source);
     }
-    const args = buildArgs(session, text, runId, workdirReal, runOpts, toolsFlag, opts);
+    // F9 — budget du run : --max-price/--max-tokens passés seulement si le binaire les accepte
+    // (détection unique mise en cache : vibe --help les liste, ou options inconnues tolérées) ;
+    // sinon warn UNE FOIS et lancement SANS les flags (jamais de spawn en « unknown option »)
+    const wantsPrice = opts.maxPrice !== undefined && opts.maxPrice !== null && Number.isFinite(Number(opts.maxPrice)) && Number(opts.maxPrice) >= 0;
+    const wantsTokens = opts.maxTokens !== undefined && opts.maxTokens !== null && Number.isFinite(Number(opts.maxTokens)) && Number(opts.maxTokens) > 0;
+    const budget = (wantsPrice || wantsTokens) ? await budgetFlagsSupported() : { maxPrice: false, maxTokens: false };
+    if ((wantsPrice && !budget.maxPrice) || (wantsTokens && !budget.maxTokens)) {
+      if (!budgetWarned) {
+        budgetWarned = true;
+        logger.warn('vibe n’accepte pas --max-price/--max-tokens (vibe --help) : budget du run ignoré, lancement sans ces flags');
+      }
+    }
+    const args = buildArgs(session, text, runId, workdirReal, runOpts, { toolsFlag, budget }, opts);
     logger.info('spawn', config.vibeBin, JSON.stringify(elideArgs(args)));
 
     let child;
