@@ -36,24 +36,24 @@
 
 ## 0. Topologie de référence
 
+```mermaid
+flowchart LR
+    N["Navigateur"]
+    subgraph VPS
+        P["Caddy ou nginx<br/>reverse proxy TLS"] --> S["server.js 127.0.0.1:8787<br/>token · audit · sandbox systemd"]
+        S -->|"spawn, args en tableau"| V["vibe CLI<br/>exécute des outils sur le VPS"]
+        S --> D[("/var/lib/vibecodeweb<br/>state.db · audit.log · runs/")]
+        V --> C[("~/.vibe<br/>config, MCP, agents")]
+    end
+    N <-->|"HTTPS :443 + SSE"| P
+    S -->|"egress HTTPS :443<br/>Bearer MISTRAL_API_KEY"| A["api.mistral.ai<br/>agents managés"]
 ```
-Internet ── :443 (TLS) ──▶ VPS ┌──────────────────┐   ┌────────────────────────────┐
-                                │ Caddy ou nginx   │──▶│ server.js  127.0.0.1:8787  │──┬─ spawn (args tableau) ─▶ vibe CLI
-  navigateur ◀── SSE ──────────│ (reverse proxy)  │   │ token UI + audit + sandbox │  │                          (agents locaux, exécute
-                                └──────────────────┘   └────────────────────────────┘  │                          des outils sur le VPS)
-                                                                                       │ egress HTTPS :443 sortant
-                                                                                       ▼  Bearer MISTRAL_API_KEY
-                                                                        data/ = /var/lib/vibecodeweb   api.mistral.ai (Studio API) :
-                                                                        sessions.json, teams.json,      /v1/agents, /v1/agents/completions,
-                                                                        tools.json (v4, 0600),          /v1/connectors  ← la clé ne quitte
-                                                                        audit.log, runs/<runId>/        JAMAIS le serveur
-                                                                        ~/.vibe (config, MCP, agents)
 
-Pare-feu (ufw) : 22/tcp (SSH) + 443/tcp (HTTPS) ouverts — RIEN d'autre. 8787 : jamais.
-Le VPS a aussi besoin d'un **egress 443 sortant** vers api.mistral.ai (agents managés, v3) :
-vérifiez que votre hébergeur ne bloque pas la sortie 443.
-Alternative : aucun port applicatif exposé → tunnel SSH ou VPN (§7).
-```
+- **Pare-feu (ufw)** : 22/tcp (SSH) et 443/tcp (HTTPS) ouverts, **rien d'autre**. Le port 8787 ne
+  s'ouvre **jamais**.
+- **Egress 443 sortant** vers api.mistral.ai requis pour les agents managés (v3) : vérifiez que
+  votre hébergeur ne bloque pas la sortie 443. La clé Mistral ne quitte **jamais** le serveur.
+- **Alternative** : aucun port applicatif exposé, accès par tunnel SSH ou VPN (§7).
 
 > **v4 — pont MCP des outils personnalisés** : la config vibe de l'utilisateur de service
 > (`~vibecodeweb/.vibe/config.toml`, section `[[mcp_servers]]`) enregistre un serveur MCP stdio

@@ -19,14 +19,11 @@ Projet racine : `/home/fracorbas/Documents/GIT/perso/Skiron/`
 
 ## 2. Architecture
 
-```
-Navigateur ──HTTP/SSE──> server.js (node:http, 127.0.0.1:8787 par défaut)
-                             │ spawn (args tableau, jamais de shell string)
-                             ▼
-                       `vibe -p ... --output streaming [--resume SID] --workdir DIR ...`
-                             │ stdout NDJSON (1 entrée JSON par ligne)
-                             ▼
-                       store JSON (data/) + broadcast SSE vers les clients connectés
+```mermaid
+flowchart TD
+    B["Navigateur"] <-->|"HTTP / SSE"| S["server.js<br/>node:http, 127.0.0.1:8787 par défaut"]
+    S -->|"spawn (args en tableau, jamais de shell string)"| V["vibe -p … --output streaming<br/>[--resume SID] --workdir DIR …"]
+    V -->|"stdout NDJSON (1 entrée JSON par ligne)"| R["store (data/) + broadcast SSE<br/>vers les clients connectés"]
 ```
 
 Le pont vers Vibe est prouvé : `vibe -p "..." --output streaming --max-turns N --workdir D`
