@@ -226,6 +226,10 @@
                 <textarea id="room-task" rows="4" maxlength="20000" placeholder="Ce texte est injecté à chaque tour à tous les membres de la salle…"></textarea>
                 <label for="room-project">Lier à un projet (optionnel)</label>
                 <select id="room-project"></select>
+                <label for="room-max-rounds">Tours de parole</label>
+                <input type="number" id="room-max-rounds" min="1" max="20" step="1" value="6" title="Nombre maximal de tours de parole au total (1…20)">
+                <label for="room-member-max-turns">Étapes par tour</label>
+                <input type="number" id="room-member-max-turns" min="1" max="100" step="1" value="25" title="Nombre maximal d'étapes par membre et par tour (1…100)">
                 <label>Membres</label>
                 <div id="room-members" class="member-picker"></div>
               </div>
@@ -331,6 +335,17 @@
               <p id="team-view-task" class="dim"></p>
               <p id="team-view-deliverable" class="dim"></p>
             </div>
+            <!-- réglages de la salle : enregistrés par PATCH /api/teams/:id au « change » -->
+            <div class="team-head-settings">
+              <div class="team-setting">
+                <label for="team-max-rounds">Tours de parole</label>
+                <input type="number" id="team-max-rounds" min="1" max="20" step="1" inputmode="numeric" title="Nombre maximal de tours de parole au total (1…20) — s'applique au prochain tour">
+              </div>
+              <div class="team-setting">
+                <label for="team-member-max-turns">Étapes par tour</label>
+                <input type="number" id="team-member-max-turns" min="1" max="100" step="1" inputmode="numeric" title="Nombre maximal d'étapes par membre et par tour (1…100) — s'applique au prochain tour">
+              </div>
+            </div>
             <span id="team-status" class="badge st-idle">idle</span>
             <div class="btn-row">
               <button type="button" id="team-detail-toggle" aria-pressed="false" title="Afficher aussi la pensée et les outils dans le transcript (par défaut : uniquement la réponse + la dernière action)">Détails</button>
@@ -348,7 +363,7 @@
             <div class="composer-pill">
               <button type="button" id="team-attach-btn" class="attach-btn" title="Joindre un fichier texte (≤ 400 Ko) — écrit dans le workdir de la salle" aria-label="Joindre un fichier à la salle">+</button>
               <input type="file" id="team-attach-file" multiple hidden accept="text/*,.md,.txt,.json,.js,.ts,.py,.css,.html,.csv,.log,.yml,.yaml,.toml">
-              <textarea id="team-composer-input" rows="1" placeholder="Intervenir dans la conversation de l'équipe… (@ pour mentionner, Entrée : envoyer)" aria-label="Message à l'équipe"></textarea>
+              <textarea id="team-composer-input" rows="1" placeholder="Intervenir dans la conversation de l'équipe… (@nom dans votre message donne la parole à ce membre · Entrée : envoyer)" aria-label="Message à l'équipe"></textarea>
               <button type="submit" class="send-btn" title="Envoyer à l'équipe" aria-label="Envoyer">↑</button>
             </div>
             <div id="team-mention-pop" class="mention-pop" role="listbox" aria-label="Mentionner un membre" hidden></div>

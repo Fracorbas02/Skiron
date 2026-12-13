@@ -194,6 +194,7 @@ const state = {
   typingEl: null,
   currentAgent: null,
   currentTeamId: null,
+  currentTeam: null,     // équipe courante complète (GET /api/teams/:id) — réglages de l'en-tête + autocomplétion @membre
   teamEs: null,
   teamKeys: new Set(),   // dédup des team-entry SSE
   lastTeamMember: null,  // memberIndex du dernier orateur rendu (séparateur de tour)
@@ -1079,6 +1080,9 @@ async function onRoomSubmit(ev) {
   if (!task) task = 'Discussion libre entre les membres de cette salle — aucune tâche imposée, échangez sur ce que vous voulez.';
   // projectId envoyé UNIQUEMENT si un projet est explicitement choisi (défaut : hors projet)
   const projectId = (byId('room-project').value || '').trim();
+  // réglages de la salle envoyés à la création (défauts : 6 tours, 25 étapes par tour)
+  const maxRounds = Number(byId('room-max-rounds').value);
+  const memberMaxTurns = Number(byId('room-member-max-turns').value);
   try {
     const data = await api('/api/teams', {
       method: 'POST',
@@ -1086,7 +1090,8 @@ async function onRoomSubmit(ev) {
         name,
         task,
         members: agents.map((agent) => ({ kind: 'vibe', agent })),
-        maxRounds: 6,
+        maxRounds: Number.isInteger(maxRounds) ? maxRounds : 6,
+        memberMaxTurns: Number.isInteger(memberMaxTurns) ? memberMaxTurns : 25,
         ...(projectId ? { projectId } : {}),
       },
     });
@@ -3241,6 +3246,7 @@ async function openTeam(id) {
   byId('team-view-task').textContent = t.task || '';
   byId('team-view-deliverable').textContent = t.deliverable ? 'Livrable attendu : ' + t.deliverable : '';
   setTeamStatusBadge(t.status || 'idle');
+  fillTeamSettings(t); // valeurs courantes des réglages (maxRounds, memberMaxTurns)
   const mv = byId('team-members-view');
   mv.replaceChildren();
   (t.members || []).forEach((m, i) => {
@@ -3252,18 +3258,91 @@ async function openTeam(id) {
     mv.appendChild(b);
   });
   clearTeamWorking(); // reset de l'indicateur « écrit… » et des badges working à l'ouverture
+  state.teamSticky = true;
+  rerenderTeamTranscript();
+  scrollTeam(true);
+  updateTeamRunButtons(t.status);
+  renderProjectSidebar();
+  openTeamStream(id);
+}
+
+/* ---------- réglages de la salle (en-tête #team-view) ----------
+ * « Tours de parole » (maxRounds, entier 1..20) et « Étapes par tour » (memberMaxTurns, entier
+ * 1..100, défaut affiché 25) : enregistrés par PATCH /api/teams/:id (contrat §2.7) au « change »
+ * de l'input. Modifiables pendant un run : la nouvelle valeur s'applique au prochain tour. */
+const TEAM_SETTINGS_DEFAULT = { maxRounds: 6, memberMaxTurns: 25 };
+
+// Remplit les deux inputs de l'en-tête depuis la team (défauts si champ absent côté team)
+function fillTeamSettings(t) {
+  const rounds = byId('team-max-rounds');
+  const turns = byId('team-member-max-turns');
+  if (rounds) rounds.value = Number.isInteger(t && t.maxRounds) ? t.maxRounds : TEAM_SETTINGS_DEFAULT.maxRounds;
+  if (turns) turns.value = Number.isInteger(t && t.memberMaxTurns) ? t.memberMaxTurns : TEAM_SETTINGS_DEFAULT.memberMaxTurns;
+}
+
+// change sur #team-max-rounds / #team-member-max-turns → PATCH /api/teams/:id { maxRounds?|memberMaxTurns? }
+async function onTeamSettingChange(ev) {
+  const input = ev && ev.target;
+  const id = state.currentTeamId;
+  if (!id || !input || !input.id) return;
+  const value = Number(input.value);
+  const body = {};
+  if (input.id === 'team-max-rounds') body.maxRounds = value;
+  else if (input.id === 'team-member-max-turns') body.memberMaxTurns = value;
+  else return;
+  if (!Number.isInteger(value)) { // champ vide ou non numérique : on restaure la valeur courante
+    banner('Valeur invalide : un nombre entier est attendu.', true);
+    fillTeamSettings(state.currentTeam || {});
+    return;
+  }
+  try {
+    const data = await api('/api/teams/' + encodeURIComponent(id), { method: 'PATCH', body });
+    const t = (data && data.team) || null;
+    if (t) {
+      state.currentTeam = t;
+      fillTeamSettings(t); // recadre l'affichage sur la valeur acceptée par le serveur
+      banner('Réglage enregistré — s’applique au prochain tour.', false);
+    }
+  } catch (e) {
+    if (e.status === 401) return; // géré par api() (écran de login)
+    banner(e.message, true); // ex. 400 bad_request (hors bornes 1..20 / 1..100) ou 404
+    fillTeamSettings(state.currentTeam || {}); // restaure la valeur courante de la team
+  }
+}
+
+/* Re-rendu complet du transcript de la salle courante (ouverture de la salle, bascule
+ * « Détails ») : les entrées sont rejouées depuis state.currentTeam.transcript. */
+function rerenderTeamTranscript() {
   const tr = byId('team-transcript');
+  if (!tr) return;
   tr.replaceChildren();
   state.teamKeys = new Set();
   state.lastTeamMember = null;
   teamThoughtEls.clear(); // lignes de pensée live des membres (team-member-entry)
   teamMsgEls.clear();     // messages assistant partiels cumulés par id (team-member-entry)
+  const t = state.currentTeam || {};
   for (const te of t.transcript || []) renderTeamEntry(te);
-  state.teamSticky = true;
-  scrollTeam(true);
-  updateTeamRunButtons(t.status);
-  renderProjectSidebar();
-  openTeamStream(id);
+  scrollTeam();
+}
+
+// Bascule « Détails » : re-rendu du transcript pour appliquer le mode aux entrées passées
+// (notamment le champ « partial » des tours interrompus, visible uniquement en mode Détails)
+async function onTeamDetailToggle() {
+  state.teamDetail = !state.teamDetail;
+  const b = byId('team-detail-toggle');
+  if (b) {
+    b.setAttribute('aria-pressed', String(state.teamDetail));
+    b.classList.toggle('active', state.teamDetail);
+  }
+  const id = state.currentTeamId;
+  if (id) {
+    try {
+      const data = await api('/api/teams/' + encodeURIComponent(id));
+      const t = (data && data.team) || null;
+      if (t) state.currentTeam = t;
+    } catch { /* 401 géré par api() */ }
+  }
+  rerenderTeamTranscript();
 }
 
 function updateTeamRunButtons(status) {
@@ -3278,6 +3357,7 @@ async function refreshTeamQuiet() {
   try {
     const data = await api('/api/teams/' + encodeURIComponent(id));
     const t = (data && data.team) || {};
+    state.currentTeam = t; // source du re-rendu du transcript (bascule « Détails »)
     setTeamStatusBadge(t.status || 'idle');
     updateTeamRunButtons(t.status);
     for (const te of t.transcript || []) renderTeamEntry(te);
@@ -3302,15 +3382,24 @@ function renderTeamEntry(te) {
   const isYou = te.memberIndex === -1;
   const idx = isYou ? 0 : (te.memberIndex | 0) % 8;
   const wrap = el('div', isYou ? 'team-msg you' : 'team-msg m' + idx);
+  // tour interrompu → style atténué + libellé ; entrée en erreur → style d'erreur
+  if (te.interrupted) wrap.classList.add('interrupted');
+  if (te.error) wrap.classList.add('error');
   const head = el('div', 'msg-head');
   if (!isYou) head.appendChild(teamAvatar(wrap, idx, te.label));
   head.appendChild(el('span', 'role', te.label || ('Membre ' + (te.memberIndex + 1))));
+  if (te.interrupted) head.appendChild(el('span', 'entry-flag', 'interrompu'));
   if (te.ts) head.appendChild(el('span', 'msg-time', fmtTime(te.ts)));
   wrap.appendChild(head);
   const body = el('div', 'msg-body');
   renderMarkdown(body, te.text || '');
   wrap.appendChild(body);
-  // mentions de l'entrée : « → @joe » (comme « neo asked joe » chez Hermes)
+  // narration d'un tour interrompu (« partial ») : visible seulement en mode « Détails »
+  if (te.interrupted && te.partial && state.teamDetail) {
+    wrap.appendChild(el('div', 'team-partial', String(te.partial)));
+  }
+  // mentions de l'entrée : « → @joe » (comme « neo asked joe » chez Hermes) — côté backend,
+  // `mentions` vaut désormais `handoff` pour les entrées d'agent : le rendu est inchangé
   if (Array.isArray(te.mentions) && te.mentions.length) {
     wrap.appendChild(el('div', 'team-mention-line', '→ ' + te.mentions.map((m) => '@' + m).join(' ')));
   }
@@ -7431,12 +7520,10 @@ function wireEvents() {
     state.teamSticky = isChatAtBottom(byId('team-transcript'));
   });
   byId('team-back').addEventListener('click', () => { state.currentTeamId = null; closeTeamStream(); showTeamListView(); renderProjectSidebar(); });
-  byId('team-detail-toggle').addEventListener('click', () => {
-    state.teamDetail = !state.teamDetail;
-    const b = byId('team-detail-toggle');
-    b.setAttribute('aria-pressed', String(state.teamDetail));
-    b.classList.toggle('active', state.teamDetail);
-  });
+  byId('team-detail-toggle').addEventListener('click', onTeamDetailToggle);
+  // réglages de la salle (en-tête) : enregistrés par PATCH /api/teams/:id au « change »
+  byId('team-max-rounds').addEventListener('change', onTeamSettingChange);
+  byId('team-member-max-turns').addEventListener('change', onTeamSettingChange);
   byId('team-run-btn').addEventListener('click', onTeamRun);
   byId('team-stop-btn').addEventListener('click', onTeamStop);
   byId('team-delete-btn').addEventListener('click', () => { if (state.currentTeamId) deleteTeam(state.currentTeamId); });
