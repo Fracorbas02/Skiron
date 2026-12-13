@@ -25,6 +25,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+// P5.2 — v5 : migration des données de data/cron-executions.json → table cron_executions ;
+// sanitizeExecutions est le même assainissement défensif que celui de l'ancien store JSON
+// (src/core/cron.js est pur, aucun import de db.js → pas de cycle).
+import { sanitizeExecutions } from './cron.js';
 
 export const STATE_DB_FILE = 'state.db';
 export const DB_BUSY_TIMEOUT_MS = 5000;
@@ -91,10 +95,13 @@ export function assertFts5Available() {
   }
 }
 
-/* ==================== Migrations (P2.3 — schéma v1) ==================== */
+/* ==================== Migrations (P2.3 — schéma v1, … v5 P5.2) ==================== */
 
 // Tableau de fonctions, une par version : MIGRATIONS[i] fait passer user_version de i à i+1.
-// Chaque migration s'exécute dans UNE transaction (voir migrate()).
+// Chaque migration s'exécute dans UNE transaction (voir migrate()) et reçoit (db, opts) —
+// opts.dataDir (posé par openStateDb) sert à la v5 (P5.2 : import de cron-executions.json).
+// Une migration peut retourner { legacyFile, corrupt? } : migrate() renomme le fichier legacy
+// en .migrated-<ts>/.corrupt-<ts> APRÈS le COMMIT (même pattern que sessions.json.migrated, P2.7).
 export const MIGRATIONS = [
   // v1 — sessions + entries + entries_fts (FTS5 trigram, contenu externe) + meta.
   function v1(db) {
@@ -254,7 +261,94 @@ export const MIGRATIONS = [
       );
     `);
   },
+
+  // v5 — P5.2 (audit §5 ligne 332) : table cron_executions — l'historique des exécutions cron
+  // passe de data/cron-executions.json (ring buffer 500) à state.db, source unique :
+  //   id TEXT PRIMARY KEY = runId de l'exécution ;
+  //   job_id, session_id ;
+  //   status TEXT NULL — NULL tant que l'exécution n'est pas finalisée (le feature cron pose
+  //     'done'|'error'|'stopped' à la finalisation, ou 'interrupted' au boot quand le process
+  //     claimed_by n'existe plus) ;
+  //   result_summary TEXT NULL — petit JSON de flags (ex. {"manual":true}), JAMAIS de contenu
+  //     de message ;
+  //   error TEXT NULL, started_at TEXT, ended_at TEXT, duration_ms INTEGER ;
+  //   claimed_by TEXT NULL — "pid:bootISO" du process qui a posé l'insert (P5.2) ;
+  //   INDEX job_id.
+  // Migration des données (dans la transaction) : data/cron-executions.json s'il existe est lu,
+  // assaini (sanitizeExecutions, mêmes règles que l'ancien store JSON) et inséré ici — status
+  // final tel quel, entrées sans status → NULL, claimed_by inconnu → NULL. Le fichier est
+  // renommé en cron-executions.json.migrated-<ts> (ou .corrupt-<ts> si JSON illisible) APRÈS le
+  // COMMIT par migrate() — même pattern que sessions.json.migrated-<ts> (P2.7 : JAMAIS
+  // supprimé, retour arrière possible ; si la tx échoue → ROLLBACK, le fichier reste en place
+  // et la migration est rejouée au boot suivant).
+  function v5(db, opts = {}) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS cron_executions (
+        id TEXT PRIMARY KEY,
+        job_id TEXT,
+        session_id TEXT,
+        status TEXT,
+        result_summary TEXT,
+        error TEXT,
+        started_at TEXT,
+        ended_at TEXT,
+        duration_ms INTEGER,
+        claimed_by TEXT
+      );
+      CREATE INDEX IF NOT EXISTS cron_executions_job_id ON cron_executions(job_id);
+    `);
+    const dataDir = opts && typeof opts.dataDir === 'string' ? opts.dataDir : null;
+    if (!dataDir) return null; // migrate(db) hors openStateDb (tests) : schéma seul, pas de fichier
+    const file = path.join(dataDir, 'cron-executions.json');
+    let exists = false;
+    try { exists = fs.existsSync(file); } catch { exists = false; }
+    if (!exists) return null;
+    let raw = null;
+    try { raw = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { raw = null; }
+    if (raw === null) {
+      // JSON corrompu → renommé en .corrupt-<ts> après COMMIT (même traitement que
+      // preserveCorruptJson de core/store.js, P2.7) ; aucune importation
+      return { legacyFile: file, corrupt: true, migratedRows: 0 };
+    }
+    const list = sanitizeExecutions(raw); // entrées invalides ignorées (jamais de crash au boot)
+    if (list.length) {
+      const ins = db.prepare(
+        `INSERT OR REPLACE INTO cron_executions
+           (id, job_id, session_id, status, result_summary, error, started_at, ended_at, duration_ms, claimed_by)
+         VALUES (?,?,?,?,?,?,?,?,?,?)`
+      );
+      for (const e of list) {
+        ins.run(
+          String(e.runId || e.id), // id = runId (PK)
+          e.jobId != null ? String(e.jobId) : null,
+          e.sessionId != null ? String(e.sessionId) : null,
+          e.status != null ? String(e.status) : null, // sans status → NULL (→ « interrupted » au boot si claim mort)
+          e.manual ? JSON.stringify({ manual: true }) : null, // result_summary : flags, jamais de contenu
+          e.error != null ? String(e.error).slice(0, 300) : null,
+          e.startedAt != null ? String(e.startedAt) : null,
+          e.endedAt != null ? String(e.endedAt) : null,
+          Number.isInteger(e.durationMs) ? e.durationMs : null,
+          null, // claimed_by inconnu pour une entrée migrée (process d'avant la v5) → NULL
+        );
+      }
+    }
+    return { legacyFile: file, corrupt: false, migratedRows: list.length };
+  },
 ];
+
+// P5.2 — renomme un fichier JSON legacy APRÈS le COMMIT de la migration qui l'a importé
+// (jamais supprimé — retour arrière) : <file>.migrated-<ts> (import OK) ou <file>.corrupt-<ts>
+// (JSON illisible). En cas d'échec du renommage, le fichier reste en place (la migration est
+// idempotente : INSERT OR REPLACE sur la PK, et au boot suivant la table est déjà à jour).
+function renameLegacyJsonAfterCommit(file, kind) {
+  const bak = `${file}.${kind}-${Date.now()}`;
+  try {
+    fs.renameSync(file, bak);
+    try { fs.chmodSync(bak, 0o600); } catch { /* best-effort */ }
+  } catch (e) {
+    console.error(`[db] renommage de ${path.basename(file)} en ${path.basename(bak)} impossible (${e && e.code ? e.code : e.message}) — import effectué, fichier laissé en place`);
+  }
+}
 
 // Applique les migrations manquantes sur une DatabaseSync nue (exporté pour les tests).
 // Retourne la version atteinte. Idempotent.
@@ -317,9 +411,16 @@ export function migrate(db, opts = {}) {
         db.exec('COMMIT'); // migré entre-temps par un autre process
         return v2;
       }
-      MIGRATIONS[v2](db);
+      // P5.2 — opts transmis à la migration (v5 a besoin de opts.dataDir pour lire
+      // data/cron-executions.json) ; la migration peut retourner { legacyFile, corrupt }
+      // → le renommage du fichier legacy a lieu APRÈS le COMMIT (jamais avant : si la tx
+      // échoue → ROLLBACK, le fichier doit rester en place pour être rejoué au boot suivant)
+      const migRes = MIGRATIONS[v2](db, opts);
       db.prepare(`PRAGMA user_version = ${v2 + 1}`).run(); // transactionnel
       db.exec('COMMIT');
+      if (migRes && migRes.legacyFile) {
+        renameLegacyJsonAfterCommit(migRes.legacyFile, migRes.corrupt ? 'corrupt' : 'migrated');
+      }
     } catch (err) {
       try { db.exec('ROLLBACK'); } catch { /* base déjà cohérente, on propage */ }
       throw err;
@@ -381,8 +482,11 @@ export function openStateDb(dataDir, opts = {}) {
     if (fs.existsSync(f)) hardenFilePerms(f, 0o600, STATE_DB_FILE + suffix);
   }
 
-  // P5.1 — le hook onBeforeMigrate n'est transmis à migrate() que si la base pré-existait
-  migrate(db, preExisted ? opts : { ...opts, onBeforeMigrate: undefined });
+  // P5.1 — le hook onBeforeMigrate n'est transmis à migrate() que si la base pré-existait.
+  // P5.2 — dataDir est TOUJOURS transmis à migrate() : la migration v5 importe
+  // data/cron-executions.json dans la table cron_executions (même sur une base neuve : no-op
+  // s'il n'y a pas de fichier).
+  migrate(db, { ...(preExisted ? opts : { ...opts, onBeforeMigrate: undefined }), dataDir });
 
   const prepared = new Map(); // cache de requêtes préparées : sql → Statement
   const state = {

@@ -79,6 +79,10 @@ const MASKED = '••••••';
 const RE_SEGMENT = /^[A-Za-z0-9_.-]{1,80}$/;
 // P2.10b — sessions.json retiré : en mode db les sessions+entries vivent dans state.db (source
 // unique, lu/écrit via le store) ; pairing.json ajouté au bundle (audit B8).
+// P5.2 — cron-executions.json n'est PAS dans DATA_FILES : les exécutions cron vivent dans la
+// table cron_executions de state.db (source unique depuis la migration v5), déjà snapshottée
+// via VACUUM INTO — aucun export/restore de ce fichier (le .migrated-<ts> éventuel n'est pas un
+// *.json : jamais copié non plus).
 const DATA_FILES = ['teams.json', 'projects.json', 'settings.json', 'tools.json', 'cron.json', 'kanban.json', 'gateway.json', 'pairing.json'];
 
 /* ================= helpers ================= */
@@ -419,12 +423,15 @@ export function createSnapshot(ctx, reason) {
     files['state.db'] = fs.statSync(snapDb).size;
     sha256['state.db'] = sha256File(snapDb);
   }
-  // 2. data/*.json restants (sauf sessions.json — P2.10b)
+  // 2. data/*.json restants (sauf sessions.json — P2.10b — et cron-executions.json — P5.2 : les
+  //    exécutions vivent dans state.db, déjà snapshotté via VACUUM INTO ci-dessus ; le fichier
+  //    .migrated-<ts> éventuel ne finit pas par .json → jamais copié non plus)
   let ents = [];
   try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { ents = []; }
   for (const e of ents) {
     if (!e.isFile() || !e.name.endsWith('.json') || e.name.startsWith('.')) continue;
     if (e.name === 'sessions.json') continue; // P2.10b — jamais de sessions.json snapshotté
+    if (e.name === 'cron-executions.json') continue; // P5.2 — table cron_executions dans state.db (snapshotté)
     copyFile(path.join(dir, e.name), e.name);
   }
   // 3. profils : profiles/<name>/memory/** + profiles/<name>/SOUL.md
@@ -540,7 +547,9 @@ function applySnapshot(ctx, snapDir, manifest) {
   const restored = { dataFiles: 0, profileFiles: 0, sessions: 0, entries: 0, gatewayReloaded: false, pairingReloaded: false };
   const files = manifest.files || {};
   for (const rel of Object.keys(files)) {
-    if (rel === 'state.db' || rel === 'manifest.json' || rel === 'sessions.json') continue;
+    // P5.2 — cron_executions vit dans state.db (jamais restauré fichier par fichier : la table
+    // n'est pas touchée par le restore d'un snapshot, state.db live n'est jamais écrasé)
+    if (rel === 'state.db' || rel === 'manifest.json' || rel === 'sessions.json' || rel === 'cron-executions.json') continue;
     const src = path.join(snapDir, rel);
     // destination : profiles/… → homeDir, sinon dataDir ; segments validés (safeJoin : pas de « .. »)
     const root = rel.startsWith('profiles/') ? ctx.config.homeDir : dir;
