@@ -350,13 +350,15 @@ test('P2.10a cron — run manuel → exécution enregistrée + session cron et e
   assert.ok(assistants.length >= 1, 'entry assistant du run en base');
   assert.match(String(assistants[assistants.length - 1].text), /pong\(rappel/);
 
-  // historique d'exécutions : fichier JSON 0600, jamais de contenu de message
+  // historique d'exécutions P5.2 : table cron_executions en base (plus de fichier JSON), jamais de contenu de message
   const execFile = path.join(dataDir, 'cron-executions.json');
-  assert.ok(fs.existsSync(execFile));
-  assert.equal(fs.statSync(execFile).mode & 0o777, 0o600);
-  const raw = fs.readFileSync(execFile, 'utf8');
-  assert.ok(raw.includes(ex.id));
-  assert.ok(!raw.includes(PROMPT_MARK), 'jamais le contenu du prompt dans cron-executions.json');
+  assert.ok(!fs.existsSync(execFile), 'plus de cron-executions.json (P5.2 : table cron_executions)');
+  const sdb2 = openStateDb(path.join(dataDir));
+  try {
+    const rows = sdb2.prepare('SELECT id, result_summary, error FROM cron_executions').all();
+    assert.ok(rows.some((r) => r.id === ex.id), 'exécution persistée dans cron_executions');
+    assert.ok(!JSON.stringify(rows).includes(PROMPT_MARK), 'jamais le contenu du prompt dans cron_executions');
+  } finally { sdb2.close(); }
 
   // audit : jamais le contenu du prompt ni le token
   const audit = fs.readFileSync(path.join(dataDir, 'audit.log'), 'utf8');

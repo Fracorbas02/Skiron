@@ -389,8 +389,14 @@ test('F16/B13a intégration — freshSession (défaut true) : 2 exécutions → 
   // audit : jamais le contenu du prompt
   const audit = fs.readFileSync(path.join(dataDir, 'audit.log'), 'utf8');
   assert.ok(!audit.includes(PROMPT_MARK), 'jamais le prompt dans audit.log');
-  const execFile = fs.readFileSync(path.join(dataDir, 'cron-executions.json'), 'utf8');
-  assert.ok(!execFile.includes(PROMPT_MARK), 'jamais le prompt dans cron-executions.json');
+  // P5.2 : plus de cron-executions.json — table cron_executions en base, jamais le prompt
+  assert.ok(!fs.existsSync(path.join(dataDir, 'cron-executions.json')), 'plus de cron-executions.json (P5.2)');
+  const { openStateDb } = await import('../src/core/db.js');
+  const sdb = openStateDb(dataDir);
+  try {
+    const blob = JSON.stringify(sdb.prepare('SELECT id, result_summary, error FROM cron_executions').all());
+    assert.ok(!blob.includes(PROMPT_MARK), 'jamais le prompt dans cron_executions');
+  } finally { sdb.close(); }
 
   await api('DELETE', `/api/cron/${jobId}`);
 });
@@ -480,10 +486,15 @@ test('F16/B13b intégration — job sur session kind=mistral : hook de fin de ru
   // l'entrée user du run aussi
   assert.ok(JSON.stringify(entries).includes('ping mistral'), 'prompt du run persisté (entrée user)');
 
-  // persistance exécution en 0600, sans contenu de message
-  const execFile = path.join(dataDir, 'cron-executions.json');
-  assert.equal(fs.statSync(execFile).mode & 0o777, 0o600);
-  assert.ok(!fs.readFileSync(execFile, 'utf8').includes(PROMPT_MARK));
+  // persistance exécution P5.2 : table cron_executions en base (plus de fichier JSON), sans contenu de message
+  assert.ok(!fs.existsSync(path.join(dataDir, 'cron-executions.json')), 'plus de cron-executions.json (P5.2)');
+  const { openStateDb } = await import('../src/core/db.js');
+  const sdb = openStateDb(dataDir);
+  try {
+    const rows = sdb.prepare('SELECT id, result_summary, error FROM cron_executions').all();
+    assert.ok(rows.length >= 1, 'exécution persistée dans cron_executions');
+    assert.ok(!JSON.stringify(rows).includes(PROMPT_MARK), 'jamais le prompt dans cron_executions');
+  } finally { sdb.close(); }
 
   await api('DELETE', `/api/cron/${jobId}`);
 });

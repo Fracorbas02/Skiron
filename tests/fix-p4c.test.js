@@ -634,7 +634,7 @@ test('P4.5 T9 — GET /api/memory/pending (tous profils, admin) reflète la file
 
 /* ==================== T7 — migration v2→v4 (unitaire) ==================== */
 
-test('P4.5 T7 — migration v2→v4 : user_version 4 + table memory_pending (CRUD via prepare/tx)', async (t) => {
+test('P4.5 T7 — migration v2→v5 : user_version 5 + table memory_pending (CRUD via prepare/tx)', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'skiron-p4c-mig-'));
   t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } });
   // construit une base v2 à la main : applique MIGRATIONS[0] (v1) et MIGRATIONS[1] (v2), pose user_version=2
@@ -646,9 +646,9 @@ test('P4.5 T7 — migration v2→v4 : user_version 4 + table memory_pending (CRU
   raw.exec('PRAGMA user_version = 2');
   raw.close();
 
-  const h = openStateDb(dir); // applique les migrations v3 + v4 dans une tx
+  const h = openStateDb(dir); // applique les migrations v3 + v4 + v5 dans une tx
   try {
-    assert.equal(h.userVersion, 4, 'user_version monté à 4');
+    assert.equal(h.userVersion, 5, 'user_version monté à 5');
     const tbl = h.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='memory_pending'").get();
     assert.ok(tbl && tbl.name === 'memory_pending', 'table memory_pending créée');
     // CRUD via les helpers prepare/tx réutilisés
@@ -670,12 +670,12 @@ test('P4.5 T7 — migration v2→v4 : user_version 4 + table memory_pending (CRU
     h.close();
   }
 
-  // base neuve → directement v4
+  // base neuve → directement v5
   const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'skiron-p4c-mig2-'));
   t.after(() => { try { fs.rmSync(dir2, { recursive: true, force: true }); } catch { /* ignore */ } });
   const h2 = openStateDb(dir2);
   try {
-    assert.equal(h2.userVersion, 4, 'base neuve : user_version 4 directement');
+    assert.equal(h2.userVersion, 5, 'base neuve : user_version 5 directement');
     assert.ok(h2.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='memory_pending'").get());
   } finally {
     h2.close();

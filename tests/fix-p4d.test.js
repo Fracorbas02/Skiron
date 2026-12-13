@@ -40,7 +40,7 @@
 //   5. notifications=off → écriture pendant le run → AUCUN nouveau message de notification ;
 //   6. notification (écriture APPROUVÉE pendant le run : pending créé par le pont MCP puis approuvé
 //      via POST /api/.../pending/:id pendant le run) → 2e message « 💾 Mémoire mise à jour » ;
-//   7. migration v4 : user_version=4, table profile_stats (CRUD + ON CONFLICT), MIGRATIONS.length=4,
+//   7. migration v5 : user_version=5, table profile_stats (CRUD + ON CONFLICT), MIGRATIONS.length=5,
 //      et sur la base du serveur : profile_stats.p4dprof.runs_done >= 6.
 //
 // Contrat §49.1 : TMPDIR isolé (fs.mkdtempSync), ports aléatoires 17000–17499 + retry, token unique
@@ -623,13 +623,13 @@ test('6 — P4.8 : écriture en file (writeApproval=true) puis APPROUVÉE pendan
 
 /* ---------- 7. migration v4 (test in-process) + état de la base du serveur ---------- */
 
-test('7 — migration v4 : user_version=4, MIGRATIONS.length=4, table profile_stats (CRUD + ON CONFLICT) ; base du serveur : runs_done >= 6', { timeout: 30000 }, async () => {
-  assert.equal(MIGRATIONS.length, 4, '4 migrations (v1..v4)');
+test('7 — migration v5 : user_version=5, MIGRATIONS.length=5, table profile_stats (CRUD + ON CONFLICT) ; base du serveur : runs_done >= 6', { timeout: 30000 }, async () => {
+  assert.equal(MIGRATIONS.length, 5, '5 migrations (v1..v5)');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'skiron-p4d-mig-'));
   try {
     const db = openStateDb(dir);
     try {
-      assert.equal(db.userVersion, 4, 'user_version = 4 après migrations');
+      assert.equal(db.userVersion, 5, 'user_version = 5 après migrations');
       // CRUD + upsert ON CONFLICT sur profile_stats
       db.tx((tx) => {
         tx.prepare('INSERT INTO profile_stats (profile, runs_done, last_nudge_at) VALUES (?, 1, NULL)').run('p4dmig');
@@ -642,7 +642,7 @@ test('7 — migration v4 : user_version=4, MIGRATIONS.length=4, table profile_st
       // idempotent : réouverture ne rejoue rien
       db.close();
       const db2 = openStateDb(dir);
-      assert.equal(db2.userVersion, 4);
+      assert.equal(db2.userVersion, 5);
       assert.equal(Number(db2.prepare('SELECT runs_done FROM profile_stats WHERE profile = ?').get('p4dmig').runs_done), 2);
       db2.close();
     } catch (e) {

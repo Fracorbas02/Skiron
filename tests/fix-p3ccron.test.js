@@ -306,13 +306,17 @@ test('P3c B6 résidu — session liée sans pendingExecution : finish du run →
   assert.equal(countOccurrences(audit, 'cron.deliver'), 1, 'une seule livraison auditée (run cron), pas de 2e livraison');
   assert.ok(!audit.includes(MARK_RUN1) && !audit.includes(MARK_WEB), 'jamais le contenu des prompts dans audit.log');
   assert.ok(!audit.includes(TG_TOKEN), 'jamais le token Telegram dans audit.log');
-  // cron-executions.json : 0600, jamais de contenu de message
+  // P5.2 : plus de cron-executions.json — table cron_executions dans state.db, jamais de contenu de message
   const execFile = path.join(base, 'data', 'cron-executions.json');
-  assert.ok(fs.existsSync(execFile));
-  assert.equal(fs.statSync(execFile).mode & 0o777, 0o600);
-  const raw = fs.readFileSync(execFile, 'utf8');
-  assert.ok(raw.includes(exs[0].id));
-  assert.ok(!raw.includes(MARK_RUN1) && !raw.includes(MARK_WEB), 'jamais de contenu de message dans cron-executions.json');
+  assert.ok(!fs.existsSync(execFile), 'plus de cron-executions.json (P5.2 : table cron_executions)');
+  const { openStateDb } = await import('../src/core/db.js');
+  const sdb = openStateDb(path.join(base, 'data'));
+  try {
+    const rows = sdb.prepare('SELECT id, result_summary, error FROM cron_executions').all();
+    assert.ok(rows.some((r) => r.id === (exs[0].runId || exs[0].id)), 'exécution persistée dans cron_executions');
+    const blob = JSON.stringify(rows);
+    assert.ok(!blob.includes(MARK_RUN1) && !blob.includes(MARK_WEB), 'jamais de contenu de message dans cron_executions');
+  } finally { sdb.close(); }
 
   await api('DELETE', `/api/cron/${jobId}`);
   assert.equal((await api('GET', `/api/cron/${jobId}`)).status, 404);
