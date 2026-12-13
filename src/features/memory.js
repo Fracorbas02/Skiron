@@ -16,7 +16,8 @@
  *                                               entier tronqué au plafond du kind ; P4.3 : validation
  *                                               anti-injection ; audit = name/kind/bytes, JAMAIS le contenu)
  * Au boot (register) : migration P4.1 de MEMORY.md / USER.md de tous les profils existants
- * (format entrées « § », sauvegarde .pre-entries-<ts>, plafond du kind, idempotent).
+ * (format entrées « § », sauvegarde .pre-entries-<ts>, plafond du kind, idempotent) — F8 :
+ * chaque migration tourne SOUS VERROU cross-process (withLockSync sur <file>.lock).
  *   P4.5 — file de validation (state.db table memory_pending, migration v3 de core/db.js) :
  *   GET  /api/profiles/:name/memory/pending     → { pending: [...] } (payload inclus : l'admin
  *                                               approuve en connaissance de cause ; audit = n:<count>,
@@ -25,9 +26,14 @@
  *   POST /api/profiles/:name/memory/pending/:id  → body {action: approve|reject} : approve applique
  *                                               l'écriture (core/memory.js add/patch/remove/writeDoc ou
  *                                               core/skillsmd.js writeSkillFile) puis supprime la ligne
- *                                               (422 + ligne conservée si l'application échoue) ; reject
- *                                               supprime ; 404 si inconnu. Audit = name/id + kind/action,
- *                                               jamais le payload.
+ *                                               (422 + ligne conservée si l'application échoue — F2 :
+ *                                               contenu skill rejeté par validateEntryContent à
+ *                                               l'approbation) ; reject supprime ; 404 si inconnu.
+ *                                               F5 : claim atomique en tx (UPDATE … WHERE status='pending',
+ *                                               changes===1) avant toute action → approve/reject
+ *                                               concurrent sur le même id → 409, aucune double écriture ;
+ *                                               migration in-tx des colonnes status/claimed_by. Audit =
+ *                                               name/id + kind/action, jamais le payload.
  *   Les helpers (pendingDb/listPendingRows/getPendingRow/deletePendingRow/insertPendingRow/
  *   applyPendingRow) sont exportés pour la gateway (commandes « /memory … », gateway.js).
  *   POST /api/profiles/:name/memory/curate   → body {sessionId?} → 202 { sessionId, runId } : crée ou
@@ -48,6 +54,11 @@
  *                                               session curator hérite de la source du run déclencheur
  *                                               (writeApproval P4.5 s'applique) ; pas de curator
  *                                               concurrent (garde in-memory + hasActiveRun, 409/ignore).
+ *                                               F10 : la session curator a profile=<name> (persisté) →
+ *                                               VCW_RUN_PROFILE posé au spawn même sans agent toml ;
+ *                                               les sessions curator (s.curator) sont exclues de
+ *                                               sessionProfileOf et du comptage profile_stats (pas de
+ *                                               boucle curator-sur-curator).
  *   P4.8 — notifications gateway (audit §5 ligne 324) : marqueur « mémoire touchée » par run
  *                                               (markMemoryTouched / consumeMemoryTouched exportés, + snapshot
  *                                               des mtimes au startRun via wrap de ctx.vibe.startRun) ;
@@ -72,6 +83,7 @@ import {
   addEntry,
   patchEntry,
   removeEntry,
+  withLockSync, // F8 (verify-p4) — migration au boot SOUS verrou cross-process (même <file>.lock que core/memory.js)
   RE_KIND,
   MEMORY_KINDS,
   MAX_DOC_CHARS,
@@ -136,10 +148,77 @@ function requireProfile(ctx, name) {
 
 export function pendingDb(ctx) {
   const db = ctx && ctx.store && ctx.store.db;
-  return db && typeof db.prepare === 'function' ? db : null;
+  if (!db || typeof db.prepare !== 'function') return null;
+  // F5 (verify-p4) — migration « v5 » (colonnes status/claimed_by) à la première ouverture du
+  // handle : in-tx, idempotente (contrôlée par PRAGMA), SANS toucher à PRAGMA user_version
+  // (core/db.js appartient à une autre vague — poser user_version=5 ici mettrait la base en
+  // « version future » pour openStateDb).
+  try { ensurePendingClaimCols(db); } catch { /* retenté à l'appel suivant (handle non marqué) */ }
+  return db;
 }
 
-const PENDING_COLS = 'id, profile, kind, action, payload, source, created_at, created_by';
+/* ---- F5 (verify-p4) — claim atomique des pendings (anti double approve/reject) ----
+ * Colonnes ajoutées à memory_pending (migration in-tx, idempotente) :
+ *   - status TEXT NOT NULL DEFAULT 'pending'   ('pending' | 'claimed')
+ *   - claimed_by TEXT                         (qui a claimé : ip web, id session…)
+ * Le claim est un UPDATE ... WHERE id=? AND status='pending' DANS UNE TRANSACTION :
+ * changes===1 → l'appelant agit (seul) ; sinon la ligne est absente (404) ou déjà claimée (409). */
+const pendingClaimMigrated = new WeakSet();
+
+export function ensurePendingClaimCols(db) {
+  if (!db || typeof db.tx !== 'function' || pendingClaimMigrated.has(db)) return;
+  db.tx((tx) => {
+    const cols = tx.prepare('PRAGMA table_info(memory_pending)').all().map((r) => String(r.name));
+    if (!cols.includes('status')) {
+      tx.prepare("ALTER TABLE memory_pending ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'").run();
+    }
+    if (!cols.includes('claimed_by')) {
+      tx.prepare('ALTER TABLE memory_pending ADD COLUMN claimed_by TEXT').run();
+    }
+  });
+  pendingClaimMigrated.add(db);
+}
+
+const PENDING_COLS = 'id, profile, kind, action, payload, source, created_at, created_by, status, claimed_by';
+
+/**
+ * F5 — claim atomique d'un pending (UNE tx). Retourne :
+ *   { row }            → claim OK (changes===1), row.status='claimed' : l'appelant agit seul ;
+ *   { missing: true }   → ligne absente ;
+ *   { conflict: true, row } → déjà claimée (status='claimed') → l'appelant doit répondre 409.
+ */
+export function claimPendingRow(db, id, claimedBy) {
+  if (!db || typeof id !== 'string' || !RE_ID.test(id)) return { missing: true };
+  ensurePendingClaimCols(db);
+  const by = String(claimedBy || '').slice(0, 128) || null;
+  return db.tx((tx) => {
+    const row = tx.prepare(`SELECT ${PENDING_COLS} FROM memory_pending WHERE id = ?`).get(id) || null;
+    if (!row) return { missing: true };
+    if (String(row.status || 'pending') !== 'pending') return { conflict: true, row };
+    const r = tx
+      .prepare(`UPDATE memory_pending SET status = 'claimed', claimed_by = ? WHERE id = ? AND status = 'pending'`)
+      .run(by, id);
+    if (Number(r.changes) !== 1) return { conflict: true, row };
+    return { row: { ...row, status: 'claimed', claimed_by: by } };
+  });
+}
+
+/**
+ * F5 — libère un claim (l'application de l'écriture a échoué → 422) : la ligne est CONSERVÉE et
+ * redevient manipulable (status='pending', claimed_by=NULL), seulement si elle est encore claimée
+ * par nous. Retourne true si le claim a été relâché.
+ */
+export function releasePendingClaim(db, id, claimedBy) {
+  if (!db || typeof id !== 'string' || !RE_ID.test(id)) return false;
+  ensurePendingClaimCols(db);
+  const by = String(claimedBy || '').slice(0, 128) || null;
+  return db.tx((tx) => {
+    const r = tx
+      .prepare(`UPDATE memory_pending SET status = 'pending', claimed_by = NULL WHERE id = ? AND status = 'claimed' AND claimed_by IS ?`)
+      .run(id, by);
+    return Number(r.changes) > 0;
+  });
+}
 
 export function listPendingRows(db, profile) {
   if (!db) return [];
@@ -201,11 +280,22 @@ export async function applyPendingRow(ctx, row) {
   // kind=skill → write_skill via core/skillsmd.js (base inscriptible ~/.vibe/skills)
   if (kind === 'skill') {
     if (action !== 'write_skill') throw new HttpError(422, 'invalid_action', `action « ${action} » inconnue pour kind=skill (attendu write_skill)`);
+    const content = String(p.content || '');
+    const description = String(p.description || '');
+    // F2 (verify-p4) — validation anti-injection P4.3 à l'APPROBATION aussi : un contenu injecté
+    // (ligne insérée hors enfilage, ex. base écrite par une version antérieure) → 422 et la ligne
+    // est CONSERVÉE par l'appelant (jamais écrite sur disque).
+    try {
+      validateEntryContent(content);
+      validateEntryContent(description);
+    } catch (e) {
+      throw new HttpError(422, 'invalid_content', `contenu skill rejeté à l'approbation (P4.3) : ${String((e && e.message) || e).slice(0, 300)}`);
+    }
     const base = path.join(vibeHome(), '.vibe', 'skills');
     const r = writeSkillFile(base, {
       name: String(p.name || ''),
-      description: String(p.description || ''),
-      content: String(p.content || ''),
+      description,
+      content,
     });
     try { markMemoryTouched(row.created_by); } catch { /* best-effort */ } // P4.8 — écriture appliquée pendant le run de created_by
     return { kind, action, detail: `skill « ${String(p.name || '')} » écrite (${r.bytes} octets) : ${r.path}` };
@@ -263,6 +353,8 @@ function pendingToJson(row) {
     source: row.source,
     created_at: row.created_at,
     created_by: row.created_by,
+    status: row.status || 'pending', // F5
+    claimed_by: row.claimed_by != null ? row.claimed_by : null, // F5
   };
 }
 
@@ -305,9 +397,14 @@ function memorySettings(ctx) {
   }
 }
 
-// Profil actif d'une session (même règle que ensureMemorySnapshot des ponts : profile || agent)
+// Profil actif d'une session (même règle que ensureMemorySnapshot des ponts : profile || agent).
+// F10 (verify-p4) — une session curator (champ curator) est EXCLUE : sessionProfileOf renvoie ''
+// → ses runs ne sont PAS comptés dans profile_stats (pas de boucle curator-sur-curator) et aucun
+// baseline de mtimes n'est pris (le profil actif du curator reste posé sur la session, F10 :
+// VCW_RUN_PROFILE est donc posé au spawn même sans agent toml).
 function sessionProfileOf(sess) {
   const s = sess || {};
+  if (s.curator) return ''; // F10 — sessions curator exclues
   if (typeof s.profile === 'string' && RE_ID.test(s.profile)) return s.profile;
   if (typeof s.agent === 'string' && RE_ID.test(s.agent)) return s.agent;
   return '';
@@ -367,6 +464,13 @@ async function launchCurator(ctx, profile, triggerSession) {
 
 /* ---------- P4.8 — marqueur « mémoire touchée pendant le run » ---------- */
 
+// F12 (verify-p4, doc) — memoryTouched et memBaseline sont VOLONTAIREMENT in-memory :
+//   - memoryTouched (Set de sessionId) : un run dont le marqueur n'est jamais consommé (session
+//     web sans livraison gateway, ou consommation manquée) → aucune notification « 💾 Mémoire mise
+//     à jour » pour ce run ; le marqueur est consommé UNE FOIS par consumeMemoryTouched ;
+//   - memBaseline (Map sessionId → snapshot mtimes) : posée au startRun, consommée à la fin du run ;
+//   - au RESTART du serveur, les marqueurs/baselines en mémoire sont PERDUS (les écritures déjà
+//     faites restent sur disque — seules les notifications de fin de run en cours sont perdues).
 const memoryTouched = new Set(); // sessionId de runs marqués (écriture approuvée appliquée — applyPendingRow)
 const memBaseline = new Map(); // sessionId -> { '<fichier>': 'mtimeMs:size' } snapshot au startRun
 
@@ -435,7 +539,16 @@ function curatorSession(ctx, name) {
   const existing = ctx.store
     .listSessions()
     .find((s) => s && s.curator === name && s.kind !== 'mistral');
-  if (existing) return existing;
+  if (existing) {
+    // F10 (verify-p4) — profil actif posé (persisté) sur la session curator existante :
+    // VCW_RUN_PROFILE = name au spawn du run (runContextEnv : session.profile || session.agent),
+    // même SANS agent toml ~/.vibe/agents/<name>.toml → le curator peut écrire la mémoire.
+    if (existing.profile !== name) {
+      existing.profile = name;
+      try { saveSessionMeta(ctx.store, existing); } catch { /* best-effort : persisté au prochain save */ }
+    }
+    return existing;
+  }
   const now = new Date().toISOString();
   const agentToml = path.join(vibeHome(), '.vibe', 'agents', `${name}.toml`);
   const session = {
@@ -445,7 +558,7 @@ function curatorSession(ctx, name) {
     workdir: ctx.config.homeDir, // homeDir (realpath, dans allowedDirs) — PAS le contexte du profil
     model: ctx.config.defaultModel,
     agent: fs.existsSync(agentToml) ? name : '', // persona SOUL.md si l'agent vibe est synchronisé
-    profile: null, // pas de hook mémoire de session sur la session de curation
+    profile: name, // F10 — profil actif posé (persisté) → VCW_RUN_PROFILE=name au spawn même sans agent toml ; sessionProfileOf exclut les curators du comptage profile_stats (pas de boucle)
     projectId: null,
     promptId: null,
     mode: null,
@@ -466,6 +579,13 @@ function curatorSession(ctx, name) {
 export function register(ctx) {
   const { app } = ctx;
 
+  // F5 (verify-p4) — migration des colonnes status/claimed_by de memory_pending à l'enregistrement
+  // (in-tx, idempotente, via pendingDb → ensurePendingClaimCols) : les routes et la gateway la
+  // re-jouent de toute façon à la première utilisation de pendingDb.
+  try { pendingDb(ctx); } catch (e) {
+    try { ctx.logger.warn('F5 migration memory_pending (status/claimed_by):', String((e && e.message) || e).slice(0, 150)); } catch { /* ignore */ }
+  }
+
   // P4.6 — hook de fin de run (même mécanisme que cron.js : ctx.vibe.onRunFinished) :
   // compteur de runs terminés par profil (profile_stats, migration v4) + nudge tous les N runs.
   if (ctx.vibe && typeof ctx.vibe.onRunFinished === 'function') {
@@ -473,7 +593,8 @@ export function register(ctx) {
       try {
         const sess = session || {};
         const sid = typeof sess.id === 'string' ? sess.id : '';
-        if (sid && !sessionProfileOf(sess)) memBaseline.delete(sid); // P4.8 — nettoyage baseline (run sans profil)
+        if (sid && !sessionProfileOf(sess)) memBaseline.delete(sid); // P4.8 — nettoyage baseline (run sans profil, y compris curator F10)
+        if (sess.curator) return; // F10 — session curator : pas de comptage profile_stats, pas de boucle curator-sur-curator
         const profile = sessionProfileOf(sess);
         if (!profile) return; // pas de profil → pas de compteur
         const db = pendingDb(ctx);
@@ -499,7 +620,8 @@ export function register(ctx) {
       }
     });
     // P4.6 — libération de la garde curator quand le run du curator se termine
-    // (la session curator a profile=null → le hook ci-dessus ne compte pas ses runs : pas de boucle)
+    // (F10 : la session curator a un champ curator → sessionProfileOf renvoie '' → le hook
+    // ci-dessus ne compte PAS ses runs dans profile_stats : pas de boucle curator-sur-curator)
     ctx.vibe.onRunFinished((s) => {
       try { if (s && s.curator) curatorBusy.delete(String(s.curator)); } catch { /* ignore */ }
     });
@@ -531,6 +653,10 @@ export function register(ctx) {
   // sauvegarde de l'original en <file>.pre-entries-<ts>. Idempotent (1re ligne déjà « § » → rien).
   // SOUL.md n'est PAS migré (document entier, plafond MAX_DOC_CHARS). Toute erreur est loguée
   // (warn) sans empêcher le boot : le fichier est conservé tel quel.
+  // F8 (verify-p4) — chaque migration est exécutée SOUS VERROU cross-process (withLockSync sur
+  // <file>.lock, le MÊME mutex que core/memory.js writeDoc/addEntry et le pont MCP) : une migration
+  // au boot concurrente avec un autre process (2e boot, pont) ne perd aucune écriture et reste
+  // idempotente.
   try {
     const root = path.join(ctx.config.homeDir, 'profiles');
     let names = [];
@@ -544,7 +670,9 @@ export function register(ctx) {
         const file = path.join(dir, docRelPath(kind));
         if (!fs.existsSync(file)) continue;
         try {
-          const migrated = migrateDocToEntries(file, maxCharsForKind(kind));
+          // F8 — migration sous le verrou cross-process du document (retry 8 s, lock périmé
+          // repris après 30 s : un process mort en tenant le lock ne bloque pas le boot)
+          const migrated = withLockSync(`${file}.lock`, () => migrateDocToEntries(file, maxCharsForKind(kind)));
           if (migrated) {
             ctx.logger.info(`P4.1 migration mémoire « ${name}/${kind} » → format entrées « § » (sauvegarde ${path.basename(file)}.pre-entries-<ts>)`);
           }
@@ -585,11 +713,14 @@ export function register(ctx) {
   }));
 
   // POST /api/profiles/:name/memory/pending/:id body {action: approve|reject} →
-  //   approve : applique l'écriture (core/memory.js ou core/skillsmd.js) PUIS supprime la ligne ;
-  //             si l'application échoue (doublon/plafond/ambigu/profil disparu…) → 422, la ligne
+  //   approve : CLAIM atomique (F5, UNE tx : UPDATE … WHERE status='pending', n'agir que si
+  //             changes===1) puis applique l'écriture (core/memory.js ou core/skillsmd.js) PUIS
+  //             supprime la ligne ; si l'application échoue (doublon/plafond/ambigu/profil
+  //             disparu/contenu injecté F2…) → claim relâché, 422 (ou l'erreur duck-typée), la ligne
   //             est CONSERVÉE (reject manuel possible) ;
-  //   reject  : supprime la ligne sans rien écrire ;
-  //   404 si id inconnu (ou profil ≠ name), 400 si action invalide.
+  //   reject  : claim atomique puis supprime la ligne sans rien écrire ;
+  //   404 si id inconnu (ou profil ≠ name), 409 si déjà claimé par un autre traitement
+  //   (approve/reject concurrent — F5), 400 si action invalide.
   app.post('/api/profiles/:name/memory/pending/:id', wrap(ctx, 'POST', '/api/profiles/:name/memory/pending/:id', async (c) => {
     const { res, body, params, ip } = c;
     const name = params.name;
@@ -602,13 +733,23 @@ export function register(ctx) {
     }
     const db = pendingDb(ctx);
     if (!db) throw new HttpError(503, 'not_available', 'state.db indisponible — file de validation inactive (mode sans base)');
-    const row = getPendingRow(db, id);
-    // 404 si inconnu, ou si la ligne appartient à un AUTRE profil (les pendings skill sans
-    // profil — run sans profil actif — restent approuvables depuis n'importe quelle route profil :
-    // la route exige de toute façon l'auth admin)
-    if (!row || (row.profile != null && String(row.profile) !== name)) {
+    // règle profil (inchangée) : 404 si inconnu, ou si la ligne appartient à un AUTRE profil (les
+    // pendings skill sans profil restent approuvables depuis n'importe quelle route profil)
+    const existing = getPendingRow(db, id);
+    if (!existing || (existing.profile != null && String(existing.profile) !== name)) {
       throw new HttpError(404, 'not_found', `pending « ${id} » introuvable pour le profil « ${name} »`);
     }
+    // F5 — claim atomique AVANT toute action (UNE tx) : un approve/reject concurrent sur le même
+    // id voit status='claimed' → 409, aucune double écriture
+    const by = `web:${ip || 'local'}`;
+    const claim = claimPendingRow(db, id, by);
+    if (claim.missing) {
+      throw new HttpError(404, 'not_found', `pending « ${id} » introuvable pour le profil « ${name} »`);
+    }
+    if (claim.conflict) {
+      throw new HttpError(409, 'conflict', `pending « ${id} » déjà en cours de traitement (claimed_by=${claim.row.claimed_by || '?'}) — réessayez plus tard`);
+    }
+    const row = claim.row;
     if (action === 'reject') {
       deletePendingRow(db, id);
       auditCall(ctx, ip, 'memory.pending.reject', `${name}/${id}`, `${row.kind}/${row.action}`); // jamais le contenu
@@ -617,11 +758,12 @@ export function register(ctx) {
     }
     // approve : applique l'écriture puis supprime la ligne ( DANS UNE TX pour la suppression :
     // l'écriture disque, elle, est atomique via core/memory.js — ordre : écriture d'abord, puis
-    // suppression de la ligne ; si l'écriture lève → 422 et la ligne reste)
+    // suppression de la ligne ; si l'écriture lève → claim relâché + 422 et la ligne reste)
     let applied;
     try {
       applied = await applyPendingRow(ctx, row);
     } catch (e) {
+      releasePendingClaim(db, id, by); // F5 — claim relâché, ligne conservée (reject manuel possible)
       if (e && Number.isInteger(e.status)) throw e; // HttpError (404/422…) → propagée telle quelle
       throw new HttpError(422, 'apply_failed', String((e && e.message) || e).slice(0, 300));
     }

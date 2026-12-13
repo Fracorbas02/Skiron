@@ -493,11 +493,13 @@ test('MCP: vcw_memory_read / vcw_soul_read / vcw_memory_write sur chaque kind + 
   assert.equal(fs.readFileSync(soulFile, 'utf8'), 'Tu es Neo, v3.\n', 'SOUL.md remplacé (kind=soul)');
   // prompt vibe resynchronisé (agent neo synchronisé par la création du profil)
   assert.equal(fs.readFileSync(path.join(vibeHomeDir, '.vibe', 'prompts', 'neo.md'), 'utf8'), 'Tu es Neo, v3.\n');
-  // AGENTS.md régénéré avec la nouvelle mémoire (par le pont MCP vcw_memory_write —
-  // src/mcp-tools-server.js, hors périmètre P4.4 : la régénération via l'UI/HTTP
-  // (refreshProfileContext, src/features/profiles.js) ne contient PLUS la mémoire, voir
-  // le test « routes /api/profiles/:name/memory » ci-dessus)
-  assert.match(fs.readFileSync(path.join(home, 'profiles', 'neo', 'context', 'AGENTS.md'), 'utf8'), /info MCP append/);
+  // AGENTS.md régénéré après écriture par le pont MCP (vcw_memory_write) — F4 (verify-p4, vague 4e) :
+  // aligné sur contextAgentsMd (P4.4, src/features/profiles.js) → pointeur SANS la mémoire (elle
+  // reste dans MEMORY.md, injectée via le snapshot gelé au 1er run : plus de double injection)
+  const agentsMdMcp = fs.readFileSync(path.join(home, 'profiles', 'neo', 'context', 'AGENTS.md'), 'utf8');
+  assert.ok(!agentsMdMcp.includes('info MCP append'), 'F4 : AGENTS.md régénéré par le pont ne contient PLUS le contenu mémoire');
+  assert.ok(!agentsMdMcp.includes('## Mémoire'), 'F4 : plus de section « ## Mémoire »');
+  assert.ok(agentsMdMcp.includes('vcw_sessions_search'), 'pointeur présent');
 
   // relecture après écriture
   const r12 = JSON.parse(text(12));

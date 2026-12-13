@@ -36,6 +36,12 @@
  *
  * Sécurité : name ^[A-Za-z0-9_-]{1,64}$ (RE_ID), realpath + contrôle de préfixe, écritures
  * atomiques tmp+rename mode 0600, aucune exécution de shell string, secrets jamais loggés.
+ * F3 (verify-p4) — POST/PUT /api/profiles et /api/profiles/import n'écrivent PLUS MEMORY.md /
+ * USER.md / SOUL.md en direct : les documents fournis passent par writeDoc (core/memory.js :
+ * verrou cross-process P4.2 partagé avec le pont MCP, anti-injection P4.3) après refus explicite
+ * 413 au-delà du plafond du kind P4.1 (maxCharsForKind : memory 4000 / user 2000 car. par
+ * défaut, env VIBECODEWEB_MEMORY_MAX_CHARS / VIBECODEWEB_USER_MAX_CHARS) ; un PUT partiel qui ne
+ * porte pas sur un document ne le réécrit pas (pas de perte concurrente).
  */
 
 import fs from 'node:fs';
@@ -52,6 +58,12 @@ import {
   parseToml,
   vibeHome,
 } from './mcp.js';
+// F3 (verify-p4) — les documents mémoire/persona écrits par les routes profil (POST/PUT/import)
+// passent par writeDoc de core/memory.js : verrou cross-process P4.2 (<file>.lock, partagé avec le
+// pont MCP), validation anti-injection P4.3, écriture atomique tmp+rename 0600, plafond du kind
+// P4.1 (maxCharsForKind : memory 4000 / user 2000 / soul MAX_DOC_CHARS, surchargeables en env).
+// core/memory.js est importé en LECTURE seule ici (aucun cycle d'imports).
+import { writeDoc, maxCharsForKind, validateEntryContent } from '../core/memory.js';
 
 const RE_SKILL_NAME = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 const RE_MISTRAL_AGENT_ID = /^ag_[A-Za-z0-9_-]+$/;
@@ -300,13 +312,15 @@ function vibePromptMd(p) {
   );
 }
 
-function contextAgentsMd(p) {
-  // P4.4 — ce fichier ne contient PLUS la mémoire (MEMORY.md / USER.md / SESSIONS.md) :
-  // Skiron injecte le snapshot mémoire gelé dans le préfixe du prompt au premier run de
-  // chaque session (réutilisé tel quel ensuite), quel que soit le workdir — le recopier
-  // ici provoquerait une double injection. SESSIONS.md reste consultable en lecture seule
-  // (affichage profil, vcw_profile_memory) ; le passé est interrogeable via
-  // vcw_sessions_search (recherche FTS filtrable par profil).
+// P4.4 — ce fichier ne contient PLUS la mémoire (MEMORY.md / USER.md / SESSIONS.md) :
+// Skiron injecte le snapshot mémoire gelé dans le préfixe du prompt au premier run de
+// chaque session (réutilisé tel quel ensuite), quel que soit le workdir — le recopier
+// ici provoquerait une double injection. SESSIONS.md reste consultable en lecture seule
+// (affichage profil, vcw_profile_memory) ; le passé est interrogeable via
+// vcw_sessions_search (recherche FTS filtrable par profil).
+// Exportée aussi pour le pont MCP (src/mcp-tools-server.js, F4 verify-p4) : memoryPostWrite
+// régénère le MÊME AGENTS.md (pointeur sans mémoire) après une écriture par le pont.
+export function contextAgentsMd(p) {
   return (
     `# Contexte du profil « ${p.displayName || p.name} » — généré par Skiron\n\n` +
     `## Outils MCP vcw_* disponibles dans chaque session (serveur « vcw-tools »)\n\n` +
@@ -341,23 +355,58 @@ async function removeVibeSync(ctx, name) {
 }
 
 async function writeProfile(ctx, p) {
-  if (p.color === undefined) {
-    let cur = '';
-    try { if (profileDir(ctx, p.name)) cur = readProfile(ctx, p.name).color || ''; } catch { /* nouveau profil */ }
-    p = { ...p, color: cur };
+  // F3 (verify-p4) — validation des documents mémoire/persona AVANT toute écriture (un payload
+  // rejeté ne laisse aucun fichier derrière, POST create propre) :
+  //   - P4.3 : validateEntryContent sur chaque document fourni (soul|memory|user) ;
+  //   - P4.1 : refus explicite (413, cohérent P4.2) au-delà du plafond du kind
+  //     (maxCharsForKind : memory 4000, user 2000, soul MAX_DOC_CHARS — surchargeables en env),
+  //     PAS de troncature automatique.
+  // Un champ undefined (PUT partiel / synchro agent) = document INCHangé : on ne réécrit PAS
+  // MEMORY.md/USER.md/SOUL.md depuis une copie lue avant → pas de perte face à une écriture
+  // concurrente du pont MCP (qui lui verrouille, P4.2).
+  for (const kind of ['soul', 'memory', 'user']) {
+    const content = kind === 'soul' ? p.soul : kind === 'memory' ? p.memory : p.user;
+    if (content === undefined) continue;
+    if (typeof content !== 'string') {
+      throw new HttpError(400, 'bad_request', `${kind} invalide (chaîne requise)`);
+    }
+    validateEntryContent(content); // P4.3 — erreur duck-typée {status:400} reconnue par le kit
+    const max = maxCharsForKind(kind); // P4.1 — plafond du kind (document entier)
+    if (content.length > max) {
+      const hint = kind === 'memory' ? 'VIBECODEWEB_MEMORY_MAX_CHARS' : kind === 'user' ? 'VIBECODEWEB_USER_MAX_CHARS' : 'MAX_DOC_CHARS';
+      throw new HttpError(
+        413,
+        'too_large',
+        `document « ${kind} » trop grand : ${content.length} car. > plafond ${max} car. (${hint}) — réduisez le contenu, aucune troncature automatique (cohérent P4.2)`
+      );
+    }
   }
+  let current = null;
+  try { if (profileDir(ctx, p.name)) current = readProfile(ctx, p.name); } catch { current = null; }
+  if (p.color === undefined) {
+    p = { ...p, color: current ? (current.color || '') : '' };
+  }
+  // soul effectif pour la synchro vibe (prompt ~/.vibe/prompts/<name>.md) : champ fourni, sinon
+  // SOUL.md actuel du disque (inchangé quand le PUT ne porte pas sur la persona)
+  const soulEff = p.soul !== undefined ? p.soul : (current ? (current.soul || '') : '');
   const root = profilesRoot(ctx);
   const dir = path.join(root, p.name);
   fs.mkdirSync(path.join(dir, 'memory'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'skills'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'context'), { recursive: true });
   await writeAtomic(path.join(dir, 'profile.toml'), profileToToml(p));
-  await writeAtomic(path.join(dir, 'SOUL.md'), p.soul || '');
-  await writeAtomic(path.join(dir, 'memory', 'MEMORY.md'), p.memory || '');
-  await writeAtomic(path.join(dir, 'memory', 'USER.md'), p.user || '');
+  // F3 — écritures des documents via writeDoc (core/memory.js) : verrou cross-process P4.2
+  // (<file>.lock, même mutex que le pont MCP), re-validation P4.3, atomique tmp+rename 0600.
+  // profile.toml vient d'être écrit → le profil est connu de writeDoc (profileDirOrNull).
+  for (const kind of ['soul', 'memory', 'user']) {
+    const content = kind === 'soul' ? p.soul : kind === 'memory' ? p.memory : p.user;
+    if (content === undefined) continue; // non fourni → document inchangé
+    const w = await writeDoc(ctx, p.name, kind, content);
+    if (!w) throw new HttpError(404, 'not_found', `profil « ${p.name} » introuvable`);
+  }
   await writeAtomic(path.join(dir, 'skills', 'skills.txt'), (p.skills || []).join('\n') + (p.skills && p.skills.length ? '\n' : ''));
   await writeAtomic(path.join(dir, 'context', 'AGENTS.md'), contextAgentsMd(p));
-  await syncVibe(ctx, p);
+  await syncVibe(ctx, { ...p, soul: soulEff });
   return readProfile(ctx, p.name);
 }
 
@@ -431,7 +480,10 @@ export async function ensureProfileFromAgent(ctx, name, fields = {}) {
       user: '',
     });
   }
-  // mise à jour partielle : merge sur le profil courant, champs fournis uniquement
+  // mise à jour partielle : merge sur le profil courant, champs fournis uniquement.
+  // F3 (verify-p4) — soul/memory/user non fournis → undefined → writeProfile laisse les
+  // documents disque INCHANGÉS (pas de réécriture depuis une copie lue avant → pas de perte
+  // face à une écriture concurrente du pont MCP sous verrou P4.2).
   const current = readProfile(ctx, name);
   const pickStr = (v, cur, fallback) => (typeof v === 'string' ? v : (cur !== undefined && cur !== null ? cur : fallback));
   return writeProfile(ctx, {
@@ -444,9 +496,9 @@ export async function ensureProfileFromAgent(ctx, name, fields = {}) {
     mistralAgentId: current.mistralAgentId || '',
     skills: Array.isArray(f.skills) ? f.skills.map(String) : (current.skills || []),
     tools: Array.isArray(f.tools) ? f.tools.map(String) : (current.tools || []),
-    soul: f.soul !== undefined ? f.soul : (current.soul || ''), // jamais écrasé si undefined
-    memory: current.memory || '',
-    user: current.user || '',
+    soul: f.soul, // undefined → SOUL.md jamais écrasé si non fourni (conservé tel quel)
+    memory: undefined, // conservé sur disque
+    user: undefined, // conservé sur disque
   });
 }
 
@@ -692,7 +744,10 @@ export function register(ctx) {
     const { res, body, ip } = c;
     const name = c.params.name;
     const current = readProfile(ctx, name); // 404 si absent
-    const v = validateProfilePayload({ ...current, ...body, name }, { partial: true });
+    // F3 (verify-p4) — on valide SEULEMENT les champs fournis par le body (partial) : les documents
+    // mémoire/persona NON fournis restent undefined → writeProfile ne les réécrit PAS (pas de perte
+    // face à une écriture concurrente du pont MCP sous verrou P4.2).
+    const v = validateProfilePayload(body, { partial: true });
     if (v.model) checkModel(ctx, v.model);
     const p = await writeProfile(ctx, {
       name,
@@ -705,9 +760,9 @@ export function register(ctx) {
       skills: v.skills !== undefined ? v.skills : (current.skills || []),
       tools: v.tools !== undefined ? v.tools : (current.tools || []),
       color: v.color !== undefined ? v.color : (current.color || ''),
-      soul: v.soul !== undefined ? v.soul : (current.soul || ''),
-      memory: v.memory !== undefined ? v.memory : (current.memory || ''),
-      user: v.user !== undefined ? v.user : (current.user || ''),
+      soul: v.soul, // undefined → SOUL.md inchangé
+      memory: v.memory, // undefined → MEMORY.md inchangé
+      user: v.user, // undefined → USER.md inchangé
     });
     auditCall(ctx, ip, 'profile.update', name, Object.keys(v).join(','));
     sendJson(res, 200, { profile: p });

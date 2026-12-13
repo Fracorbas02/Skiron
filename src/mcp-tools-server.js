@@ -99,6 +99,11 @@ import { withLockSync } from './core/lock.js'; // M9 — verrou cross-process pa
 import { readDoc, writeDoc, addEntry, patchEntry, removeEntry, maxCharsForKind, validateEntryContent, RE_KIND, MEMORY_KINDS } from './core/memory.js'; // v9 §48.1 + P4.1/P4.2/P4.3 — mémoire/persona des profils (entrées « § », plafonds, verrou, anti-injection) ; P4.5 : validateEntryContent à l'enfilage
 // v9 — self-improvement : vcw_skill_write ; P4.5 : validateSkillName/MAX_SKILL_CONTENT à l'enfilage
 import { writeSkillFile, validateSkillName, MAX_SKILL_CONTENT } from './core/skillsmd.js';
+// F4 (verify-p4) — AGENTS.md du contexte régénéré par le pont = MÊME construction que l'UI
+// (contextAgentsMd de src/features/profiles.js, P4.4 : pointeur SANS contenu mémoire — le
+// snapshot gelé injecté via le prompt au 1er run reste la seule injection). Import lecture seule :
+// profiles.js n'importe jamais le pont (aucun cycle ; tools.js importe NATIVE_TOOLS ici, pas l'inverse).
+import { contextAgentsMd } from './features/profiles.js';
 // P2.9 — le pont travaille directement sur data/state.db (WAL + busy_timeout + tx() avec
 // retry) : la concurrence multi-process avec le serveur est gérée par SQLite (corrige B1 :
 // le fork écrit DANS la base, il n'est plus écrasé par un sessions.json écrit en parallèle).
@@ -851,7 +856,11 @@ function memoryWriteScope(rawProfile) {
 
 // Effets de bord après écriture mémoire (identiques à l'historique v8/v9) :
 // kind=soul → resync du prompt vibe (~/.vibe/prompts/<name>.md = SOUL.md) si l'agent est sync ;
-// memory|user → régénère context/AGENTS.md (injecté par vibe à la prochaine session).
+// memory|user → régénère context/AGENTS.md.
+// F4 (verify-p4) — aligné sur contextAgentsMd (src/features/profiles.js, P4.4) : AGENTS.md du
+// contexte = POINTEUR sans contenu mémoire (ni MEMORY.md/USER.md/SESSIONS.md) — le snapshot
+// gelé injecté dans le préfixe du prompt au 1er run de chaque session reste la SEULE injection
+// (plus de double injection pont + snapshot).
 function memoryPostWrite(kind, name) {
   const dir = path.join(HOME_DIR, 'profiles', name);
   if (kind === 'soul') {
@@ -871,18 +880,11 @@ function memoryPostWrite(kind, name) {
   const toml = readTextSafe(path.join(dir, 'profile.toml'), 4000);
   const dm = /display_name\s*=\s*"((?:[^"\\]|\\.)*)"/m.exec(toml);
   const display = dm ? dm[1] : name;
-  const memDir = path.join(dir, 'memory');
-  // NB P4.4 : la régénération via l'UI/HTTP (refreshProfileContext, src/features/profiles.js) ne
-  // contient PLUS la mémoire (snapshot gelé injecté via le prompt au 1er run) ; la régénération
-  // par le PONT MCP ci-dessous conserve le contenu mémoire (comportement historique du pont).
-  const agentsMd =
-    `# Contexte du profil « ${display} » — généré par Skiron\n\n` +
-    `## Mémoire de l'agent (MEMORY.md)\n\n${readTextSafe(path.join(memDir, 'MEMORY.md')) || '(vide)'}\n\n` +
-    `## Profil utilisateur (USER.md)\n\n${readTextSafe(path.join(memDir, 'USER.md')) || '(vide)'}\n\n` +
-    `## Sessions récentes (SESSIONS.md)\n\n${readTextSafe(path.join(memDir, 'SESSIONS.md')) || '(vide)'}\n`;
+  // F4 — même construction que profiles.js contextAgentsMd (P4.4) : pointeur, SANS la mémoire
+  const agentsMd = contextAgentsMd({ name, displayName: display });
   fs.mkdirSync(path.join(dir, 'context'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'context', 'AGENTS.md'), agentsMd, { mode: 0o600 });
-  return ' ; AGENTS.md régénéré, injecté à la prochaine session';
+  return ' ; AGENTS.md régénéré (pointeur sans mémoire, P4.4 — snapshot gelé = seule injection)';
 }
 
 /* vcw_memory (P4.2) : action add|patch|remove sur les entrées « § » de MEMORY.md / USER.md. */
@@ -919,6 +921,11 @@ async function nativeMemory(args) {
     } else if (action === 'patch') {
       if (!args || typeof args.find !== 'string' || typeof args.replace !== 'string') {
         return { isError: true, text: 'find et replace requis (chaînes)' };
+      }
+      try {
+        validateEntryContent(args.replace); // P4.3 — refus dès l'enfilage si « replace » est injecté (F2)
+      } catch (e) {
+        return { isError: true, text: String((e && e.message) || e).slice(0, 400) };
       }
       payload.find = args.find;
       payload.replace = args.replace;
@@ -1070,6 +1077,15 @@ async function nativeSkillWrite(args) {
       if (!content.trim()) return { isError: true, text: 'content vide — rien à écrire' };
       if (content.length > MAX_SKILL_CONTENT) {
         return { isError: true, text: `content trop long (max ${MAX_SKILL_CONTENT} car.)` };
+      }
+      // F2 (verify-p4) — P4.3 à l'ENFILAGE : le contenu (et la description) de la skill sont validés
+      // AVANT insertion dans memory_pending → un contenu injecté est refusé tout de suite
+      // (aucune ligne pending créée ; rejoué aussi à l'approbation, applyPendingRow → 422).
+      try {
+        validateEntryContent(content);
+        validateEntryContent(description);
+      } catch (e) {
+        return { isError: true, text: String((e && e.message) || e).slice(0, 400) };
       }
       return queuePendingWrite({
         profile: RUN_PROFILE || null,

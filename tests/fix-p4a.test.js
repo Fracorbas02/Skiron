@@ -630,8 +630,13 @@ test('P4.2 MCP: vcw_memory add/patch/remove via le vrai pont (VCW_RUN_PROFILE=p4
   assert.equal(fs.statSync(memFile).mode & 0o777, 0o600);
   const userDoc = fs.readFileSync(path.join(env.homeDir, 'profiles', 'p4a', 'memory', 'USER.md'), 'utf8');
   assert.match(userDoc, /pref utilisateur P4A/);
-  // AGENTS.md régénéré après écriture par le pont (comportement historique du pont : avec la mémoire)
-  assert.match(fs.readFileSync(path.join(env.homeDir, 'profiles', 'p4a', 'context', 'AGENTS.md'), 'utf8'), /corps A unique MCP/);
+  // AGENTS.md régénéré après écriture par le pont — F4 (verify-p4, vague 4e) : aligné sur
+  // contextAgentsMd (P4.4, src/features/profiles.js) → pointeur SANS contenu mémoire (la mémoire
+  // reste dans MEMORY.md, injectée via le snapshot gelé au 1er run : plus de double injection)
+  const agentsMdP4a = fs.readFileSync(path.join(env.homeDir, 'profiles', 'p4a', 'context', 'AGENTS.md'), 'utf8');
+  assert.ok(!agentsMdP4a.includes('corps A unique MCP'), 'F4 : AGENTS.md régénéré par le pont ne contient PLUS le contenu mémoire');
+  assert.ok(!agentsMdP4a.includes('## Mémoire'), 'F4 : plus de section « ## Mémoire » dans AGENTS.md');
+  assert.ok(agentsMdP4a.includes('vcw_sessions_search'), 'pointeur présent (même construction que profiles.js)');
   // le profil « autre » n'a pas été touché
   assert.ok(!fs.existsSync(path.join(env.homeDir, 'profiles', 'autre', 'memory', 'MEMORY.md')));
   // relecture via vcw_memory_read
