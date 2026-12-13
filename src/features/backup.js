@@ -12,8 +12,10 @@
  *   AUCUN secret n'est exporté (les tokens restent dans l'env ; gateway.json ne contient que
  *   enabled/cursors/chats).
  * - POST /api/backup/restore  body = bundle → valide strictement, prend d'abord un SNAPSHOT
- *   automatique de l'état courant (F13/B8 : copie des data/*.json + state.db via VACUUM INTO dans
- *   data/state-snapshots/<ts>/ + manifest minimal — P5.1 ajoutera sha256 + rotation), puis
+ *   automatique de l'état courant (F13/B8 + P5.1 : createSnapshot — copie des data/*.json +
+ *   profils mémoire/SOUL.md + state.db via VACUUM INTO dans data/state-snapshots/<ts>/ +
+ *   manifest complet {appVersion, schemaVersion, createdAt, reason, files, sha256} + rotation
+ *   des 5 derniers), puis
  *   réécrit les fichiers data/*.json (atomique 0600, SAUF sessions : plus aucun sessions.json
  *   écrit), les profils (<homeDir>/profiles/<name>/…), les skills et les agents vibe (realpath +
  *   contrôle de préfixe), upsert le store (sessions via insertSession/saveSession — UNE
@@ -25,6 +27,18 @@
  *   restartRequired:true } (champ gardé pour compat UI ; les stores features gateway/pairing sont
  *   rechargés EN MÉMOIRE via ctx.gatewayReloadFromDisk juste après l'écriture des fichiers data —
  *   cron/tools ne se rechargeant qu'au boot, un redémarrage reste conseillé pour l'intégralité du bundle).
+ *
+ * - P5.1 — snapshots automatiques data/state-snapshots/<ts>/ (createSnapshot) :
+ *   GET  /api/snapshots               → { snapshots:[{id, createdAt, appVersion, schemaVersion, reason, size, manifestOk}] }
+ *   POST /api/snapshots              → 201 { ok, snapshot } (body optionnel { reason })
+ *   POST /api/snapshots/:id/restore  → vérifie les sha256 du manifest (422 si invalide, 404 si id
+ *                                       inconnu — id validé RE_SNAP_ID, jamais de traversée),
+ *                                       snapshot pre-restore d'abord, puis applique (fichiers +
+ *                                       reload stores via ctx.gatewayReloadFromDisk + sessions
+ *                                       upsertées depuis state.db du snapshot via le store)
+ *   Déclencheurs automatiques : avant chaque migration de schéma (hook onBeforeMigrate de
+ *   src/core/db.js câblé par server.js), avant chaque restore (pre-restore), au boot si la version
+ *   de l'app a changé (app-upgrade). Rotation : 5 derniers snapshots gardés.
  *
  * Sécurité : bundle ≤ 1 MiB (cap httpd), format vérifié, ids RE_ID, segments de chemins validés
  * (pas de « .. »), realpath + préfixe avant chaque écriture, fichiers écrits en 0600 atomique,
@@ -40,7 +54,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite'; // F13(a) — snapshot state.db via VACUUM INTO (2e connexion, busy_timeout)
 import { HttpError, RE_ID, wrap, auditCall, sendJson, dataDir, vibeHome } from './mcp.js';
 import { checkWorkdir } from '../core/paths.js';
@@ -244,59 +258,368 @@ function buildBundle(ctx) {
   };
 }
 
-/* ================= F13(a) — snapshot automatique AVANT restore (audit B8) ================= */
+/* ================= P5.1 — snapshots automatiques (data/state-snapshots/<ts>/) ================= */
 
-// data/state-snapshots/<ts>/ : copie des data/*.json (0600) + state.db via VACUUM INTO (copie
-// cohérente même en WAL — jamais de -wal/-shm copiés à la main) + manifest minimal. Un restore
-// qui échouerait en cours de route laisse donc l'état d'avant intact. P5.1 ajoutera le sha256
-// dans le manifest + la rotation (5 snapshots) + les routes de liste/restauration.
-const SNAPSHOT_DIR = 'state-snapshots';
+// data/state-snapshots/<ts>/ : copie COHÉRENTE de l'état courant :
+//   - state.db via VACUUM INTO sur une 2e connexion (busy_timeout ; vérifié sur Node 22.23 :
+//     db.prepare('VACUUM INTO ?').run(file) fonctionne — bind param, aucun risque d'injection
+//     de chemin ; repli documenté : PRAGMA wal_checkpoint(TRUNCATE) + copie atomique). Jamais
+//     de copie à la main des -wal/-shm : la copie inclut les données validées du WAL.
+//   - les data/*.json restants (fichiers uniquement ; jamais le dossier state-snapshots ni les
+//     .tmp-<uuid> ; sessions.json EXCLU — P2.10b : les sessions vivent dans state.db) ;
+//   - les dossiers mémoire des profils (profiles/<name>/memory/**) + profiles/<name>/SOUL.md ;
+//   - manifest.json { appVersion (package.json), schemaVersion (PRAGMA user_version), createdAt,
+//     reason, files:{path:size}, sha256:{path:hex} } — écrit EN DERNIER, atomique 0600 : sa
+//     présence marque un snapshot complet. `files` reste une map {path: size} (compatibilité
+//     avec le manifest existant, lu tel quel par tests/fix-p3b8.test.js) ; les sha256 vivent
+//     dans la map `sha256`.
+// Rotation : les SNAPSHOT_KEEP dossiers les plus récents sont gardés (tri lexicographique =
+// chrono sur des ts ISO), les plus anciens supprimés — JAMAIS celui en cours d'écriture.
+// Déclencheurs : (a) avant chaque migration de schéma (hook onBeforeMigrate de db.js, câblé
+// par server.js — le core n'importe pas la feature), (b) avant chaque restore (pre-restore),
+// (c) au boot quand la version de l'app (package.json) diffère du dernier manifest
+// (app-upgrade, server.js), et à la demande (POST /api/snapshots).
+// Sécurité : racine et dossiers snapshots en 0700, fichiers en 0600 ; id = ts horodaté safe
+// (RE_SNAP_ID — « .. », « / » et les absolus sont impossibles), realpath + préfixe en défense
+// en profondeur ; audit avec ids/tailles uniquement (jamais de contenu).
+export const SNAPSHOT_DIR = 'state-snapshots';
+export const SNAPSHOT_KEEP = 5;
+const RE_SNAP_ID = /^[A-Za-z0-9_-]{1,64}$/; // id de snapshot = ts ISO avec ':'/'.' → '-'
 
-function snapshotBeforeRestore(ctx) {
+// ts horodaté safe (compatible RE_SNAP_ID) : ex. 2026-12-12T10-20-30-123Z
+function snapIdNow() {
+  return new Date().toISOString().replace(/[:.]/g, '-');
+}
+
+function sha256File(file) {
+  const h = createHash('sha256');
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(1024 * 1024);
+    let n;
+    while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) h.update(buf.subarray(0, n));
+  } finally {
+    fs.closeSync(fd);
+  }
+  return h.digest('hex');
+}
+
+function appVersionOf(ctx) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(ctx.config.projectRoot, 'package.json'), 'utf8')).version || '';
+  } catch { return ''; }
+}
+
+// Copie récursive d'un dossier source vers snapDir (noms issus de readdir : jamais de « .. »).
+function copyTreeInto(srcDir, relPrefix, copyFile, depth, budget) {
+  if (depth > 5 || budget.n >= budget.max) return;
+  let ents = [];
+  try { ents = fs.readdirSync(srcDir, { withFileTypes: true }); } catch { return; }
+  for (const e of ents) {
+    if (budget.n >= budget.max) return;
+    if (e.name.startsWith('.')) continue;
+    const rel = relPrefix ? `${relPrefix}/${e.name}` : e.name;
+    if (e.isDirectory()) copyTreeInto(path.join(srcDir, e.name), rel, copyFile, depth + 1, budget);
+    else if (e.isFile()) {
+      try {
+        const st = fs.statSync(path.join(srcDir, e.name));
+        if (st.size > budget.maxSize) continue;
+        copyFile(path.join(srcDir, e.name), rel);
+        budget.n++;
+      } catch { /* ignore */ }
+    }
+  }
+}
+
+// Taille totale (octets) d'un dossier de snapshot.
+function dirSize(dir, depth = 0) {
+  if (depth > 6) return 0;
+  let total = 0;
+  let ents = [];
+  try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return 0; }
+  for (const e of ents) {
+    if (e.isDirectory()) total += dirSize(path.join(dir, e.name), depth + 1);
+    else if (e.isFile()) { try { total += fs.statSync(path.join(dir, e.name)).size; } catch { /* ignore */ } }
+  }
+  return total;
+}
+
+function readManifest(file) {
+  try {
+    const m = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return m && typeof m === 'object' && !Array.isArray(m) ? m : null;
+  } catch { return null; }
+}
+
+// Rotation : garde les SNAPSHOT_KEEP plus récents, supprime les autres, JAMAIS keepId.
+function rotateSnapshots(ctx, keepId) {
+  const root = path.join(dataDir(ctx), SNAPSHOT_DIR);
+  let names = [];
+  try {
+    names = fs.readdirSync(root, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && RE_SNAP_ID.test(e.name))
+      .map((e) => e.name);
+  } catch { return 0; }
+  names.sort(); // ts ISO → ordre chrono
+  const excess = names.slice(0, Math.max(0, names.length - SNAPSHOT_KEEP));
+  let removed = 0;
+  for (const n of excess) {
+    if (n === keepId) continue; // jamais le snapshot en cours d'écriture
+    try { fs.rmSync(path.join(root, n), { recursive: true, force: true }); removed++; } catch { /* ignore */ }
+  }
+  return removed;
+}
+
+/**
+ * P5.1 — crée un snapshot complet de l'état courant dans data/state-snapshots/<ts>/ puis
+ * applique la rotation (SNAPSHOT_KEEP derniers). Synchrone : appelable depuis le hook
+ * onBeforeMigrate de db.js (hors transaction). Retourne { id, dir, reason, files }.
+ * Un échec (VACUUM INTO impossible…) throw : l'appelant (restore, migration) est fail-closed.
+ */
+export function createSnapshot(ctx, reason) {
   const dir = dataDir(ctx);
-  const ts = new Date().toISOString().replace(/[:.]/g, '-');
-  const snapDir = path.join(dir, SNAPSHOT_DIR, ts);
+  const root = path.join(dir, SNAPSHOT_DIR);
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(root, 0o700); } catch { /* best-effort (umask) */ }
+  let id = snapIdNow();
+  if (fs.existsSync(path.join(root, id))) id = `${id}-${randomUUID().slice(0, 8)}`; // collision même ms
+  const snapDir = path.join(root, id);
   fs.mkdirSync(snapDir, { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(snapDir, 0o700); } catch { /* best-effort (umask) */ }
-  const files = {};
-  let entries = [];
-  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { entries = []; }
-  for (const e of entries) {
-    // fichiers *.json du dataDir uniquement (les .tmp-<uuid> ne finissent pas par .json ; le
-    // sous-dossier state-snapshots/ n'est pas un fichier)
-    if (!e.isFile() || !e.name.endsWith('.json')) continue;
-    const src = path.join(dir, e.name);
-    const dst = path.join(snapDir, e.name);
+  try { fs.chmodSync(snapDir, 0o700); } catch { /* best-effort */ }
+  const files = {};  // { path: size } — compat manifest existant
+  const sha256 = {}; // { path: hex sha256 }
+  const copyFile = (src, rel) => {
+    const dst = path.join(snapDir, rel);
+    fs.mkdirSync(path.dirname(dst), { recursive: true, mode: 0o700 });
     const buf = fs.readFileSync(src);
     const tmp = `${dst}.tmp-${randomUUID()}`;
     fs.writeFileSync(tmp, buf, { mode: 0o600 });
     fs.chmodSync(tmp, 0o600);
     fs.renameSync(tmp, dst);
     fs.chmodSync(dst, 0o600);
-    files[e.name] = buf.length;
-  }
-  // state.db → VACUUM INTO sur une 2e connexion (busy_timeout : la connexion principale du
-  // serveur peut être en pleine tx WAL) — le snapshot inclut les données validées du WAL.
+    files[rel] = buf.length;
+    sha256[rel] = createHash('sha256').update(buf).digest('hex');
+  };
+  // 1. state.db — copie cohérente via VACUUM INTO (2e connexion ; la connexion principale du
+  //    serveur peut être en pleine tx WAL, d'où le busy_timeout). Le schéma (user_version) est
+  //    lu sur cette même connexion pour le manifest.
+  let schemaVersion = 0;
   const dbPath = path.join(dir, 'state.db');
   if (fs.existsSync(dbPath)) {
     const snapDb = path.join(snapDir, 'state.db');
     const con = new DatabaseSync(dbPath);
     try {
       con.exec('PRAGMA busy_timeout=5000');
-      con.exec(`VACUUM INTO '${snapDb.replace(/'/g, "''")}'`);
+      con.prepare('VACUUM INTO ?').run(snapDb); // bind param — pas d'injection de chemin
+      schemaVersion = Number(con.prepare('PRAGMA user_version').get().user_version) || 0;
     } finally {
       try { con.close(); } catch { /* ignore */ }
     }
     try { fs.chmodSync(snapDb, 0o600); } catch { /* best-effort */ }
     files['state.db'] = fs.statSync(snapDb).size;
+    sha256['state.db'] = sha256File(snapDb);
   }
-  // manifest minimal (P5.1 : + sha256 par fichier + rotation)
-  const manifest = { createdAt: new Date().toISOString(), reason: 'pre-restore', files };
+  // 2. data/*.json restants (sauf sessions.json — P2.10b)
+  let ents = [];
+  try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { ents = []; }
+  for (const e of ents) {
+    if (!e.isFile() || !e.name.endsWith('.json') || e.name.startsWith('.')) continue;
+    if (e.name === 'sessions.json') continue; // P2.10b — jamais de sessions.json snapshotté
+    copyFile(path.join(dir, e.name), e.name);
+  }
+  // 3. profils : profiles/<name>/memory/** + profiles/<name>/SOUL.md
+  const profilesRoot = path.join(ctx.config.homeDir, 'profiles');
+  let subs = [];
+  try { subs = fs.readdirSync(profilesRoot, { withFileTypes: true }); } catch { subs = []; }
+  for (const p of subs) {
+    if (!p.isDirectory() || !RE_ID.test(p.name)) continue;
+    const pdir = path.join(profilesRoot, p.name);
+    copyTreeInto(path.join(pdir, 'memory'), `profiles/${p.name}/memory`, copyFile, 0, { n: 0, max: 200, maxSize: 2 * 1024 * 1024 });
+    const soul = path.join(pdir, 'SOUL.md');
+    try {
+      const st = fs.statSync(soul);
+      if (st.isFile() && st.size <= 2 * 1024 * 1024) copyFile(soul, `profiles/${p.name}/SOUL.md`);
+    } catch { /* SOUL.md absent : rien à copier */ }
+    if (Object.keys(files).length > 2000) break; // plafond dur anti-dossier énorme
+  }
+  // 4. manifest.json — écrit EN DERNIER (sa présence = snapshot complet), atomique 0600
+  const manifest = {
+    appVersion: appVersionOf(ctx),
+    schemaVersion,
+    createdAt: new Date().toISOString(),
+    reason: String(reason || 'manual').slice(0, 120),
+    files,  // { path: size }
+    sha256, // { path: hex } — P5.1 : vérifié au restore (422 si invalide)
+  };
   const mtmp = `${path.join(snapDir, 'manifest.json')}.tmp-${randomUUID()}`;
   fs.writeFileSync(mtmp, JSON.stringify(manifest, null, 2), { mode: 0o600 });
   fs.chmodSync(mtmp, 0o600);
   fs.renameSync(mtmp, path.join(snapDir, 'manifest.json'));
-  return { dir: `${SNAPSHOT_DIR}/${ts}`, files: Object.keys(files) };
+  try { fs.chmodSync(path.join(snapDir, 'manifest.json'), 0o600); } catch { /* best-effort */ }
+  // 5. rotation (jamais le snapshot en cours d'écriture)
+  rotateSnapshots(ctx, id);
+  return { id, dir: `${SNAPSHOT_DIR}/${id}`, reason: manifest.reason, files: Object.keys(files) };
+}
+
+// P5.1 — liste les snapshots (plus récent d'abord) :
+// [{ id, createdAt, appVersion, schemaVersion, reason, size, manifestOk }]
+// manifestOk = manifest lisible + chaque fichier listé présent avec la bonne taille
+// (le sha256 complet n'est vérifié qu'au restore, la liste reste bon marché).
+export function listSnapshots(ctx) {
+  const root = path.join(dataDir(ctx), SNAPSHOT_DIR);
+  let names = [];
+  try {
+    names = fs.readdirSync(root, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && RE_SNAP_ID.test(e.name))
+      .map((e) => e.name);
+  } catch { return []; }
+  names.sort().reverse(); // plus récent d'abord (ts ISO)
+  return names.map((id) => {
+    const snapDir = path.join(root, id);
+    const m = readManifest(path.join(snapDir, 'manifest.json'));
+    let manifestOk = false;
+    if (m && m.files && typeof m.files === 'object' && !Array.isArray(m.files)) {
+      manifestOk = true;
+      for (const [rel, sz] of Object.entries(m.files)) {
+        try {
+          const st = fs.statSync(path.join(snapDir, rel));
+          if (!st.isFile() || st.size !== sz) { manifestOk = false; break; }
+        } catch { manifestOk = false; break; }
+      }
+    }
+    return {
+      id,
+      createdAt: m && typeof m.createdAt === 'string' ? m.createdAt : null,
+      appVersion: m && typeof m.appVersion === 'string' ? m.appVersion : '',
+      schemaVersion: m && Number.isInteger(m.schemaVersion) ? m.schemaVersion : null,
+      reason: m && typeof m.reason === 'string' ? m.reason : '',
+      size: dirSize(snapDir),
+      manifestOk,
+    };
+  });
+}
+
+// P5.1 — manifest du snapshot le plus récent (null si aucun). Utilisé au boot par server.js
+// pour détecter un changement de version de l'app (déclencheur app-upgrade).
+export function latestSnapshotManifest(ctx) {
+  const root = path.join(dataDir(ctx), SNAPSHOT_DIR);
+  let names = [];
+  try {
+    names = fs.readdirSync(root, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && RE_SNAP_ID.test(e.name))
+      .map((e) => e.name);
+  } catch { return null; }
+  if (!names.length) return null;
+  names.sort();
+  return readManifest(path.join(root, names[names.length - 1], 'manifest.json'));
+}
+
+// P5.1 — vérifie l'intégrité sha256 d'un snapshot : retourne le 1er chemin invalide, sinon null.
+function verifySnapshotIntegrity(snapDir, manifest) {
+  const files = manifest && manifest.files;
+  const hashes = manifest && manifest.sha256;
+  if (!files || typeof files !== 'object' || Array.isArray(files)) return '(manifest sans files)';
+  if (!hashes || typeof hashes !== 'object' || Array.isArray(hashes)) return '(manifest sans sha256)';
+  for (const [rel, sz] of Object.entries(files)) {
+    const f = path.join(snapDir, rel);
+    let st;
+    try { st = fs.statSync(f); } catch { return rel; }
+    if (!st.isFile() || st.size !== sz) return rel;
+    if (typeof hashes[rel] !== 'string' || sha256File(f) !== hashes[rel]) return rel;
+  }
+  return null;
+}
+
+// P5.1 — applique un snapshot comme un restore : écriture des fichiers (atomique 0600), reload
+// des stores en mémoire (gateway/pairing via le hook ctx.gatewayReloadFromDisk, settings/teams/
+// projects depuis les fichiers écrits), puis sessions+entries upsertées depuis state.db du
+// snapshot via le store. state.db lui-même n'est JAMAIS écrasé (base live ouverte en WAL) :
+// les sessions passent par le store (insertSession en UNE tx, ou saveSession meta + upsertEntry).
+function applySnapshot(ctx, snapDir, manifest) {
+  const dir = dataDir(ctx);
+  const restored = { dataFiles: 0, profileFiles: 0, sessions: 0, entries: 0, gatewayReloaded: false, pairingReloaded: false };
+  const files = manifest.files || {};
+  for (const rel of Object.keys(files)) {
+    if (rel === 'state.db' || rel === 'manifest.json' || rel === 'sessions.json') continue;
+    const src = path.join(snapDir, rel);
+    // destination : profiles/… → homeDir, sinon dataDir ; segments validés (safeJoin : pas de « .. »)
+    const root = rel.startsWith('profiles/') ? ctx.config.homeDir : dir;
+    const dst = safeJoin(root, rel);
+    const buf = fs.readFileSync(src);
+    writeAtomic0600(dst, buf);
+    if (rel.startsWith('profiles/')) restored.profileFiles++;
+    else restored.dataFiles++;
+  }
+  // reload gateway/pairing en mémoire via le hook (même contrat que le restore de bundle, p3c)
+  if (typeof ctx.gatewayReloadFromDisk === 'function') {
+    try {
+      const r = ctx.gatewayReloadFromDisk() || {};
+      restored.gatewayReloaded = Boolean(r.gateway);
+      restored.pairingReloaded = Boolean(r.pairing);
+    } catch (e) {
+      if (ctx.logger && typeof ctx.logger.warn === 'function') {
+        ctx.logger.warn(`snapshot.restore: gatewayReloadFromDisk a échoué: ${String((e && e.message) || e).slice(0, 120)}`);
+      }
+    }
+  }
+  // settings/teams/projects : rechargés EN MÉMOIRE depuis les fichiers écrits (même règle que le restore)
+  if (files['settings.json'] && typeof ctx.store.getSettings === 'function') {
+    const parsed = readJsonSafe(path.join(dir, 'settings.json'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const live = ctx.store.getSettings();
+      if (live && typeof live === 'object') {
+        for (const k of Object.keys(live)) delete live[k];
+        Object.assign(live, parsed);
+      }
+    }
+  }
+  for (const [key, file] of [['teams', 'teams.json'], ['projects', 'projects.json']]) {
+    if (!files[file]) continue;
+    const parsed = readJsonSafe(path.join(dir, file));
+    const arr = Array.isArray(parsed) ? parsed : parsed && Array.isArray(parsed[key]) ? parsed[key] : null;
+    const listFn = key === 'teams' ? 'listTeams' : 'listProjects';
+    const saveFn = key === 'teams' ? 'saveTeam' : 'saveProject';
+    const delFn = key === 'teams' ? 'deleteTeam' : 'deleteProject';
+    if (!arr || typeof ctx.store[listFn] !== 'function' || typeof ctx.store[saveFn] !== 'function') continue;
+    const wanted = new Set(arr.map((x) => x && x.id != null ? String(x.id) : null).filter(Boolean));
+    for (const x of ctx.store[listFn]()) {
+      if (x && x.id != null && !wanted.has(String(x.id)) && typeof ctx.store[delFn] === 'function') ctx.store[delFn](x.id);
+    }
+    for (const x of arr) ctx.store[saveFn](x);
+  }
+  // sessions + entries depuis state.db du snapshot (connexion lecture seule) → upsert via le store
+  const snapDb = path.join(snapDir, 'state.db');
+  if (fs.existsSync(snapDb) && ctx.store && typeof ctx.store.insertSession === 'function') {
+    const con = new DatabaseSync(snapDb, { readOnly: true });
+    try {
+      const rows = con.prepare('SELECT id, meta FROM sessions ORDER BY rowid').all();
+      for (const row of rows) {
+        let s = {};
+        try { s = row.meta ? JSON.parse(row.meta) : {}; } catch { s = {}; }
+        if (!s || typeof s !== 'object' || Array.isArray(s)) continue;
+        s.id = row.id;
+        const entries = con.prepare('SELECT data FROM entries WHERE session_id = ? ORDER BY seq').all(row.id)
+          .map((r) => { try { return JSON.parse(r.data); } catch { return null; } })
+          .filter(Boolean);
+        const exists = typeof ctx.store.getSession === 'function' && !!ctx.store.getSession(row.id);
+        if (exists) {
+          const { entries: _e, ...meta } = s;
+          ctx.store.saveSession(meta); // meta-only (pas de resync qui viderait les entries courantes)
+          if (typeof ctx.store.upsertEntry === 'function') {
+            for (const e of entries) ctx.store.upsertEntry(row.id, e);
+          }
+        } else {
+          s.entries = entries;
+          ctx.store.insertSession(s); // mode db : UNE tx (meta + resync complet des entries)
+        }
+        restored.sessions++;
+        restored.entries += entries.length;
+      }
+    } finally {
+      try { con.close(); } catch { /* ignore */ }
+    }
+  }
+  return restored;
 }
 
 /* ================= F13(c) — headers masqués (••••••) du bundle ================= */
@@ -525,10 +848,12 @@ export function register(ctx) {
     const dir = dataDir(ctx);
     const restored = { dataFiles: 0, sessions: 0, teams: 0, projects: 0, profiles: 0, skills: 0, vibeAgents: 0, maskedHeadersKept: 0, gatewayReloaded: false, pairingReloaded: false };
 
-    // F13(a) — SNAPSHOT AUTOMATIQUE D'ABORD (audit B8) : copie des data/*.json + state.db
-    // (VACUUM INTO) dans data/state-snapshots/<ts>/ + manifest minimal, AVANT toute écriture.
-    // Échec du snapshot → HttpError 500 (fail-closed) : jamais de restore sans filet.
-    const snapshot = snapshotBeforeRestore(ctx);
+    // F13(a) + P5.1(b) — SNAPSHOT AUTOMATIQUE D'ABORD (audit B8) : createSnapshot — copie des
+    // data/*.json + profils mémoire/SOUL.md + state.db (VACUUM INTO) dans
+    // data/state-snapshots/<ts>/ + manifest complet (sha256, appVersion, schemaVersion) +
+    // rotation (5 derniers), AVANT toute écriture. Échec du snapshot → erreur (fail-closed) :
+    // jamais de restore sans filet.
+    const snapshot = createSnapshot(ctx, 'pre-restore');
 
     // fichiers data/*.json (P2.10b : sessions.json EXCLU — les sessions passent par le store,
     // state.db = source unique en mode db ; pairing.json inclus — audit B8)
@@ -663,7 +988,7 @@ export function register(ctx) {
     sendJson(c.res, 200, {
       ok: true,
       restored,
-      // F13(a) — snapshot pris AVANT le restore (data/state-snapshots/<ts>/ + manifest)
+      // F13(a) + P5.1 — snapshot pris AVANT le restore (data/state-snapshots/<ts>/ + manifest)
       snapshot: snapshot.dir,
       // champ gardé pour compat UI (public/app.js) : les stores des features
       // cron/gateway/tools ne se rechargent qu'au boot, un redémarrage reste conseillé
@@ -671,4 +996,55 @@ export function register(ctx) {
       restartRequired: true,
     });
   }), { maxBody: 64 * 1024 * 1024 }); // bundle de backup : 64 MiB max
+
+  /* ---------- P5.1 — routes snapshots (auth + CSRF + audit via wrap) ---------- */
+
+  // GET /api/snapshots → { snapshots:[{ id, createdAt, appVersion, schemaVersion, reason, size, manifestOk }] }
+  ctx.app.get('/api/snapshots', wrap(ctx, 'GET', '/api/snapshots', async (c) => {
+    const snapshots = listSnapshots(ctx);
+    auditCall(ctx, c.ip, 'snapshots.list', '-', `count:${snapshots.length}`); // jamais de contenu
+    sendJson(c.res, 200, { snapshots });
+  }));
+
+  // POST /api/snapshots — création manuelle (body optionnel { reason }) → 201 { ok, snapshot }
+  ctx.app.post('/api/snapshots', wrap(ctx, 'POST', '/api/snapshots', async (c) => {
+    const reason = c.body && typeof c.body.reason === 'string' && c.body.reason.trim()
+      ? c.body.reason.trim().slice(0, 120)
+      : 'manual';
+    const snap = createSnapshot(ctx, reason);
+    const summary = listSnapshots(ctx).find((s) => s.id === snap.id) ||
+      { id: snap.id, dir: snap.dir, reason: snap.reason };
+    auditCall(ctx, c.ip, 'snapshot.create', snap.id, `reason:${snap.reason},files:${snap.files.length}`); // ids/tailles seulement
+    sendJson(c.res, 201, { ok: true, snapshot: summary });
+  }));
+
+  // POST /api/snapshots/:id/restore — vérifie les sha256 du manifest (422 si invalide), prend un
+  // snapshot pre-restore, puis applique le snapshot (fichiers + reload stores via le hook +
+  // sessions upsertées via le store). 404 si id inconnu (id validé RE_SNAP_ID : jamais de
+  // path traversal).
+  ctx.app.post('/api/snapshots/:id/restore', wrap(ctx, 'POST', '/api/snapshots/:id/restore', async (c) => {
+    const id = String(c.params.id || '');
+    if (!RE_SNAP_ID.test(id)) throw new HttpError(404, 'not_found', 'snapshot inconnu');
+    const root = path.join(dataDir(ctx), SNAPSHOT_DIR);
+    if (!fs.existsSync(root)) throw new HttpError(404, 'not_found', 'snapshot inconnu');
+    const snapDir = path.join(root, id);
+    let real;
+    try { real = fs.realpathSync(snapDir); } catch { throw new HttpError(404, 'not_found', 'snapshot inconnu'); }
+    const rootReal = fs.realpathSync(root);
+    if (real !== rootReal && !real.startsWith(rootReal + path.sep)) {
+      throw new HttpError(404, 'not_found', 'snapshot inconnu'); // défense en profondeur
+    }
+    const manifest = readManifest(path.join(snapDir, 'manifest.json'));
+    if (!manifest) throw new HttpError(404, 'not_found', 'snapshot sans manifest');
+    // intégrité sha256 AVANT toute mutation (fail-closed) → 422 si un fichier est invalide
+    const bad = verifySnapshotIntegrity(snapDir, manifest);
+    if (bad) {
+      throw new HttpError(422, 'integrity', `intégrité du snapshot rompue (taille/sha256 invalide: ${String(bad).slice(0, 80)})`);
+    }
+    // filet : snapshot de l'état courant AVANT le restore (même règle que POST /api/backup/restore)
+    const pre = createSnapshot(ctx, 'pre-restore');
+    const restored = applySnapshot(ctx, snapDir, manifest);
+    auditCall(ctx, c.ip, 'snapshot.restore', id, `files:${restored.dataFiles + restored.profileFiles},sessions:${restored.sessions},pre:${pre.id}`); // ids/tailles seulement
+    sendJson(c.res, 200, { ok: true, restored, snapshot: pre.dir, source: id });
+  }));
 }

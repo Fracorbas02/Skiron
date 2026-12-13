@@ -36,6 +36,10 @@ try {
 }
 // P2.5 — import dynamique de db.js (qui importe node:sqlite en statique) une fois le garde-fou passé
 const { openStateDb, assertFts5Available } = await import('./src/core/db.js');
+// P5.1 — snapshots automatiques (data/state-snapshots/<ts>/) : import dynamique comme db.js,
+// car backup.js importe node:sqlite en statique → placé APRÈS le garde-fou node:sqlite ci-dessus.
+// Le core (db.js) n'importe PAS la feature : il reçoit le hook onBeforeMigrate en option.
+const { createSnapshot, latestSnapshotManifest } = await import('./src/features/backup.js');
 // P2.2b — smoke test FTS5 au boot, juste après le garde-fou node:sqlite : crée une table FTS5 en
 // :memory:, indexe, MATCH, drop (assertFts5Available, src/core/db.js). Si ce Node embarque un
 // SQLite compilé SANS FTS5 — entries_fts en dépend — message clair + exit 1 : on ne démarre pas
@@ -89,7 +93,15 @@ process.on('uncaughtException', (err) => {
 // P2.5/P2.7 — persistance phase 2 : sessions + entries dans data/state.db (SQLite WAL via openStateDb,
 // migrations appliquées), source UNIQUE (plus aucun sessions.json écrit). teams/projects/settings
 // restent en JSON dans le store. Garde-fou P2.1 ci-dessus : node:sqlite est forcément présent ici.
-const stateDb = openStateDb(config.dataDir);
+// P5.1(a) — option onBeforeMigrate : un snapshot (createSnapshot, VACUUM INTO hors transaction)
+// est pris AVANT chaque migration de schéma d'une base pré-existante. Un échec du hook annule la
+// migration (fail-closed, db.js) : jamais de changement de schéma sans filet.
+const stateDb = openStateDb(config.dataDir, {
+  onBeforeMigrate: ({ fromVersion, toVersion }) => {
+    const s = createSnapshot({ config, logger }, `pre-migrate-${fromVersion}-to-${toVersion}`);
+    logger.info(`P5.1: migration schéma v${fromVersion}→v${toVersion} — snapshot ${s.dir} pris avant`);
+  },
+});
 const store = createStore(config.dataDir, { db: stateDb, logger });
 // P2.7 — migration douce au boot : si la table sessions est vide ET data/sessions.json existe →
 // import en UNE transaction puis renommage en sessions.json.migrated-<ts> (jamais supprimé) ;
@@ -99,6 +111,21 @@ if (legacyMigration.migrated > 0) {
   logger.info(`P2.7 : ${legacyMigration.migrated} session(s), ${legacyMigration.entries || 0} entrée(s) importée(s) de sessions.json vers state.db (${legacyMigration.backup ? path.basename(legacyMigration.backup) : 'renommé'})`);
 } else if (legacyMigration.corrupt) {
   logger.error('P2.7 : sessions.json illisible/corrompu — préservé (.corrupt-<ts>), aucune importation');
+}
+
+// P5.1(c) — au boot, si la version de l'app (package.json) diffère de celle du DERNIER snapshot
+// (manifest), un snapshot 'app-upgrade' est posé : filet avant qu'une nouvelle version de Skiron
+// ne touche au schéma ou aux données. Premier boot sans aucun snapshot : rien (pas de « changement »
+// détectable). Un échec ici ne bloque PAS le boot (logué) — seul le hook pre-migrate est
+// fail-closed (la migration elle-même est en jeu).
+try {
+  const lastSnap = latestSnapshotManifest({ config, logger });
+  if (lastSnap && lastSnap.appVersion !== pkg.version) {
+    const s = createSnapshot({ config, logger }, 'app-upgrade');
+    logger.info(`P5.1: version app ${lastSnap.appVersion || '?'} → ${pkg.version} — snapshot 'app-upgrade' ${s.dir}`);
+  }
+} catch (err) {
+  logger.error(`P5.1: snapshot app-upgrade impossible: ${String((err && err.message) || err).slice(0, 200)}`);
 }
 
 // addendum v7 §16.1.1 — runs fantômes au boot : les process fils meurent avec le serveur,

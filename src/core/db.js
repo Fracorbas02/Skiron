@@ -1,11 +1,12 @@
 // src/core/db.js — persistance SQLite de l'état (phase 2, P2.2/P2.3) : data/state.db en WAL.
 // Zéro dépendance externe : node:sqlite (DatabaseSync, Node >= 22.13).
 //
-// - openStateDb(dataDir) : crée le dossier (0700), ouvre dataDir/state.db (fichier 0600),
+// - openStateDb(dataDir, opts) : crée le dossier (0700), ouvre dataDir/state.db (fichier 0600),
 //   PRAGMA busy_timeout AVANT journal_mode=WAL (vérifié en relisant le pragma : throw si
 //   !== 'wal'), synchronous=NORMAL, foreign_keys=ON, recursive_triggers=ON (sinon un
 //   INSERT OR REPLACE contourne les triggers FTS5 → index incohérent), applique les
-//   migrations, et retourne { db, path, prepare, tx, close, userVersion }.
+//   migrations (opts.onBeforeMigrate, P5.1 : hook avant chaque migration d'une base
+//   pré-existante, hors transaction), et retourne { db, path, prepare, tx, close, userVersion }.
 // - Migrations versionnées : MIGRATIONS[i] amène la base de la version i à i+1, dans UNE
 //   transaction, via PRAGMA user_version (transactionnel : un ROLLBACK restaure la version).
 //   P2.2c : user_version est RELU DANS la transaction BEGIN IMMEDIATE (pas avant) → deux
@@ -264,13 +265,26 @@ export const MIGRATIONS = [
 // (skip sans erreur). Le contrôle « base du futur » est lui aussi fait DANS la transaction :
 // user_version > MIGRATIONS.length → throw explicite (jamais de migration descendante
 // silencieuse), avec ROLLBACK de la tx de relecture.
-export function migrate(db) {
+// P5.1 — opts.onBeforeMigrate({ db, fromVersion, toVersion }) : hook appelé AVANT chaque
+// application de migration, mais HORS transaction (un VACUUM INTO de snapshot —
+// src/features/backup.js createSnapshot — est INTERDIT dans une tx : « cannot VACUUM from
+// within a transaction »). Structure : une 1re tx BEGIN IMMEDIATE relit la version (lecture
+// autoritaire, P2.2c) et se ferme par COMMIT sans écrire ; le hook tourne ensuite hors tx ;
+// une 2e tx applique la migration (la version y est RE-LUE : une course avec un autre
+// process est gérée — la 2e voit user_version monté et applique la suivante ou sort).
+// openStateDb n'active le hook que pour une base PRÉ-EXISTANTE (fichier non vide avant
+// ouverture) : la création du schéma initial sur une base neuve ne déclenche aucun
+// snapshot. Un hook qui throw annule la migration (fail-closed : jamais de changement de
+// schéma sans filet) et l'erreur remonte à openStateDb.
+export function migrate(db, opts = {}) {
+  const hook = typeof opts.onBeforeMigrate === 'function' ? opts.onBeforeMigrate : null;
   for (;;) {
     db.exec('BEGIN IMMEDIATE');
+    let version;
     try {
       // relecture DANS la tx (BEGIN IMMEDIATE = verrou d'écriture acquis → lecture de
       // l'état commité le plus récent, à l'abri d'une migration concurrente)
-      const version = Number(db.prepare('PRAGMA user_version').get().user_version) || 0;
+      version = Number(db.prepare('PRAGMA user_version').get().user_version) || 0;
       // base « du futur » : user_version > MIGRATIONS.length = base écrite par une version
       // PLUS RÉCENTE du code → throw explicite (vérifié DANS la tx, pas avant)
       if (version > MIGRATIONS.length) {
@@ -280,8 +294,31 @@ export function migrate(db) {
         db.exec('COMMIT'); // rien à migrer : la tx n'a servi qu'à relire la version en exclusion d'écriture
         return version;
       }
-      MIGRATIONS[version](db);
-      db.prepare(`PRAGMA user_version = ${version + 1}`).run(); // transactionnel
+      // migration en attente : la tx de relecture se ferme SANS écrire (COMMIT), le hook
+      // onBeforeMigrate tournera hors tx juste après, puis la migration sera appliquée dans
+      // une nouvelle tx (2e bloc ci-dessous).
+      db.exec('COMMIT');
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch { /* base déjà cohérente, on propage */ }
+      throw err;
+    }
+    // P5.1 — hook AVANT la migration, HORS transaction (VACUUM INTO interdit dans une tx)
+    if (hook) hook({ db, fromVersion: version, toVersion: version + 1 });
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      // la version est RE-LUE dans cette tx d'application : si un autre process a migré
+      // entre-temps, on applique la migration suivante (ou on sort) — jamais de double
+      // application (P2.2c).
+      const v2 = Number(db.prepare('PRAGMA user_version').get().user_version) || 0;
+      if (v2 > MIGRATIONS.length) {
+        throw new Error(`db: user_version=${v2} > ${MIGRATIONS.length} — base écrite par une version FUTURE du code, migration descendante impossible (mettez à jour Skiron avant d'ouvrir cette base)`);
+      }
+      if (v2 >= MIGRATIONS.length) {
+        db.exec('COMMIT'); // migré entre-temps par un autre process
+        return v2;
+      }
+      MIGRATIONS[v2](db);
+      db.prepare(`PRAGMA user_version = ${v2 + 1}`).run(); // transactionnel
       db.exec('COMMIT');
     } catch (err) {
       try { db.exec('ROLLBACK'); } catch { /* base déjà cohérente, on propage */ }
@@ -293,11 +330,20 @@ export function migrate(db) {
 /* ==================== openStateDb ==================== */
 
 // Ouvre (ou crée) dataDir/state.db et applique les migrations. Retourne un handle avec helpers.
-export function openStateDb(dataDir) {
+// P5.1 — opts.onBeforeMigrate : hook appelé avant chaque migration d'une base pré-existante
+// (voir migrate(db, opts)) ; passé par server.js, qui le câble vers createSnapshot (le core
+// n'importe PAS la feature backup : le callback arrive en option).
+export function openStateDb(dataDir, opts = {}) {
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   hardenFilePerms(dataDir, 0o700, path.basename(dataDir) + '/'); // chmod best-effort (ex: fs read-only)
 
   const dbPath = path.join(dataDir, STATE_DB_FILE);
+  // P5.1 — la base PRÉ-EXISTE si le fichier était déjà là, non vide, avant cette ouverture :
+  // c'est la condition d'activation du hook onBeforeMigrate (protéger des données existantes
+  // avant un changement de schéma) ; une base neuve (création du schéma initial) ne déclenche
+  // aucun snapshot. simple stat fs : AUCUNE lecture de pragma avant le 1er BEGIN de migrate().
+  let preExisted = false;
+  try { preExisted = fs.existsSync(dbPath) && fs.statSync(dbPath).size > 0; } catch { preExisted = false; }
   // Crée le fichier 0600 atomiquement ('wx' échoue si un autre process l'a créé entre-temps :
   // dans ce cas on durcit simplement les perms du fichier existant).
   if (!fs.existsSync(dbPath)) {
@@ -335,7 +381,8 @@ export function openStateDb(dataDir) {
     if (fs.existsSync(f)) hardenFilePerms(f, 0o600, STATE_DB_FILE + suffix);
   }
 
-  migrate(db);
+  // P5.1 — le hook onBeforeMigrate n'est transmis à migrate() que si la base pré-existait
+  migrate(db, preExisted ? opts : { ...opts, onBeforeMigrate: undefined });
 
   const prepared = new Map(); // cache de requêtes préparées : sql → Statement
   const state = {
