@@ -812,7 +812,8 @@ export function register(ctx) {
           text: outcome.text,
           runId,
           ...(outcome.entryId ? { entryId: outcome.entryId } : {}),
-          ...(handoffHandles.length ? { mentions: handoffHandles } : {}),
+          // §2.1 — handoff posé explicitement ; mentions vaut exactement handoff (entrées d'agent)
+          ...(handoffHandles.length ? { handoff: handoffHandles, mentions: handoffHandles } : {}),
         };
       }
       team.transcript.push(entry);

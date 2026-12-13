@@ -255,6 +255,7 @@ test('T2 §2.3 — handoff `→ @agentB` en dernière ligne → mentions = hando
   const done = await runTeam(team.id);
   const me = memberEntries(done);
   assert.equal(me.length, 2);
+  assert.deepEqual(me[0].handoff, ['agentB'], 'champ handoff posé (§2.1)');
   assert.deepEqual(me[0].mentions, ['agentB'], 'mentions vaut exactement le handoff');
   assert.equal(me[1].memberIndex, 1, 'agentB a pris la parole au tour suivant');
   await api('DELETE', `/api/teams/${team.id}`);
