@@ -4,6 +4,7 @@
   "description": "Interface web d'administration du harnais Vibe (Mistral Vibe CLI) — backend core, zéro dépendance externe, Node >= 22.13, stdlib uniquement.",
   "type": "module",
   "private": true,
+  "license": "MIT",
   "scripts": {
     "start": "node --disable-warning=ExperimentalWarning server.js",
     "test": "node --disable-warning=ExperimentalWarning --test tests/*.test.js"
