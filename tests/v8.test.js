@@ -212,18 +212,38 @@ test('entryText/entryRole + sessionToMarkdown : transcript user/assistant unique
   assert.ok(!md.includes('tarte aux pommes'));
 });
 
-/* ---------- v8 §39 : dédup des mentions (anti ping multiple) ---------- */
+/* ---------- v8 §39 + contrat v2 §2.3 : dédup du passage de parole (anti ping multiple) ---------- */
 import { __test as teamTest } from '../src/features/teams.js';
 
-test('teams §39 queueMentions : un membre déjà parlé (spoken) n’est pas re-queue, dedup file', () => {
-  const team = { members: [{ kind: 'vibe', agent: 'agentA' }, { kind: 'vibe', agent: 'agentB' }] };
-  const run = { mentionQueue: [], spoken: new Set([1]) }; // agentB (idx 1) a déjà parlé ce run
-  teamTest.queueMentions(run, team, 'hey @agentB et @agentA');
-  assert.deepEqual(run.mentionQueue, [0], 'agentB exclu (déjà parlé), agentA ajouté');
-  teamTest.queueMentions(run, team, '@agentA encore une fois');
-  assert.deepEqual(run.mentionQueue, [0], 'dedup : pas de doublon dans la file');
-  teamTest.queueMentions(run, team, '@inconnu rien');
-  assert.deepEqual(run.mentionQueue, [0], 'handle inconnu ignoré');
+test('teams v2 §2.3 queueHandoff : un membre ayant déjà parlé peut recevoir la parole (aller-retour), dedup file', () => {
+  const run = { mentionQueue: [] };
+  // la file n'est alimentée QUE par le handoff de parseMemberReply (§2.3), plus par le texte libre
+  teamTest.queueHandoff(run, [1, 0]); // handoff vers agentB puis agentA, même s'ils ont déjà parlé
+  assert.deepEqual(run.mentionQueue, [1, 0], 'pas de règle « une fois par run » : l’aller-retour est permis');
+  teamTest.queueHandoff(run, [0]);
+  assert.deepEqual(run.mentionQueue, [1, 0], 'dedup : pas de doublon dans la file');
+  teamTest.queueHandoff(run, [-1, 'x']); // index invalide ignoré (hors [0, members.length[ ))
+  assert.deepEqual(run.mentionQueue, [1, 0], 'index invalide ignoré');
+});
+
+test('teams v2 §2.3/§2.4 : parseMemberReply ne lit que les 2 dernières lignes ; handles canoniques insensibles à la casse', () => {
+  const members = [
+    { kind: 'vibe', agent: 'Joe' },
+    { kind: 'mistral', agentId: 'ag_x1', name: 'Agent Rédaction' }, // slug → Agent-Redaction
+  ];
+  assert.deepEqual(teamTest.memberHandles(members), ['Joe', 'Agent-Redaction']);
+  // « @Agent-Redaction » dans le corps → aucun handoff (seules les 2 dernières lignes comptent)
+  let r = teamTest.parseMemberReply('## 2. Sécurité (@Agent-Redaction)\nvoici mon travail', members, 0);
+  assert.deepEqual(r, { handoff: [], handoffHandles: [], done: false });
+  // handoff en dernière ligne, insensible à la casse
+  r = teamTest.parseMemberReply('voici mon travail\n-> @agent-redaction', members, 0);
+  assert.deepEqual(r, { handoff: [1], handoffHandles: ['Agent-Redaction'], done: false });
+  // se passer la parole à soi-même → ignoré
+  r = teamTest.parseMemberReply('travail\n→ @joe', members, 0);
+  assert.deepEqual(r.handoff, []);
+  // [TERMINÉ] cité au milieu → pas done ; seul en dernière ligne → done
+  assert.equal(teamTest.parseMemberReply('voici [TERMINÉ] cité\nfin', members, 0).done, false);
+  assert.equal(teamTest.parseMemberReply('fin\n**[TERMINÉ]**', members, 0).done, true);
 });
 
 /* ---------- v8 §42 : Réglages en page flottante + sidebar de catégories (garde du contrat DOM) ---------- */

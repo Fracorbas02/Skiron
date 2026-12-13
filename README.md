@@ -255,8 +255,8 @@ En production, le premier accès se fait sur `https://vibe.example.com` (TLS obl
 - **Commande bot `/compact` (v8 §38)** : réponse honnête — vibe compacte automatiquement le contexte
   quand il approche de la limite.
 - **Chat d'équipe amélioré (v8 §39)** : plus de réponses affichées en double (l'entrée finale
-  remplace la bulle live streamée via `runId`/`entryId`) ; un membre ne répond qu'une fois par run à
-  une mention `@handle` (anti ping multiple, les messages humains re-pinguent librement) ; **pièces
+  remplace la bulle live streamée via `runId`/`entryId`) ; le passage de parole se fait par une
+  dernière ligne `→ @handle` (équipes v2, aller-retour permis, borné par le nombre de tours) ; **pièces
   jointes** dans le composer équipe (＋, fichiers texte ≤ 400 Ko écrits en 0600 dans le workdir de
   la salle, tag `[pièce jointe: …]`) ; **autocomplétion `@membre`** (↑/↓/Entrée ou clic).
 - **Cache descripteurs MCP (v8 §40)** : vibe cache les `tools/list` MCP 24 h (clé = config, pas le code) ;
