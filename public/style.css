@@ -313,7 +313,7 @@ button.danger:hover { background: var(--ko-soft); border-color: var(--ko); }
 }
 .login-logo { display: flex; align-items: center; gap: 12px; font-size: 22px; font-weight: 700; letter-spacing: -0.02em; }
 .login-logo .brand-mark { width: 20px; height: 20px; }
-.login-logo-img { display: block; height: 46px; width: auto; border-radius: 10px; }
+.login-logo-img { display: block; height: 46px; width: auto; filter: drop-shadow(0 2px 10px rgba(0, 0, 0, 0.45)); }
 .login-sub { margin: 8px 0 24px; color: var(--fg-dim); font-size: 13.5px; }
 #login-form { display: flex; flex-direction: column; gap: 10px; }
 #login-form button { margin-top: 6px; padding: 11px; font-size: 14px; }
