@@ -17,6 +17,11 @@
  *                                          // false : session dédiée réutilisée (--resume, historique)
  *     timezone: string|null (IANA),        // F16/B13 — fuseau du job, évalué via Intl.DateTimeFormat ;
  *                                          // null = heure locale du serveur (défaut, rétrocompatible)
+ *     maxPrice: number|null,               // P5.5 — budget du job ($, >= 0 ; 0/null = pas de budget de
+ *                                          // job) : passé au pont au lancement (opts.maxPrice) et
+ *                                          // SURCHARGE le budget de la source « cron » (platformBudgets)
+ *                                          // puis le global (v9.budgets) — résolu via resolveRunBudget ;
+ *     maxTokens: number|null,              // P5.5 — idem en tokens (opts.maxTokens)
  *     enabled: bool,
  *     createdAt, updatedAt, nextRunAt: ms|null,
  *     lastRunAt: iso|null, lastRunId, lastStatus: 'running'|'error'|null, lastError, runCount,
@@ -105,6 +110,7 @@ import {
 } from '../core/cron.js';
 import { saveSessionMeta } from '../core/store.js'; // F16/B13 — archivage meta-only des anciennes sessions dédiées
 import { withLockSync } from '../core/lock.js'; // P5.3 — verrou cross-process sur data/cron.json (écrit aussi par le pont MCP : outils vcw_cron_*)
+import { sanitizeBudget, V9_BUDGET_MAX_PRICE_MAX, V9_BUDGET_MAX_TOKENS_MAX } from '../core/runopts.js'; // P5.5 — budgets par job (maxPrice/maxTokens) ; aucun cycle (runopts n'atteint pas features/cron.js)
 // §48.2 (bloc B2) — gateway.js fournit `export async function sendToPlatform(ctx, platform, chatId, text, opts = {})`
 // et, pour F9 (B6), `export function lastRunAssistantText(ctx, store, sessionId, runId, afterSeq)`.
 // Import en namespace (et non nommé) pour tolérer l'absence provisoire de l'export : un import nommé
@@ -163,6 +169,12 @@ function createCronStore(ctx) {
         else {
           try { j.timezone = validateTimezone(j.timezone); } catch { j.timezone = null; } // fichier édité à la main
         }
+        // P5.5 — budgets du job (maxPrice/maxTokens) : rétrocompat (champs absents → null) +
+        // validation (fichier édité à la main : valeur invalide → null, jamais de valeur
+        // dangereuse passée au pont)
+        const jb = sanitizeBudget({ maxPrice: j.maxPrice, maxTokens: j.maxTokens });
+        j.maxPrice = jb && jb.maxPrice !== undefined ? jb.maxPrice : null;
+        j.maxTokens = jb && jb.maxTokens !== undefined ? jb.maxTokens : null;
         // H8 — schedule illisible (fichier édité à la main) : le job est désactivé + flagué en
         // mémoire (le tick l'ignore alors) au lieu de bloquer tous les jobs suivants dans la boucle
         try { parseSchedule(j.schedule); } catch { j.enabled = false; j.__invalidSchedule = true; }
@@ -629,6 +641,25 @@ function validateJobFields(ctx, body, { partial = false } = {}) {
     }
     out.timezone = tz;
   }
+  // P5.5 — budget du job : maxPrice ($) / maxTokens (tokens), nombre >= 0 ou null (défaut) ;
+  // 0 = « pas de budget » pour ce champ. Le job surcharge le budget de la source « cron » au
+  // lancement du run (résolution job > source > global dans les ponts, resolveRunBudget).
+  for (const key of ['maxPrice', 'maxTokens']) {
+    if (body[key] === undefined) continue;
+    if (body[key] === null || body[key] === '') {
+      out[key] = null;
+      continue;
+    }
+    if (typeof body[key] !== 'number' && typeof body[key] !== 'string') {
+      throw new HttpError(400, 'bad_request', `${key} doit être un nombre >= 0 ou null`);
+    }
+    const n = Number(body[key]);
+    const cap = key === 'maxPrice' ? V9_BUDGET_MAX_PRICE_MAX : V9_BUDGET_MAX_TOKENS_MAX;
+    if (!Number.isFinite(n) || n < 0 || n > cap) {
+      throw new HttpError(400, 'bad_request', `${key} invalide (nombre >= 0 et <= ${cap} attendu)`);
+    }
+    out[key] = n;
+  }
   // addendum v8 §24 — livraison du résultat vers une room gateway (telegram/discord/slack/whatsapp)
   if (body.deliver !== undefined) {
     if (body.deliver === null || body.deliver === '') {
@@ -719,11 +750,17 @@ async function runJob(ctx, store, rt, job, { manual = false, ip = 'cron' } = {})
   const seqBefore = typeof ctx.store.countEntries === 'function'
     ? ctx.store.countEntries(session.id)
     : (typeof ctx.store.getEntries === 'function' ? ctx.store.getEntries(session.id).length : 0);
+  // P5.5 — budget du job passé au pont au lancement (opts.maxPrice/maxTokens) : prioritaire
+  // sur le budget de la source « cron » (platformBudgets.cron) puis le global (v9.budgets),
+  // résolu dans les ponts via resolveRunBudget. 0/null → champ non passé (pas de budget de job).
+  const runOpts = { ip, cronJobId: job.id };
+  if (typeof job.maxPrice === 'number' && Number.isFinite(job.maxPrice)) runOpts.maxPrice = job.maxPrice;
+  if (typeof job.maxTokens === 'number' && Number.isFinite(job.maxTokens)) runOpts.maxTokens = job.maxTokens;
   let runId;
   try {
     runId = isMistral
-      ? ctx.mistral.startRun(session, prompt, { ip, cronJobId: job.id })
-      : await ctx.vibe.startRun(session, prompt, { ip, cronJobId: job.id });
+      ? ctx.mistral.startRun(session, prompt, runOpts)
+      : await ctx.vibe.startRun(session, prompt, runOpts);
   } catch (err) {
     if (err && err.code === 'conflict') {
       if (manual) throw new HttpError(409, 'conflict', 'un run est déjà actif sur la session cible de ce job');
@@ -995,6 +1032,9 @@ export function register(ctx) {
       // F16/B13 — freshSession défaut true ; timezone défaut null (heure locale du serveur)
       freshSession: fields.freshSession !== undefined ? fields.freshSession : true,
       timezone: fields.timezone !== undefined ? fields.timezone : null,
+      // P5.5 — budget du job (null = hérite de la source « cron » puis du global au run)
+      maxPrice: fields.maxPrice !== undefined ? fields.maxPrice : null,
+      maxTokens: fields.maxTokens !== undefined ? fields.maxTokens : null,
       enabled,
       createdAt: nowIso,
       updatedAt: nowIso,

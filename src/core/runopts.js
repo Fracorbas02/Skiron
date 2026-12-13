@@ -14,7 +14,13 @@
 //         pour garder ce module pur — readProfileSoul vient de src/features/profiles.js),
 //         et tient compte d'un gateway passé en option de run (opts.gateway, ex. gateway.js)
 //         quand la session n'a ni gateway ni source.
-//   - sanitizeV9(v9) → normalise la clé settings.v9 (persistée via store.saveSettings).
+//   - sanitizeV9(v9) → normalise la clé settings.v9 (persistée via store.saveSettings) ;
+//   - resolveRunBudget({ session, settings, source, gateway, budget }) → budget EFFECTIF d'un
+//     run (P5.5) : { maxPrice, maxTokens } — priorité par champ : budget explicite/job
+//     (args.budget, ex. opts.maxPrice d'un job cron ou du curator P4.6) > platformBudgets[kind
+//     de source] (settings.v9) > budgets global (settings.v9) > rien. 0 = « pas de budget » à ce
+//     niveau → niveau suivant ; un champ résolu vaut null (aucun cap) ou un nombre > 0.
+//   - sanitizeBudget(v) → normalise un objet { maxPrice?, maxTokens? } (jamais de throw).
 //
 // Contrat §48.5 :
 //   source          = session.gateway || session.source || 'web'
@@ -151,6 +157,13 @@ export function isUnsafeToolGlob(glob) {
 // plafonds anti-abus sur settings.v9 (écriture via store.saveSettings)
 export const V9_SOURCES_MAX = 16; // entrées max par sous-objet
 export const V9_GLOBS_MAX_PER_SOURCE = 32;
+// P5.5 (audit ligne 335) — budgets par source et par job : settings.v9.platformBudgets =
+// { web|gateway|cron: { maxPrice?, maxTokens? } } (clés source connues UNIQUEMENT) +
+// settings.v9.budgets = défaut global { maxPrice?, maxTokens? }. maxPrice en $ (borné),
+// maxTokens en tokens (borné) ; 0 = « pas de budget » (jamais passé en flag --max-price 0).
+export const V9_BUDGET_SOURCES = ['web', 'gateway', 'cron'];
+export const V9_BUDGET_MAX_PRICE_MAX = 1000; // $ — même ordre que V9_REVIEW_MAX_PRICE_MAX
+export const V9_BUDGET_MAX_TOKENS_MAX = 1_000_000_000;
 // P4.5/P4.6/P4.8 — v9.memory / v9.skills : nom de modèle (même forme que RE_MODEL de server.js)
 const RE_V9_MODEL = /^[A-Za-z0-9._:/-]{1,64}$/;
 // clé d'une map writeApproval : kind de source (web|gateway|cron|other|none) ou source brute (« gateway:telegram:123 »)
@@ -178,6 +191,85 @@ function sanitizeWriteApproval(v) {
 
 function asObj(v) {
   return v && typeof v === 'object' && !Array.isArray(v) ? v : null;
+}
+
+/* ================= P5.5 — budgets par source et par job (audit ligne 335) =================
+ * settings.v9.platformBudgets = { web|gateway|cron: { maxPrice?, maxTokens? } } (clés connues
+ * uniquement — sanitizeV9 rejette toute autre clé) ; settings.v9.budgets = défaut global.
+ * maxPrice = plafond de coût en $ (borné à V9_BUDGET_MAX_PRICE_MAX), maxTokens = plafond de
+ * tokens (borné à V9_BUDGET_MAX_TOKENS_MAX). 0 = « pas de budget » : jamais passé en flag
+ * (--max-price 0 n'est JAMAIS émis), la résolution passe au niveau suivant. */
+
+/**
+ * Normalise un objet budget { maxPrice?, maxTokens? } (P5.5). Ne throw JAMAIS.
+ * @returns {{ maxPrice?: number, maxTokens?: number } | null} — null si aucun champ valide.
+ * Valeurs acceptées : nombres finis >= 0 et <= la borne ; 0 est conservé (= « pas de budget »).
+ */
+export function sanitizeBudget(v) {
+  const o = asObj(v);
+  if (!o) return null;
+  const out = {};
+  if (typeof o.maxPrice === 'number' && Number.isFinite(o.maxPrice)
+    && o.maxPrice >= 0 && o.maxPrice <= V9_BUDGET_MAX_PRICE_MAX) {
+    out.maxPrice = o.maxPrice;
+  }
+  if (typeof o.maxTokens === 'number' && Number.isFinite(o.maxTokens)
+    && o.maxTokens >= 0 && o.maxTokens <= V9_BUDGET_MAX_TOKENS_MAX) {
+    out.maxTokens = o.maxTokens;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
+ * Kind de source pour les budgets (P5.5) : 'cron' (job cron : session.cronJobId ou
+ * source 'cron') > 'gateway' (session.gateway / opts.gateway / source 'gateway') > la source
+ * elle-même si c'est une clé connue ('web') ; toute autre source retombe sur 'web'.
+ */
+export function budgetSourceKind(session, source, gateway) {
+  const sess = asObj(session) || {};
+  if (sess.cronJobId || source === 'cron') return 'cron';
+  if (sess.gateway || gateway || source === 'gateway') return 'gateway';
+  if (typeof source === 'string' && V9_BUDGET_SOURCES.includes(source)) return source;
+  return 'web';
+}
+
+// pickBudgetVal : valeur de budget UTILISABLE (> 0, finie, dans la borne) ou null
+// (absente / 0 / invalide = « pas de budget » à ce niveau → on passe au niveau suivant).
+function pickBudgetVal(v, max) {
+  if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0 || v > max) return null;
+  return v;
+}
+
+/**
+ * Résout le budget EFFECTIF d'un run (P5.5). Pure.
+ * Priorité PAR CHAMP : args.budget (explicite/job : opts.maxPrice/maxTokens passés au startRun,
+ * ex. job cron ou curator P4.6) > settings.v9.platformBudgets[kind] > settings.v9.budgets
+ * (défaut global) > rien. Un champ non résolu vaut null (aucun cap) ; jamais 0.
+ * @param {object}  args.session  session du run (champs lus : gateway, cronJobId, source)
+ * @param {object}  args.settings réglages persistés (clé v9)
+ * @param {string}  [args.source] source résolue du run (runOpts.source)
+ * @param {string}  [args.gateway] opts.gateway du startRun (repli)
+ * @param {object}  [args.budget] budget explicite/job { maxPrice?, maxTokens? }
+ * @returns {{ maxPrice: number|null, maxTokens: number|null }}
+ */
+export function resolveRunBudget(args = {}) {
+  const { session, settings, source, gateway, budget } = args || {}; // null safe
+  const st = asObj(settings) || {};
+  const v9 = asObj(st.v9) || {};
+  const kind = budgetSourceKind(session, source, gateway);
+  const pb = asObj(v9.platformBudgets) || {};
+  const srcB = asObj(pb[kind]) || {};
+  const glob = asObj(v9.budgets) || {};
+  const jobB = asObj(budget) || {};
+  const maxPrice = pickBudgetVal(jobB.maxPrice, V9_BUDGET_MAX_PRICE_MAX)
+    ?? pickBudgetVal(srcB.maxPrice, V9_BUDGET_MAX_PRICE_MAX)
+    ?? pickBudgetVal(glob.maxPrice, V9_BUDGET_MAX_PRICE_MAX)
+    ?? null;
+  const maxTokens = pickBudgetVal(jobB.maxTokens, V9_BUDGET_MAX_TOKENS_MAX)
+    ?? pickBudgetVal(srcB.maxTokens, V9_BUDGET_MAX_TOKENS_MAX)
+    ?? pickBudgetVal(glob.maxTokens, V9_BUDGET_MAX_TOKENS_MAX)
+    ?? null;
+  return { maxPrice, maxTokens };
 }
 
 /**
@@ -356,6 +448,8 @@ export function resolveSessionRunOptions(args = {}) {
  * - P4.5/P4.6/P4.8 — memory : { writeApproval (bool|{source:bool}), nudgeInterval (int >= 1),
  *   reviewMaxPrice (nombre >= 0), reviewModel (string), notifications ('on'|'off') } ;
  *   skills : { writeApproval (bool|{source:bool}) }.
+ * - P5.5 — platformBudgets : { web|gateway|cron: { maxPrice?, maxTokens? } } (clés connues
+ *   uniquement, valeurs sanitizeBudget) ; budgets : { maxPrice?, maxTokens? } (défaut global).
  */
 export function sanitizeV9(v9) {
   if (v9 === null) return null;
@@ -394,6 +488,27 @@ export function sanitizeV9(v9) {
     if (Object.keys(m).length > 0) out.platformToolsets = m;
   }
   if (typeof src.injectSoul === 'boolean') out.injectSoul = src.injectSoul;
+  // P5.5 — platformBudgets : { <kind>: { maxPrice?, maxTokens? } } — clés connues UNIQUEMENT
+  // (web|gateway|cron), chaque entrée normalisée par sanitizeBudget (nombres >= 0, maxPrice
+  // borné ; 0 conservé = « pas de budget ») ; une entrée sans aucun champ valide est jetée
+  const pb = asObj(src.platformBudgets);
+  if (pb) {
+    const m = {};
+    let n = 0;
+    for (const [k, val] of Object.entries(pb)) {
+      if (n >= V9_SOURCES_MAX) break;
+      if (!V9_BUDGET_SOURCES.includes(k)) continue; // clé source inconnue → rejetée
+      const b = sanitizeBudget(val);
+      if (b) {
+        m[k] = b;
+        n++;
+      }
+    }
+    if (Object.keys(m).length > 0) out.platformBudgets = m;
+  }
+  // P5.5 — budgets : défaut global { maxPrice?, maxTokens? } (mêmes règles)
+  const gb = sanitizeBudget(src.budgets);
+  if (gb) out.budgets = gb;
   // P4.5/P4.6/P4.8 — v9.memory : writeApproval (bool ou { source: bool }), nudgeInterval (entier >= 1,
   // défaut 10, lu par le hook de fin de run), reviewMaxPrice (nombre >= 0, défaut 0.05, passé en
   // --max-price au curator), reviewModel (modèle du curator, passé en --model), notifications

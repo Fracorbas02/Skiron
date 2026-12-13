@@ -27,6 +27,10 @@
  * F16/B13 — la fin d'un run émet aussi `onRunFinished(fn(session, state))` (même contrat que le
  * pont vibe, core/vibe.js), exposé sur l'objet pont : les consommateurs (ex. cron) finalisent
  * ainsi aussi les runs des sessions kind=mistral (avant : lastStatus restait bloqué à 'running').
+ * P5.5 (audit ligne 335) — budgets : le budget effectif du run (resolveRunBudget, core/runopts.js :
+ * job/explicite > platformBudgets[source] > v9.budgets) est résolu au startRun ; `max_tokens`
+ * est posé dans la requête POST /v1/agents/completions quand un plafond de tokens est résolu
+ * (> 0). L'API n'ayant pas d'équivalent de max_price, maxPrice est ignoré ici (documenté).
  *
  * Réutilise le kit de mcp.js (wrap, auditCall, sendJson, HttpError, RE_ID).
  * Zéro dépendance externe — Node >= 20, stdlib uniquement. Voir CONTRACT.md §12.4.
@@ -43,6 +47,7 @@ import {
   sendJson,
 } from './mcp.js';
 import { saveSessionMeta } from '../core/store.js'; // P2.res — copie locale supprimée : helper partagé (P2.2c, meta-only)
+import { resolveRunBudget } from '../core/runopts.js'; // P5.5 — budget effectif du run (job > platformBudgets[source] > v9.budgets) ; aucun cycle (runopts n'atteint pas features/)
 
 /* ================= Constantes ================= */
 
@@ -456,7 +461,25 @@ export function createMistralBridge({ config, store, logger, sse, audit }) {
     pushEntry(session, runId, { type: 'message', role: 'user', content: [{ type: 'text', text }] });
 
     const { apiKey, base } = config.mistral;
-    const payload = JSON.stringify({ agent_id: session.mistralAgentId, messages, stream: true });
+    // P5.5 — budget effectif du run (résolu comme les ponts vibe : explicite/job
+    // opts.maxPrice/maxTokens, ex. job cron > platformBudgets[kind de source] > v9.budgets
+    // global ; 0 = pas de budget). L'API Agents completions accepte `max_tokens` dans la
+    // requête → posé quand un plafond de tokens est résolu (> 0). PAS d'équivalent de
+    // max_price (plafond de coût en $) côté API → maxPrice IGNORÉ ici (documenté) ; pas
+    // d'arrêt serveur sur usage non plus (le stream SSE chat-completions n'expose pas de
+    // total_cost exploitable) — le plafond de tokens est appliqué par l'API elle-même.
+    const runBudget = resolveRunBudget({
+      session,
+      settings: typeof store.getSettings === 'function' ? store.getSettings() : {},
+      source: session.gateway || session.source || 'web',
+      gateway: opts.gateway,
+      budget: { maxPrice: opts.maxPrice, maxTokens: opts.maxTokens },
+    });
+    const payloadObj = { agent_id: session.mistralAgentId, messages, stream: true };
+    if (runBudget.maxTokens != null && runBudget.maxTokens > 0) {
+      payloadObj.max_tokens = Math.trunc(runBudget.maxTokens);
+    }
+    const payload = JSON.stringify(payloadObj);
 
     void (async () => {
       let state = 'done';

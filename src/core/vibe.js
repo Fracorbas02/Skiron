@@ -4,6 +4,11 @@
 // --version` répond, sinon headless) | acp | headless. Le headless reste donc le backup.
 // Interface commune : getVersion() / startRun(session, text, opts) / stopSession(session) /
 // hasActiveRun(session). startRun devient async (attente de la détection ACP en mode auto).
+// P5.5 (audit ligne 335) — budgets : le budget effectif du run est résolu à chaque startRun
+// (resolveRunBudget, src/core/runopts.js : job/explicite opts > platformBudgets[source] >
+// v9.budgets global) et passé au binaire headless via --max-price/--max-tokens (uniquement
+// quand > 0 et accepté par le binaire — détection F9) ; le pont ACP (vibe-acp.js) reçoit le
+// même budget résolu.
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -12,7 +17,7 @@ import { sanitizedChildEnv } from './config.js';
 import { assertWorkdir, RE_ID } from './paths.js';
 import { saveSessionMeta } from './store.js'; // P2.2c — saves meta-only (aucun resync d'entries ; store.js n'importe pas vibe, aucun cycle)
 import { createAcpBridge, applySkillsPrefix, runContextEnv } from './vibe-acp.js'; // §16.1.3 — skills préchargées + F6 : contexte du run (env VCW_RUN_*) posé au spawn (helper partagé, aucun cycle : vibe-acp n'importe pas vibe)
-import { resolveSessionRunOptions } from './runopts.js'; // addendum v9 §48.5 (B5) — options de run façon Hermes (module pur)
+import { resolveSessionRunOptions, resolveRunBudget } from './runopts.js'; // addendum v9 §48.5 (B5) — options de run façon Hermes (module pur) ; P5.5 — resolveRunBudget (budget effectif du run)
 import { readDoc } from './memory.js'; // P4.4 — lecture seule de MEMORY.md/USER.md d'un profil (aucun cycle : memory.js n'importe que paths.js)
 import { readProfileSoul } from '../features/profiles.js'; // §48.5 — SOUL du profil de l'agent (lecture seule ; aucun cycle : profiles.js n'importe que mcp.js → core/config.js)
 
@@ -80,7 +85,19 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
   }
   function runOptsFor(session, opts = {}) {
     ensureMemorySnapshot(session); // P4.4 — capture une fois au 1er run, puis snapshot gelé
-    return resolveSessionRunOptions({ config, store, session, gateway: opts.gateway, readSoul });
+    const runOpts = resolveSessionRunOptions({ config, store, session, gateway: opts.gateway, readSoul });
+    // P5.5 — budget EFFECTIF du run, résolu ici : explicite/job (opts.maxPrice/maxTokens, ex.
+    // job cron ou curator P4.6) > platformBudgets[kind de source] (settings.v9) > budgets
+    // global (settings.v9.budgets) > rien. 0 = « pas de budget » → champ non résolu (null),
+    // JAMAIS passé en flag (--max-price 0 n'est jamais émis).
+    runOpts.budget = resolveRunBudget({
+      session,
+      settings: store && typeof store.getSettings === 'function' ? store.getSettings() : {},
+      source: runOpts.source,
+      gateway: opts.gateway,
+      budget: { maxPrice: opts.maxPrice, maxTokens: opts.maxTokens },
+    });
+    return runOpts;
   }
 
   // §48.5 — toolsets par source : appliqués via `--enabled-tools <glob>` (répété) SI le
@@ -238,19 +255,20 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
       '--max-turns', String(config.maxTurns),
       '--approval-policy', runOpts.approvalPolicy, // §48.5 — policy résolue (session > source > config.defaultApproval)
     ];
-    // P4.6 — budget EXPLICITE du run (ex. curator de revue mémoire, opts.maxPrice/maxTokens) :
-    // --max-price / --max-tokens passés au binaire UNIQUEMENT quand fournis et valides en opts
-    // ET acceptés par le binaire (F9 : détection unique via vibe --help / sonde, mise en cache ;
-    // un binaire legacy qui répondrait « unknown option » ne reçoit JAMAIS ces flags) —
-    // AUCUN budget par défaut pour les autres runs (comportement inchangé)
+    // P5.5 + P4.6 — budget EFFECTIF du run (runOpts.budget, résolu job > source > global) :
+    // --max-price / --max-tokens passés au binaire UNIQUEMENT quand résolus à une valeur > 0
+    // (0 = pas de budget → JAMAIS de flag à 0) ET acceptés par le binaire (F9 : détection
+    // unique via vibe --help / sonde, mise en cache ; un binaire legacy qui répondrait
+    // « unknown option » ne reçoit JAMAIS ces flags). Sans budget résolu : aucun flag
+    // (comportement inchangé).
     const budget = flags.budget || {};
-    const optMaxPrice = Number(opts.maxPrice);
-    if (budget.maxPrice && opts.maxPrice !== undefined && opts.maxPrice !== null && Number.isFinite(optMaxPrice) && optMaxPrice >= 0) {
-      args.push('--max-price', String(optMaxPrice));
+    const effMaxPrice = Number(runOpts.budget && runOpts.budget.maxPrice);
+    if (budget.maxPrice && Number.isFinite(effMaxPrice) && effMaxPrice > 0) {
+      args.push('--max-price', String(effMaxPrice));
     }
-    const optMaxTokens = Number(opts.maxTokens);
-    if (budget.maxTokens && opts.maxTokens !== undefined && opts.maxTokens !== null && Number.isFinite(optMaxTokens) && optMaxTokens > 0) {
-      args.push('--max-tokens', String(Math.trunc(optMaxTokens)));
+    const effMaxTokens = Number(runOpts.budget && runOpts.budget.maxTokens);
+    if (budget.maxTokens && Number.isFinite(effMaxTokens) && effMaxTokens > 0) {
+      args.push('--max-tokens', String(Math.trunc(effMaxTokens)));
     }
     // /!\t--model n'est accepté par vibe que pour une NOUVELLE session
     // ("Error: --model only applies to a new session") : on ne le passe pas avec --resume.
@@ -295,7 +313,8 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
       'policy=' + runOpts.approvalPolicy,
       'toolsets=' + runOpts.toolGlobs.length,
       'soul=' + (runOpts.promptPrefix ? runOpts.promptPrefix.length + ' car.' : 'non'),
-      'memory=' + (runOpts.memoryPrefix ? runOpts.memoryPrefix.length + ' car.' : 'non')
+      'memory=' + (runOpts.memoryPrefix ? runOpts.memoryPrefix.length + ' car.' : 'non'),
+      'budget=' + (runOpts.budget && (runOpts.budget.maxPrice > 0 || runOpts.budget.maxTokens > 0) ? 'oui' : 'non') // P5.5 — montants jamais loggués ici
     ); // jamais de contenu (SOUL, mémoire, prompt, globs) loggué — le spawn loggue le -p élidé
     const runId = crypto.randomUUID();
     const runDir = path.join(config.runsDir, runId);
@@ -315,11 +334,14 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
     if (runOpts.toolGlobs.length > 0 && !toolsFlag) {
       logger.warn('vibe sans --enabled-tools (vibe --help) : toolsets ignorés pour la source', runOpts.source);
     }
-    // F9 — budget du run : --max-price/--max-tokens passés seulement si le binaire les accepte
-    // (détection unique mise en cache : vibe --help les liste, ou options inconnues tolérées) ;
-    // sinon warn UNE FOIS et lancement SANS les flags (jamais de spawn en « unknown option »)
-    const wantsPrice = opts.maxPrice !== undefined && opts.maxPrice !== null && Number.isFinite(Number(opts.maxPrice)) && Number(opts.maxPrice) >= 0;
-    const wantsTokens = opts.maxTokens !== undefined && opts.maxTokens !== null && Number.isFinite(Number(opts.maxTokens)) && Number(opts.maxTokens) > 0;
+    // F9 + P5.5 — budget du run (runOpts.budget résolu : job > source > global ; > 0 uniquement) :
+    // --max-price/--max-tokens passés seulement si le binaire les accepte (détection unique
+    // mise en cache : vibe --help les liste, ou options inconnues tolérées) ; sinon warn UNE
+    // FOIS et lancement SANS les flags (jamais de spawn en « unknown option »)
+    const bPrice = Number(runOpts.budget && runOpts.budget.maxPrice);
+    const bTokens = Number(runOpts.budget && runOpts.budget.maxTokens);
+    const wantsPrice = Number.isFinite(bPrice) && bPrice > 0;
+    const wantsTokens = Number.isFinite(bTokens) && bTokens > 0;
     const budget = (wantsPrice || wantsTokens) ? await budgetFlagsSupported() : { maxPrice: false, maxTokens: false };
     if ((wantsPrice && !budget.maxPrice) || (wantsTokens && !budget.maxTokens)) {
       if (!budgetWarned) {

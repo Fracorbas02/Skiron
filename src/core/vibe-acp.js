@@ -5,6 +5,12 @@
 // Les notifications session/update (agent_message_chunk / agent_thought_chunk / tool_call*)
 // sont converties en entrées du journal (texte CUMULÉ par id) et diffusées en SSE :
 // le frontend met à jour la bulle/ligne live par id (msgEls/thoughtEls) → rendu token par token.
+// P5.5 (audit ligne 335) — budgets : le budget effectif du run (resolveRunBudget, runopts.js :
+// job/explicite > platformBudgets[source] > v9.budgets) est posé via set_config_option
+// max_price/max_tokens en best-effort (catch → warn) ; EN PLUS, la surveillance serveur de
+// l'usage remonté par le stream (usage_update : usage.total_cost / total_tokens) arrête le run
+// côté serveur sur dépassement (état 'stopped' + entrée assistant explicite « run arrêté :
+// budget dépassé (…) » livrée sur la gateway par le mécanisme existant, audit sans contenu).
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -14,7 +20,7 @@ import { sanitizedChildEnv } from './config.js';
 import { assertWorkdir, RE_ID } from './paths.js';
 import { saveSessionMeta } from './store.js'; // P2.2c — saves meta-only (aucun resync d'entries ; store.js n'importe pas vibe-acp, aucun cycle)
 import { parseToml } from '../features/mcp.js'; // parseur TOML du kit (même import que vibeconfig.js, aucun cycle)
-import { resolveSessionRunOptions, APPROVAL_POLICIES } from './runopts.js'; // addendum v9 §48.5 (B5) — options de run façon Hermes (module pur) ; APPROVAL_POLICIES = whitelist des policies connues (F2b)
+import { resolveSessionRunOptions, resolveRunBudget, APPROVAL_POLICIES } from './runopts.js'; // addendum v9 §48.5 (B5) — options de run façon Hermes (module pur) ; APPROVAL_POLICIES = whitelist des policies connues (F2b) ; P5.5 — resolveRunBudget (budget effectif du run)
 import { readDoc } from './memory.js'; // P4.4 — lecture seule de MEMORY.md/USER.md d'un profil (aucun cycle : memory.js n'importe que paths.js)
 import { readProfileSoul } from '../features/profiles.js'; // §48.5 — SOUL du profil de l'agent (lecture seule ; aucun cycle : profiles.js n'importe que mcp.js → core/config.js)
 
@@ -518,7 +524,18 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
   }
   function runOptsFor(session, opts = {}) {
     ensureMemorySnapshot(session); // P4.4 — capture une fois au 1er run, puis snapshot gelé
-    return resolveSessionRunOptions({ config, store, session, gateway: opts.gateway, readSoul });
+    const runOpts = resolveSessionRunOptions({ config, store, session, gateway: opts.gateway, readSoul });
+    // P5.5 — budget EFFECTIF du run, résolu ici : explicite/job (opts.maxPrice/maxTokens, ex.
+    // job cron ou curator P4.6) > platformBudgets[kind de source] (settings.v9) > budgets
+    // global (settings.v9.budgets) > rien. 0 = « pas de budget » → champ non résolu (null).
+    runOpts.budget = resolveRunBudget({
+      session,
+      settings: store && typeof store.getSettings === 'function' ? store.getSettings() : {},
+      source: runOpts.source,
+      gateway: opts.gateway,
+      budget: { maxPrice: opts.maxPrice, maxTokens: opts.maxTokens },
+    });
+    return runOpts;
   }
 
   // Détection au boot : `vibe-acp --version` exit 0 → ACP dispo
@@ -652,7 +669,8 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
       'policy=' + runOpts.approvalPolicy,
       'toolsets=' + runOpts.toolGlobs.length,
       'soul=' + (runOpts.promptPrefix ? runOpts.promptPrefix.length + ' car.' : 'non'),
-      'memory=' + (runOpts.memoryPrefix ? runOpts.memoryPrefix.length + ' car.' : 'non')
+      'memory=' + (runOpts.memoryPrefix ? runOpts.memoryPrefix.length + ' car.' : 'non'),
+      'budget=' + (runOpts.budget && (runOpts.budget.maxPrice > 0 || runOpts.budget.maxTokens > 0) ? 'oui' : 'non') // P5.5 — montants jamais loggués ici
     ); // jamais de contenu (SOUL, mémoire, prompt, globs) loggué
     // §16.1.3 — premier run d'une session neuve : le prompt sera préfixé des skills préchargées
     // (capturé ici car session.vibeSessionId est renseigné juste après session/new)
@@ -662,6 +680,8 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
       stopRequested: false, timedOut: false, finished: false, ndjsonOverflow: false,
       ip: opts.ip || '-', acc: new Map(), timer: null, notify: null,
       subTimer: null, subs: [], subLines: {}, runOpts, // §48.5
+      budget: runOpts.budget, // P5.5 — budget effectif (job > source > global), surveillé via usage_update
+      budgetExceeded: null, // P5.5 — { kind:'max-price'|'max-tokens', limit, value } si dépassé
       permSeq: 0, // F2b — compteur d'entrées permission_denied par run (ids uniques)
     };
     runs.set(runId, run);
@@ -778,6 +798,48 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
       }, runId);
     }
 
+    // P5.5 — surveillance serveur du budget : un événement usage_update remontant un coût /
+    // un usage SUPÉRIEUR au budget effectif du run (run.budget) → arrêt du run côté serveur
+    // (état final 'stopped' via stopRequested) + entrée assistant EXPLICITE poussée comme
+    // DERNIÈRE entrée du run — livrée telle quelle sur la gateway par le mécanisme existant
+    // (lastRunAssistantText, gateway.js + cron.js) : « run arrêté : budget dépassé (…) ».
+    // Couvre le cas où set_config_option max_price/max_tokens a été ignoré par le binaire
+    // (best-effort). Audit sans contenu (ids + kind uniquement).
+    function checkBudgetUsage(u) {
+      if (run.finished || run.budgetExceeded) return;
+      const b = run.budget || {};
+      const usage = (u && typeof u === 'object' && u.usage && typeof u.usage === 'object' && !Array.isArray(u.usage)) ? u.usage : u;
+      if (!usage || typeof usage !== 'object') return;
+      const cost = Number(usage.total_cost !== undefined ? usage.total_cost : usage.cost);
+      const tokens = Number(usage.total_tokens !== undefined ? usage.total_tokens : usage.tokens);
+      let ex = null;
+      if (Number.isFinite(b.maxPrice) && b.maxPrice > 0 && Number.isFinite(cost) && cost > b.maxPrice) {
+        ex = { kind: 'max-price', limit: b.maxPrice, value: cost };
+      } else if (Number.isFinite(b.maxTokens) && b.maxTokens > 0 && Number.isFinite(tokens) && tokens > b.maxTokens) {
+        ex = { kind: 'max-tokens', limit: b.maxTokens, value: tokens };
+      }
+      if (!ex) return;
+      run.budgetExceeded = ex;
+      const label = ex.kind === 'max-price' ? `max-price ${ex.limit} $` : `max-tokens ${ex.limit}`;
+      pushEntry(session, {
+        id: 'acp-budget-' + runId,
+        type: 'assistant',
+        role: 'assistant',
+        text: `run arrêté : budget dépassé (${label})`,
+        ts: Date.now(),
+      }, runId);
+      logger.warn('run ACP arrêté : budget dépassé', runId, ex.kind, 'limite=' + ex.limit, 'constaté=' + ex.value);
+      if (audit) audit(run.ip, 'run.budget', `${run.sessionId}/${runId}`, ex.kind); // ids + kind, jamais de contenu
+      // arrêt du run (même séquence que stopSession : cancel ACP + SIGTERM, escalade SIGKILL)
+      run.stopRequested = true; // → état final 'stopped' (stateFromStopReason / close handler)
+      try { if (run.acpSessionId && run.notify) run.notify('session/cancel', { sessionId: run.acpSessionId }); } catch {}
+      try { if (run.child) run.child.kill('SIGTERM'); } catch {}
+      const killer = setTimeout(() => {
+        try { if (run.child) run.child.kill('SIGKILL'); } catch {}
+      }, KILL_GRACE_MS);
+      if (typeof killer.unref === 'function') killer.unref();
+    }
+
     // Conversion des notifications session/update → entrées journal (texte cumulé par id)
     function handleUpdate(params) {
       if (replaying || !params || !params.update) return;
@@ -844,6 +906,8 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
           pushEntry(session, { id: 'acp-plan-' + runId, type: 'plan', entries: u.entries || [], ts: now }, runId);
           break;
         case 'usage_update':
+          checkBudgetUsage(u); // P5.5 — dépassement du budget → arrêt du run ('stopped')
+          break;
         case 'current_mode_update':
         case 'config_option_update':
         case 'available_commands_update':
@@ -962,17 +1026,20 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
         }
         await request('session/set_config_option', { sessionId: acpSessionId, configId: 'max_turns', value: String(config.maxTurns) })
           .catch((e) => logger.warn('set_config_option max_turns:', e.message));
-        // P4.6 — budget EXPLICITE du run (ex. curator de revue mémoire, opts.maxPrice/maxTokens) :
-        // set_config_option best-effort (ignoré si le binaire ne connaît pas la clé — warn, jamais
-        // bloquant ; sinon rien). AUCUN budget par défaut pour les autres runs.
-        const optMaxPrice = Number(opts.maxPrice);
-        if (opts.maxPrice !== undefined && opts.maxPrice !== null && Number.isFinite(optMaxPrice) && optMaxPrice >= 0) {
-          await request('session/set_config_option', { sessionId: acpSessionId, configId: 'max_price', value: String(optMaxPrice) })
+        // P5.5 + P4.6 — budget EFFECTIF du run (runOpts.budget : explicite/job opts.maxPrice/
+        // maxTokens, ex. curator P4.6 ou job cron > platformBudgets[source] > v9.budgets global) :
+        // set_config_option max_price/max_tokens en best-effort (ignoré si le binaire ne
+        // connaît pas la clé — warn, jamais bloquant). 0 = pas de budget → rien envoyé (jamais
+        // de max_price 0). Si l'option est ignorée par le binaire, la surveillance serveur de
+        // l'usage (usage_update → checkBudgetUsage → arrêt 'stopped' sur dépassement) couvre.
+        const effMaxPrice = Number(runOpts.budget && runOpts.budget.maxPrice);
+        if (Number.isFinite(effMaxPrice) && effMaxPrice > 0) {
+          await request('session/set_config_option', { sessionId: acpSessionId, configId: 'max_price', value: String(effMaxPrice) })
             .catch((e) => logger.warn('set_config_option max_price ignoré:', String(e.message || e).slice(0, 120)));
         }
-        const optMaxTokens = Number(opts.maxTokens);
-        if (opts.maxTokens !== undefined && opts.maxTokens !== null && Number.isFinite(optMaxTokens) && optMaxTokens > 0) {
-          await request('session/set_config_option', { sessionId: acpSessionId, configId: 'max_tokens', value: String(Math.trunc(optMaxTokens)) })
+        const effMaxTokens = Number(runOpts.budget && runOpts.budget.maxTokens);
+        if (Number.isFinite(effMaxTokens) && effMaxTokens > 0) {
+          await request('session/set_config_option', { sessionId: acpSessionId, configId: 'max_tokens', value: String(Math.trunc(effMaxTokens)) })
             .catch((e) => logger.warn('set_config_option max_tokens ignoré:', String(e.message || e).slice(0, 120)));
         }
         // §48.5 — toolsets par source : `vibe-acp` n'a pas de flag CLI (vibe-acp --help),
