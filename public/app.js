@@ -1352,7 +1352,10 @@ function openStream(id) {
 
   es.addEventListener('hello', () => { /* accusé de réception : {sessionId} */ });
 
-  es.onopen = () => { refreshSessionQuiet(); };
+  // à l'ouverture (et à chaque reconnexion) : les demandes d'autorisation déjà en attente sur
+  // cette session sont affichées — sinon une demande émise pendant qu'on regardait une autre
+  // session restait invisible jusqu'à son expiration.
+  es.onopen = () => { refreshSessionQuiet(); loadPendingApprovals(id); };
 
   es.addEventListener('entry', (ev) => {
     let entry = null;
@@ -1611,6 +1614,18 @@ function removeApprovalCard(id) {
   approvalCards.delete(String(id));
   const box = byId('approvals-box');
   if (box && approvalCards.size === 0) box.hidden = true;
+}
+
+async function loadPendingApprovals(sessionId) {
+  let data = null;
+  try {
+    data = await api('/api/sessions/' + encodeURIComponent(sessionId) + '/approvals');
+  } catch { return; } // silencieux : le flux SSE reste la source des nouvelles demandes
+  if (state.currentSessionId !== sessionId) return; // session changée entre-temps
+  const list = data && Array.isArray(data.approvals) ? data.approvals : [];
+  for (const a of list) {
+    if (a && a.id != null && !approvalCards.has(String(a.id))) addApprovalCard(a);
+  }
 }
 
 function clearApprovalCards() {

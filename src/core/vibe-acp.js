@@ -620,6 +620,23 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit, appro
     runs.delete(runId);
     if (run.timer) clearTimeout(run.timer);
     if (run.subTimer) clearInterval(run.subTimer);
+    // Appels d'outils restés « en cours » (le fils n'a jamais envoyé leur tool_call_update final :
+    // autorisation expirée, refus en cascade, run arrêté…) → passés en échec, sinon l'UI les
+    // affiche indéfiniment en cours alors que plus rien ne tourne.
+    const sLive = store.getSession(run.sessionId);
+    if (sLive && Array.isArray(sLive.entries)) {
+      const prefix = 'acp-tool-' + runId + '-';
+      for (const e of sLive.entries.slice()) {
+        if (!e || typeof e.id !== 'string' || !e.id.startsWith(prefix)) continue;
+        if (e.status !== 'in_progress' && e.status !== 'pending') continue;
+        pushEntry(sLive, { ...e, status: 'failed', error: 'interrompu : le run s\'est terminé sans résultat pour cet appel (autorisation non accordée ou appel abandonné)', ts: Date.now() }, runId);
+      }
+    }
+    // Demandes d'autorisation encore ouvertes pour ce run : sans objet une fois le run fini
+    // (cartes retirées de l'UI, aucune entrée « Permission refusée » tardive).
+    if (approvals && typeof approvals.cancelRun === 'function') {
+      try { approvals.cancelRun(runId); } catch { /* best-effort */ }
+    }
     // P2.6 — flush final garanti : toutes les entrées streamées encore pendantes partent
     // en base (store.upsertEntry) AVANT la mise à jour de meta, quoi qu'il arrive
     // (fin normale, stop, erreur, kill du fils…)
@@ -780,6 +797,12 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit, appro
         && o.optionId === 'allow_once'
         && (o.kind === undefined || o.kind === 'allow_once'));
       const policy = permissionPolicy();
+      // nom lisible de l'outil : titre envoyé par le fils, sinon le nom de l'appel déjà reçu
+      // (tool_call du même toolCallId), sinon « outil »
+      const tcIdRaw = p.toolCall && typeof p.toolCall.toolCallId === 'string' ? p.toolCall.toolCallId : '';
+      const knownTool = tcIdRaw ? session.entries.find((e) => e && e.id === 'acp-tool-' + runId + '-' + tcIdRaw) : null;
+      const toolTitle = (p.toolCall && typeof p.toolCall.title === 'string' && p.toolCall.title)
+        || (knownTool && typeof knownTool.name === 'string' && knownTool.name) || '';
       // F2 (S2, critique) + F2b + S2c — SÛRETÉ PAR DÉFAUT : seule la policy EXPLICITE
       // « auto-approve » accepte automatiquement, et UNIQUEMENT sur une option strictement
       // cohérente — on émet alors TOUJOURS le LITTÉRAL optionId:'allow_once' (jamais un
@@ -801,7 +824,7 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit, appro
             id: crypto.randomUUID(),
             sessionId: String(session.id || ''),
             runId,
-            toolTitle: (p.toolCall && typeof p.toolCall.title === 'string') ? p.toolCall.title : '',
+            toolTitle,
             options,
             source: runOpts && runOpts.source,
             room: room ? { platform: room.platform, chatId: room.roomId } : null,
@@ -810,6 +833,7 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit, appro
           logger.warn('approbation interactive indisponible:', String((e && e.message) || e).slice(0, 150));
           decision = 'cancelled'; // fail-closed
         }
+        if (run.finished) return; // run terminé pendant l'attente : plus personne à qui répondre
         if (decision === 'allow_once') {
           // approuvé par un humain → selected, TOUJOURS le littéral 'allow_once'
           reply(msg.id, { outcome: { outcome: 'selected', optionId: 'allow_once' } });
@@ -832,7 +856,7 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit, appro
         detail: {
           kind: 'permission_denied',
           policy,
-          message: (p.toolCall && typeof p.toolCall.title === 'string' && p.toolCall.title) || 'outil',
+          message: toolTitle || 'outil',
         },
         state: { status: 'error' },
         ts: Date.now(),

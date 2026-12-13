@@ -338,6 +338,17 @@ function createApprovalsRegistry({ sse, audit, logger, timeoutSec }) {
     if (typeof fn === 'function') requestHandlers.push(fn);
   }
 
+  // Fin d'un run : ses demandes encore ouvertes sont annulées (décision 'cancelled', by
+  // 'run-ended') → carte retirée côté UI via 'permission-resolved'. @returns nb annulées.
+  function cancelRun(runId) {
+    if (!runId) return 0;
+    let n = 0;
+    for (const a of [...pending.values()]) {
+      if (a.runId === String(runId) && decide(a.id, 'cancelled', 'run-ended')) n++;
+    }
+    return n;
+  }
+
   function listPending(sessionId) {
     const out = [];
     for (const a of pending.values()) {
@@ -353,7 +364,7 @@ function createApprovalsRegistry({ sse, audit, logger, timeoutSec }) {
     return decided.get(id); // décision résolue (decided: true) ou undefined (inconnu → 404)
   }
 
-  return { request, decide, onRequest, emit, listPending, get };
+  return { request, decide, onRequest, emit, listPending, get, cancelRun };
 }
 
 function stripEntries(s) {
