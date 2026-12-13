@@ -97,6 +97,10 @@ import { searchSessions, snippetAround, entryIndexText, foldText, entryText } fr
 import { isBlockedIp, safeLookup } from './core/netguard.js'; // SSRF VULN-01 (définitions déplacées dans core/netguard.js)
 import { withLockSync } from './core/lock.js'; // M9 — verrou cross-process partagé avec l'API web
 import { readDoc, writeDoc, addEntry, patchEntry, removeEntry, maxCharsForKind, validateEntryContent, RE_KIND, MEMORY_KINDS } from './core/memory.js'; // v9 §48.1 + P4.1/P4.2/P4.3 — mémoire/persona des profils (entrées « § », plafonds, verrou, anti-injection) ; P4.5 : validateEntryContent à l'enfilage
+// P5.3/P5.4 — cron depuis le chat (parseur FR/EN, store partagé data/cron.json) + envoi de
+// messages vers une room gateway (outbox data/gateway-outbox.json livrée par le serveur)
+import { parseSchedule, parseScheduleText, parseCronExpr, nextRunFor, validateDelivery, validateTimezone } from './core/cron.js';
+import { PAIRING_PLATFORMS, normalizePairingState, gateApplies, isApproved } from './core/pairing.js'; // P5.4 — gate « room approuvée » côté pont (miroir de gateway.js)
 // v9 — self-improvement : vcw_skill_write ; P4.5 : validateSkillName/MAX_SKILL_CONTENT à l'enfilage
 import { writeSkillFile, validateSkillName, MAX_SKILL_CONTENT } from './core/skillsmd.js';
 // F4 (verify-p4) — AGENTS.md du contexte régénéré par le pont = MÊME construction que l'UI
@@ -1135,6 +1139,489 @@ function nativeCronList() {
   return { text: `Tâches planifiées (${jobs.length}) :\n\n${lines.join('\n\n')}` };
 }
 
+/* ================= P5.3 — cron depuis le chat (vcw_cron_create/update/pause/remove) =================
+ * Le pont écrit DIRECTEMENT dans le store partagé data/cron.json, sous verrou cross-process
+ * (<cron.json>.lock, withLockSync de core/lock.js — même mutex que features/cron.js) : le serveur
+ * recharge le fichier quand son mtime change (reloadIfChanged) → le job créé depuis le chat est
+ * visible au prochain tick et au prochain GET /api/cron. Schéma du job = celui de POST /api/cron.
+ * - schedule : chaîne FR/EN (« tous les jours à 9h », « dans 30 min », « every day at 9am »…) ou
+ *   expression cron (« 0 9 * * * ») ou objet { kind:'cron'|'interval'|'once', … } — parsé par le
+ *   parseur pur de core/cron.js (parseScheduleText) ;
+ * - delivery par défaut = la ROOM D'ORIGINE de la session du run (VCW_RUN_SESSION → ligne
+ *   sessions en base → colonne gateway = plateforme, chatId via data/gateway.json) →
+ *   { type:'gateway', platform, chatId } ; sans room gateway → { type:'session', sessionId } ;
+ * - INTERDIT depuis une session cron (VCW_RUN_SOURCE='cron:<jobId>' ou cron_job_id posé sur la
+ *   session) — pas de jobs qui créent des jobs — sauf settings.v9.cron.allowAgentScheduling=true
+ *   (lu à chaque appel depuis data/settings.json, éditable à chaud) ;
+ * - prompt validé (longueur + anti-injection light P4.3 via validateEntryContent). */
+const CRON_FILE = path.join(DATA_DIR, 'cron.json');
+const CRON_LOCK = CRON_FILE + '.lock';
+const CRON_MAX_JOBS = 200; // même plafond que POST /api/cron
+const CRON_MAX_PROMPT = 20_000; // idem features/cron.js
+const RE_JOB_NAME = /^[\p{L}\p{N}_ .-]{1,80}$/u;
+
+function loadCronJobs() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(CRON_FILE, 'utf8'));
+    const arr = Array.isArray(raw) ? raw : raw && Array.isArray(raw.jobs) ? raw.jobs : [];
+    return arr.filter((j) => j && typeof j === 'object' && RE_ID.test(String(j.id || '')));
+  } catch {
+    return [];
+  }
+}
+
+function saveCronJobs(jobs) {
+  try { fs.mkdirSync(path.dirname(CRON_FILE), { recursive: true }); } catch { /* ignore */ }
+  const tmp = `${CRON_FILE}.tmp-${randomUUID()}`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify({ jobs }, null, 2), { mode: 0o600 });
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, CRON_FILE);
+    try { fs.chmodSync(CRON_FILE, 0o600); } catch { /* ignore */ }
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw new Error(`persistance cron.json impossible: ${String((e && e.message) || e).slice(0, 120)}`);
+  }
+}
+
+// read-modify-write de data/cron.json en exclusion mutuelle cross-process (avec le serveur web)
+function mutateCron(fn) {
+  return withLockSync(CRON_LOCK, fn);
+}
+
+// P5.3 — schedule pour le store : { kind:'cron', expr } | { kind:'interval', everySec } |
+// { kind:'once', runAt } (le champ `parsed` — Sets — reste runtime-only, jamais persisté).
+function scheduleForStore(s) {
+  if (s.kind === 'cron') return { kind: 'cron', expr: s.expr };
+  if (s.kind === 'interval') return { kind: 'interval', everySec: s.everySec };
+  return { kind: 'once', runAt: s.runAt };
+}
+
+// Normalise l'argument `schedule` d'un outil vcw_cron_* : chaîne (texte FR/EN ou expr cron) ou
+// objet. Retourne { schedule } (forme parseSchedule) ou { error }.
+function normalizeScheduleArg(raw) {
+  if (typeof raw === 'string') {
+    const r = parseScheduleText(raw); // parseur pur FR/EN (core/cron.js)
+    if (!r.ok) return { error: r.error };
+    if (r.schedule.once) {
+      if (r.schedule.runAt <= Date.now()) return { error: 'job ponctuel dans le passé (runAt <= maintenant)' };
+      return { schedule: { kind: 'once', runAt: r.schedule.runAt } };
+    }
+    return { schedule: { kind: 'cron', expr: r.schedule.cron, parsed: parseCronExpr(r.schedule.cron) } };
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    let s;
+    try { s = parseSchedule(raw); } catch (e) { return { error: String((e && e.message) || e) }; }
+    if (s.kind === 'once' && s.runAt <= Date.now()) return { error: 'job ponctuel dans le passé (runAt <= maintenant)' };
+    return { schedule: s };
+  }
+  return { error: 'schedule requis (chaîne FR/EN, expression cron « 0 9 * * * », ou objet { kind, … })' };
+}
+
+// P5.3 — room gateway d'origine du run : VCW_RUN_SESSION → ligne sessions (colonne gateway) →
+// chatId via data/gateway.json (chats[<chatId>].sessionId === VCW_RUN_SESSION) ; repli env
+// VCW_RUN_SOURCE='gateway:<pf>:<chatId>' + VCW_RUN_CHAT. Retourne { platform, chatId } ou null.
+async function originGatewayRoom() {
+  await initSessionsStore();
+  let platform = '';
+  let chatId = RUN_CHAT_RAW;
+  if (SESSIONS_MODE === 'db' && STATE_DB && RUN_SESSION) {
+    try {
+      const row = STATE_DB.prepare('SELECT gateway FROM sessions WHERE id = ?').get(RUN_SESSION);
+      if (row && typeof row.gateway === 'string' && RE_RUN_PLATFORM.test(row.gateway)) platform = row.gateway;
+    } catch { /* repli env */ }
+  }
+  if (!platform) {
+    const src = runSource();
+    if (src.kind === 'gateway' && RE_RUN_PLATFORM.test(src.platform)) platform = src.platform;
+  }
+  if (platform && !chatId && RUN_SESSION) {
+    try {
+      const gw = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'gateway.json'), 'utf8'));
+      const chats = gw && gw[platform] && typeof gw[platform].chats === 'object' && !Array.isArray(gw[platform].chats) ? gw[platform].chats : null;
+      if (chats) {
+        for (const [rid, m] of Object.entries(chats)) {
+          if (m && m.sessionId === RUN_SESSION && RE_ID.test(rid)) { chatId = rid; break; }
+        }
+      }
+    } catch { /* gateway.json absent/illisible → repli env ci-dessous */ }
+  }
+  if (platform && chatId && RE_RUN_PLATFORM.test(platform) && RE_ID.test(chatId)) return { platform, chatId };
+  const src = runSource();
+  if (src.kind === 'gateway' && src.platform && src.chatId) return { platform: src.platform, chatId: src.chatId };
+  return null;
+}
+
+// P5.3 — le run courant est-il une session cron ? env VCW_RUN_SOURCE='cron:<jobId>' OU ligne
+// sessions avec cron_job_id renseigné (VCW_RUN_SESSION).
+async function isCronRun() {
+  if (runSource().kind === 'cron') return true;
+  await initSessionsStore();
+  if (SESSIONS_MODE === 'db' && STATE_DB && RUN_SESSION) {
+    try {
+      const row = STATE_DB.prepare('SELECT cron_job_id AS cronJobId FROM sessions WHERE id = ?').get(RUN_SESSION);
+      if (row && row.cronJobId) return true;
+    } catch { /* ignore */ }
+  }
+  return false;
+}
+
+// settings.v9.cron.allowAgentScheduling (lu à chaque appel depuis data/settings.json — à chaud)
+function allowAgentScheduling() {
+  const v9 = readSettingsV9();
+  const c = v9 && typeof v9.cron === 'object' && !Array.isArray(v9.cron) ? v9.cron : null;
+  return !!(c && c.allowAgentScheduling === true);
+}
+
+// Valide le prompt d'un job cron (longueur + anti-injection light P4.3). Retourne null si OK,
+// sinon le message d'erreur.
+function validateCronPrompt(prompt) {
+  if (typeof prompt !== 'string' || !prompt.trim()) return 'prompt requis (chaîne non vide)';
+  if (prompt.length > CRON_MAX_PROMPT) return `prompt trop long (> ${CRON_MAX_PROMPT} car.)`;
+  try {
+    validateEntryContent(prompt); // mêmes motifs que la mémoire (injection, secrets, invisibles)
+  } catch (e) {
+    return `prompt rejeté (anti-injection) : ${String((e && e.message) || e).slice(0, 200)}`;
+  }
+  return null;
+}
+
+// Résout la delivery d'un job créé depuis le chat : args.delivery explicite (validé) ou défaut =
+// room d'origine gateway, sinon session courante. Retourne { delivery } ou { error }.
+async function resolveCronDelivery(args) {
+  if (args && args.delivery !== undefined && args.delivery !== null && args.delivery !== '') {
+    let d;
+    try {
+      d = validateDelivery(args.delivery); // core/cron.js (whitelist plateformes, chatId RE_ID)
+    } catch (e) {
+      return { error: `delivery invalide : ${String((e && e.message) || e)}` };
+    }
+    if (d.type === 'session' && d.sessionId) {
+      await initSessionsStore();
+      const known = SESSIONS_MODE === 'db' && STATE_DB
+        ? STATE_DB.prepare('SELECT id FROM sessions WHERE id = ?').get(d.sessionId)
+        : null;
+      if (!known) return { error: `delivery.sessionId inconnu : ${d.sessionId}` };
+    }
+    return { delivery: d };
+  }
+  const room = await originGatewayRoom();
+  if (room) return { delivery: { type: 'gateway', platform: room.platform, chatId: room.chatId } };
+  return { delivery: { type: 'session', sessionId: RUN_SESSION || null } };
+}
+
+function fmtScheduleText(s) {
+  if (!s) return '(invalide)';
+  if (s.kind === 'once') return `ponctuel runAt=${new Date(s.runAt).toISOString()}`;
+  if (s.kind === 'interval') return `toutes les ${s.everySec} s`;
+  return `cron « ${s.expr} »`;
+}
+
+function fmtDeliveryText(d) {
+  if (!d) return 'session (auto)';
+  if (d.type === 'gateway') return `room ${d.platform}:${d.chatId}`;
+  return `session ${d.sessionId || '(auto)'}`;
+}
+
+async function nativeCronCreate(args) {
+  // P5.3 — interdit depuis une session cron (pas de jobs qui créent des jobs), sauf réglage explicite
+  if (await isCronRun() && !allowAgentScheduling()) {
+    return {
+      isError: true,
+      text: `vcw_cron_create refusé : ce run est une session cron (${RUN_SOURCE_RAW || 'cron_job_id posé sur la session'}) — un job cron ne peut pas planifier d'autres jobs (anti-récursion). Réglage explicite possible : settings.v9.cron.allowAgentScheduling=true`,
+    };
+  }
+  const name = String((args && args.name) || '').trim();
+  if (!RE_JOB_NAME.test(name)) return { isError: true, text: 'name invalide (1..80 car., lettres/chiffres/_/espace/.-)' };
+  const promptErr = validateCronPrompt(String((args && args.prompt) || ''));
+  if (promptErr) return { isError: true, text: promptErr };
+  const prompt = String(args.prompt);
+  const sched = normalizeScheduleArg(args && args.schedule);
+  if (sched.error) return { isError: true, text: `schedule invalide : ${sched.error}` };
+  let tz = null;
+  if (args && args.timezone !== undefined && args.timezone !== null && args.timezone !== '') {
+    try { tz = validateTimezone(String(args.timezone)); } catch (e) { return { isError: true, text: `timezone invalide : ${String((e && e.message) || e)}` }; }
+  }
+  const del = await resolveCronDelivery(args);
+  if (del.error) return { isError: true, text: del.error };
+  const enabled = args && args.enabled !== undefined ? Boolean(args.enabled) : true;
+  return mutateCron(() => {
+    const jobs = loadCronJobs();
+    if (jobs.length >= CRON_MAX_JOBS) return { isError: true, text: `trop de jobs cron (max ${CRON_MAX_JOBS})` };
+    const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+    const job = {
+      id: randomUUID(),
+      name,
+      prompt,
+      schedule: scheduleForStore(sched.schedule),
+      sessionId: null,
+      deliver: null, // §24 legacy — la livraison v9 passe par `delivery`
+      delivery: del.delivery,
+      freshSession: true, // F16/B13
+      timezone: tz,
+      enabled,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      nextRunAt: enabled ? nextRunFor(sched.schedule, now, tz) : null,
+      lastRunAt: null,
+      lastRunId: null,
+      lastStatus: null,
+      lastError: null,
+      runCount: 0,
+      history: [],
+    };
+    jobs.push(job);
+    saveCronJobs(jobs);
+    // audit-like sur stderr : ids uniquement, JAMAIS le prompt
+    log(`vcw_cron_create: job ${job.id} « ${name} » créé (delivery=${fmtDeliveryText(del.delivery)}, schedule=${fmtScheduleText(sched.schedule)})`);
+    return {
+      text:
+        `Job cron créé : id=${job.id} « ${name} »\n` +
+        `schedule : ${fmtScheduleText(sched.schedule)}\n` +
+        `prochaine exécution : ${job.nextRunAt ? new Date(job.nextRunAt).toISOString() : '— (désactivé)'}\n` +
+        `livraison : ${fmtDeliveryText(del.delivery)}\n` +
+        `enabled : ${job.enabled}`,
+    };
+  });
+}
+
+async function nativeCronUpdate(args) {
+  if (await isCronRun() && !allowAgentScheduling()) {
+    return { isError: true, text: 'vcw_cron_update refusé depuis une session cron (sauf settings.v9.cron.allowAgentScheduling=true)' };
+  }
+  const id = String((args && args.id) || '').trim();
+  if (!RE_ID.test(id)) return { isError: true, text: 'id invalide (^[A-Za-z0-9_-]{1,64}$)' };
+  return mutateCron(() => {
+    const jobs = loadCronJobs();
+    const job = jobs.find((j) => j && j.id === id);
+    if (!job) return { isError: true, text: `job « ${id} » introuvable` };
+    if (args.name !== undefined) {
+      const name = String(args.name).trim();
+      if (!RE_JOB_NAME.test(name)) return { isError: true, text: 'name invalide (1..80 car., lettres/chiffres/_/espace/.-)' };
+      job.name = name;
+    }
+    if (args.prompt !== undefined) {
+      const promptErr = validateCronPrompt(String(args.prompt));
+      if (promptErr) return { isError: true, text: promptErr };
+      job.prompt = String(args.prompt);
+    }
+    if (args.schedule !== undefined) {
+      const sched = normalizeScheduleArg(args.schedule);
+      if (sched.error) return { isError: true, text: `schedule invalide : ${sched.error}` };
+      job.schedule = scheduleForStore(sched.schedule);
+    }
+    if (args.timezone !== undefined) {
+      if (args.timezone === null || args.timezone === '') job.timezone = null;
+      else {
+        try { job.timezone = validateTimezone(String(args.timezone)); } catch (e) { return { isError: true, text: `timezone invalide : ${String((e && e.message) || e)}` }; }
+      }
+    }
+    if (args.delivery !== undefined) {
+      if (args.delivery === null || args.delivery === '') job.delivery = { type: 'session', sessionId: null };
+      else {
+        let d;
+        try { d = validateDelivery(args.delivery); } catch (e) { return { isError: true, text: `delivery invalide : ${String((e && e.message) || e)}` }; }
+        job.delivery = d;
+      }
+    }
+    if (args.enabled !== undefined) job.enabled = Boolean(args.enabled);
+    job.updatedAt = new Date().toISOString();
+    try {
+      job.nextRunAt = job.enabled ? nextRunFor(parseSchedule(job.schedule), Date.now(), job.timezone || null) : null;
+    } catch { job.nextRunAt = null; }
+    saveCronJobs(jobs);
+    log(`vcw_cron_update: job ${id} mis à jour (enabled=${job.enabled})`);
+    return {
+      text: `Job ${id} « ${job.name} » mis à jour : schedule=${fmtScheduleText(job.schedule)}, enabled=${job.enabled}, prochaine exécution=${job.nextRunAt ? new Date(job.nextRunAt).toISOString() : '—'}, livraison=${fmtDeliveryText(job.delivery)}`,
+    };
+  });
+}
+
+async function nativeCronPause(args) {
+  if (await isCronRun() && !allowAgentScheduling()) {
+    return { isError: true, text: 'vcw_cron_pause refusé depuis une session cron (sauf settings.v9.cron.allowAgentScheduling=true)' };
+  }
+  const id = String((args && args.id) || '').trim();
+  if (!RE_ID.test(id)) return { isError: true, text: 'id invalide (^[A-Za-z0-9_-]{1,64}$)' };
+  return mutateCron(() => {
+    const jobs = loadCronJobs();
+    const job = jobs.find((j) => j && j.id === id);
+    if (!job) return { isError: true, text: `job « ${id} » introuvable` };
+    job.enabled = false;
+    job.nextRunAt = null;
+    job.updatedAt = new Date().toISOString();
+    saveCronJobs(jobs);
+    log(`vcw_cron_pause: job ${id} désactivé`);
+    return { text: `Job ${id} « ${job.name} » désactivé (pause). Reprendre : vcw_cron_update { id, enabled: true }.` };
+  });
+}
+
+async function nativeCronRemove(args) {
+  if (await isCronRun() && !allowAgentScheduling()) {
+    return { isError: true, text: 'vcw_cron_remove refusé depuis une session cron (sauf settings.v9.cron.allowAgentScheduling=true)' };
+  }
+  const id = String((args && args.id) || '').trim();
+  if (!RE_ID.test(id)) return { isError: true, text: 'id invalide (^[A-Za-z0-9_-]{1,64}$)' };
+  return mutateCron(() => {
+    const jobs = loadCronJobs();
+    const i = jobs.findIndex((j) => j && j.id === id);
+    if (i < 0) return { isError: true, text: `job « ${id} » introuvable` };
+    const [job] = jobs.splice(i, 1);
+    saveCronJobs(jobs);
+    log(`vcw_cron_remove: job ${id} supprimé`);
+    return { text: `Job ${id} « ${job.name} » supprimé.` };
+  });
+}
+
+/* ================= P5.4 — vcw_send_message : envoi vers une room approuvée =================
+ * Le pont (process fils) n'a NI le token serveur NI les tokens bot (denylist env) : il dépose le
+ * message dans l'OUTBOX data/gateway-outbox.json (verrou cross-process <fichier>.lock) et le
+ * SERVEUR le livre via sendToPlatform (export gateway.js §48.2 — gate de livraison S1d re-vérifié
+ * à l'envoi, voir le poller d'outbox dans features/gateway.js).
+ * - par défaut, seule la ROOM D'ORIGINE de la session du run est autorisée (même règle que la
+ *   delivery cron) ; une autre room exige le réglage explicite settings.v9.sendMessage.allowAnyRoom=true ;
+ * - la room doit être approuvée (miroir du gate gateway.js : allowlist H2
+ *   VIBECODEWEB_GATEWAY_ALLOWED_CHATS + pairing.json gateApplies/isApproved, pairing désactivé
+ *   si VIBECODEWEB_PAIRING=0) → sinon refus explicite ;
+ * - plafond de messages PAR RUN (compteur in-memory par runId/session, défaut 10, max 100 ;
+ *   réglable settings.v9.sendMessage.maxPerRun) → au-delà isError. */
+const OUTBOX_FILE = path.join(DATA_DIR, 'gateway-outbox.json');
+const OUTBOX_LOCK = OUTBOX_FILE + '.lock';
+const SEND_MAX_PER_RUN = 10;
+const SEND_TEXT_MAX = 20_000;
+const OUTBOX_MAX_PENDING = 500;
+const OUTBOX_KEEP_DONE = 100;
+const sendCountByRun = new Map(); // runKey (sessionId | source) → nb d'envois de CE process pont
+
+function loadOutbox() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(OUTBOX_FILE, 'utf8'));
+    const arr = raw && Array.isArray(raw.messages) ? raw.messages : [];
+    return { messages: arr.filter((m) => m && typeof m === 'object' && typeof m.id === 'string') };
+  } catch {
+    return { messages: [] };
+  }
+}
+
+function saveOutbox(ob) {
+  try { fs.mkdirSync(path.dirname(OUTBOX_FILE), { recursive: true }); } catch { /* ignore */ }
+  const tmp = `${OUTBOX_FILE}.tmp-${randomUUID()}`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(ob, null, 2), { mode: 0o600 });
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, OUTBOX_FILE);
+    try { fs.chmodSync(OUTBOX_FILE, 0o600); } catch { /* ignore */ }
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw new Error(`persistance gateway-outbox.json impossible: ${String((e && e.message) || e).slice(0, 120)}`);
+  }
+}
+
+function sendMessageSettings() {
+  const v9 = readSettingsV9();
+  const sm = v9 && typeof v9.sendMessage === 'object' && !Array.isArray(v9.sendMessage) ? v9.sendMessage : null;
+  return sm || {};
+}
+
+// Gate « room approuvée » côté pont (miroir de deliveryGateDenies, gateway.js, sans le userId) :
+// retourne null si OK, sinon la raison du refus.
+function roomSendGate(platform, chatId) {
+  if (!PAIRING_PLATFORMS.includes(platform)) return 'platform-inconnue';
+  // H2 — allowlist VIBECODEWEB_GATEWAY_ALLOWED_CHATS (même parsing CSV « platform:roomId,… »)
+  const csv = String(process.env.VIBECODEWEB_GATEWAY_ALLOWED_CHATS || '').trim();
+  if (csv) {
+    const set = new Set();
+    for (const part of csv.split(',')) {
+      const e = part.trim();
+      if (!e) continue;
+      const sep = e.indexOf(':');
+      if (sep > 0) set.add(`${e.slice(0, sep).trim().toLowerCase()}:${e.slice(sep + 1).trim()}`);
+    }
+    if (set.size > 0 && !set.has(`${platform}:${chatId}`)) return 'room-not-allowed';
+  }
+  // pairing : barrière active sauf VIBECODEWEB_PAIRING=0 (même règle que gateway.js)
+  if (String(process.env.VIBECODEWEB_PAIRING || '') !== '0') {
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'pairing.json'), 'utf8'));
+      const st = normalizePairingState(raw);
+      if (gateApplies(st, true) && !isApproved(st, platform, chatId)) return 'not-approved';
+    } catch { /* pairing.json absent → barrière non initialisée : on laisse le gate serveur décider à la livraison */ }
+  }
+  return null;
+}
+
+async function nativeSendMessage(args) {
+  const text = String((args && args.text) || '');
+  if (!text.trim()) return { isError: true, text: 'text requis (chaîne non vide)' };
+  if (text.length > SEND_TEXT_MAX) return { isError: true, text: `text trop long (> ${SEND_TEXT_MAX} car.)` };
+  const platform = String((args && args.platform) || '').trim().toLowerCase();
+  const chatId = String((args && args.chatId) || '').trim();
+  const room = await originGatewayRoom();
+  let target;
+  if (platform || chatId) {
+    if (!platform || !chatId) return { isError: true, text: 'platform et chatId sont requis tous les deux (ou aucun : la room d\'origine est utilisée)' };
+    if (!RE_RUN_PLATFORM.test(platform)) return { isError: true, text: `platform invalide (${PAIRING_PLATFORMS.join('|')})` };
+    if (!RE_ID.test(chatId)) return { isError: true, text: 'chatId invalide (^[A-Za-z0-9_-]{1,64}$)' };
+    target = { platform, chatId };
+  } else {
+    if (!room) {
+      return { isError: true, text: 'aucune room d\'origine gateway pour ce run (session web ?) — pour envoyer vers une room explicite, passez platform+chatId (soumis au réglage settings.v9.sendMessage.allowAnyRoom)' };
+    }
+    target = room;
+  }
+  const sm = sendMessageSettings();
+  const allowAnyRoom = sm.allowAnyRoom === true;
+  // limité par défaut à la room d'origine de la session
+  const isOrigin = room && target.platform === room.platform && target.chatId === room.chatId;
+  if (!isOrigin && !allowAnyRoom) {
+    return {
+      isError: true,
+      text: `envoi refusé : room ${target.platform}:${target.chatId} ≠ room d'origine de cette session${room ? ` (${room.platform}:${room.chatId})` : ' (aucune)'} — une autre room exige le réglage explicite settings.v9.sendMessage.allowAnyRoom=true`,
+    };
+  }
+  // room approuvée ?
+  const why = roomSendGate(target.platform, target.chatId);
+  if (why) {
+    return { isError: true, text: `envoi refusé : room ${target.platform}:${target.chatId} non approuvée (${why}) — approuvez-la d'abord (pairing) ou ajustez l'allowlist VIBECODEWEB_GATEWAY_ALLOWED_CHATS` };
+  }
+  // plafond de messages par run (compteur in-memory par runKey = session/source de CE pont)
+  const max = Number.isInteger(sm.maxPerRun) ? Math.min(100, Math.max(1, sm.maxPerRun)) : SEND_MAX_PER_RUN;
+  const runKey = RUN_SESSION || RUN_SOURCE_RAW || 'noctx';
+  const n = (sendCountByRun.get(runKey) || 0) + 1;
+  if (n > max) return { isError: true, text: `plafond de messages atteint pour ce run (${max} max) — ce ${n}e envoi est refusé` };
+  const msg = {
+    id: 'gm-' + randomUUID(),
+    platform: target.platform,
+    chatId: target.chatId,
+    text: text.slice(0, SEND_TEXT_MAX),
+    sessionId: RUN_SESSION || null,
+    source: RUN_SOURCE_RAW || null,
+    createdAt: new Date().toISOString(),
+    status: 'pending',
+    attempts: 0,
+  };
+  try {
+    withLockSync(OUTBOX_LOCK, () => {
+      const ob = loadOutbox();
+      ob.messages.push(msg);
+      // ring buffer : 500 pending max, 100 dernières finalisées conservées
+      const pending = ob.messages.filter((m) => m.status === 'pending' || m.status === 'sending');
+      const done = ob.messages.filter((m) => m.status !== 'pending' && m.status !== 'sending');
+      ob.messages = [...pending.slice(-OUTBOX_MAX_PENDING), ...done.slice(-OUTBOX_KEEP_DONE)];
+      saveOutbox(ob);
+    });
+  } catch (e) {
+    return { isError: true, text: `envoi impossible (outbox indisponible) : ${String((e && e.message) || e).slice(0, 160)}` };
+  }
+  sendCountByRun.set(runKey, n);
+  // stderr : ids + room uniquement, JAMAIS le contenu du message
+  log(`vcw_send_message: ${msg.id} enfilé vers ${target.platform}:${target.chatId} (run ${runKey}, ${n}/${max})`);
+  return {
+    text: `Message mis en file pour livraison vers ${target.platform}:${target.chatId} (id=${msg.id}, ${n}/${max} pour ce run) — le serveur le livre via sendToPlatform (gate de livraison re-vérifié à l'envoi).`,
+  };
+}
+
 /* ================= Kanban façon Hermes (data/kanban.json) =================
  * L'agent pilote lui-même le tableau de tâches : lister, prendre la prochaine tâche (next),
  * la claim, la déplacer de statut, en créer. Écriture atomique 0600 (même fichier que l'API web
@@ -1845,6 +2332,67 @@ const NATIVE_TOOLS = [
     description: 'Liste les tâches planifiées (cron) de ce serveur Skiron : planning, prochaine exécution, dernier run, prompt.',
     inputSchema: { type: 'object', properties: {} },
     run: nativeCronList,
+  },
+  {
+    name: 'vcw_cron_create',
+    description: 'Crée une tâche planifiée (cron) depuis le chat (P5.3) : le prompt est exécuté périodiquement et le résultat est livré par défaut dans la room d\'origine de cette session. schedule accepte une expression cron (« 0 9 * * * ») ou du langage naturel FR/EN (« tous les jours à 9h », « en semaine à 9h30 », « toutes les 5 min », « dans 30 min » (job ponctuel), « every day at 9am », « weekdays at 9:00 », « every 5 minutes », « in 2 hours »…). Écrit data/cron.json sous verrou cross-process (vu aussi par l\'UI /api/cron). INTERDIT depuis une session cron (pas de jobs qui créent des jobs) sauf settings.v9.cron.allowAgentScheduling=true.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'nom du job (1..80 car.)' },
+        prompt: { type: 'string', description: 'prompt exécuté à chaque run (1..20000 car., « {{now}} » = horodatage du run)' },
+        schedule: { type: 'string', description: 'planification : expression cron 5 champs OU texte FR/EN (« tous les jours à 9h », « dans 30 min », « every day at 9am »…) — accepte aussi un objet { kind, expr|everySec|runAt }' },
+        delivery: { type: 'object', description: 'livraison explicite { type:\'gateway\', platform, chatId } (défaut : room d\'origine de cette session) ou { type:\'session\', sessionId }' },
+        timezone: { type: 'string', description: 'fuseau IANA du job (ex. Europe/Paris, défaut = heure du serveur)' },
+        enabled: { type: 'boolean', description: 'actif dès la création (défaut true)' },
+      },
+      required: ['name', 'prompt', 'schedule'],
+    },
+    run: nativeCronCreate,
+  },
+  {
+    name: 'vcw_cron_update',
+    description: 'Met à jour une tâche planifiée (P5.3) : name/prompt/schedule/delivery/timezone/enabled partiels ; recalcule la prochaine exécution. schedule accepte la même forme que vcw_cron_create. Interdit depuis une session cron sauf allowAgentScheduling.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'id du job' },
+        name: { type: 'string' },
+        prompt: { type: 'string' },
+        schedule: { type: 'string', description: 'texte FR/EN, expr cron, ou objet { kind, … }' },
+        delivery: { type: 'object', description: '{ type:\'gateway\', platform, chatId } | { type:\'session\', sessionId } | null (reset défaut)' },
+        timezone: { type: 'string', description: 'fuseau IANA ou null' },
+        enabled: { type: 'boolean' },
+      },
+      required: ['id'],
+    },
+    run: nativeCronUpdate,
+  },
+  {
+    name: 'vcw_cron_pause',
+    description: 'Désactive une tâche planifiée (P5.3) — reprendre avec vcw_cron_update { id, enabled: true }. Interdit depuis une session cron sauf allowAgentScheduling.',
+    inputSchema: { type: 'object', properties: { id: { type: 'string', description: 'id du job' } }, required: ['id'] },
+    run: nativeCronPause,
+  },
+  {
+    name: 'vcw_cron_remove',
+    description: 'Supprime une tâche planifiée (P5.3). Interdit depuis une session cron sauf allowAgentScheduling.',
+    inputSchema: { type: 'object', properties: { id: { type: 'string', description: 'id du job' } }, required: ['id'] },
+    run: nativeCronRemove,
+  },
+  {
+    name: 'vcw_send_message',
+    description: 'Envoie un message texte vers une room gateway (telegram|discord|slack|whatsapp) approuvée (P5.4) : par défaut UNIQUEMENT la room d\'origine de cette session (autre room → réglage settings.v9.sendMessage.allowAnyRoom=true), room approuvée requise (pairing/allowlist), plafond de 10 messages par run (settings.v9.sendMessage.maxPerRun). La livraison effective est faite par le serveur via sendToPlatform (gate re-vérifié à l\'envoi).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'contenu du message (1..20000 car.)' },
+        platform: { type: 'string', description: 'plateforme cible (défaut : celle de la room d\'origine) — requis avec chatId si room explicite' },
+        chatId: { type: 'string', description: 'id de la room cible (défaut : room d\'origine de cette session)' },
+      },
+      required: ['text'],
+    },
+    run: nativeSendMessage,
   },
   {
     name: 'vcw_kanban_list',

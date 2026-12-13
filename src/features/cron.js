@@ -70,6 +70,17 @@
  *
  * Sécurité : prompt jamais loggué (audit = id + nom du job uniquement) ; ids validés RE_ID ;
  * workdir validé contre allowedDirs (realpath + préfixe) ; tailles plafonnées. Zéro dépendance.
+ *
+ * P5.3 (vague 5a) :
+ *  - le store data/cron.json est partagé avec le PONT MCP (outils vcw_cron_create/update/pause/
+ *    remove de src/mcp-tools-server.js, process séparé) : chaque lecture-modification-écriture
+ *    passe par le verrou cross-process <cron.json>.lock (withLockSync, core/lock.js) et le
+ *    fichier est rechargé quand son mtime change (reloadIfChanged) — un job créé depuis le chat
+ *    est visible au prochain tick et au prochain GET /api/cron ;
+ *  - schedule kind 'once' (job ponctuel, ex. « dans 30 min » parsé par core/cron.js) : le job est
+ *    consommé après son exécution (enabled=false) ou au boot si l'échéance est passée ;
+ *  - marqueur [SILENT] dans la réponse du run → AUCUNE livraison (audité « silent »), sinon le
+ *    marqueur est retiré du texte livré.
  */
 
 import fs from 'node:fs';
@@ -90,6 +101,7 @@ import {
   EXECUTIONS_MAX,
 } from '../core/cron.js';
 import { saveSessionMeta } from '../core/store.js'; // F16/B13 — archivage meta-only des anciennes sessions dédiées
+import { withLockSync } from '../core/lock.js'; // P5.3 — verrou cross-process sur data/cron.json (écrit aussi par le pont MCP : outils vcw_cron_*)
 // §48.2 (bloc B2) — gateway.js fournit `export async function sendToPlatform(ctx, platform, chatId, text, opts = {})`
 // et, pour F9 (B6), `export function lastRunAssistantText(ctx, store, sessionId, runId, afterSeq)`.
 // Import en namespace (et non nommé) pour tolérer l'absence provisoire de l'export : un import nommé
@@ -126,7 +138,12 @@ const MAX_JOBS = 200;
 
 function createCronStore(ctx) {
   const file = path.join(dataDir(ctx), 'cron.json');
+  // P5.3 — le pont MCP (process séparé, outils vcw_cron_*) écrit data/cron.json AUSSI : chaque
+  // lecture-modification-écriture passe par le verrou cross-process <cron.json>.lock, et on
+  // recharge le fichier quand son mtime a changé (job créé/modifié par le pont entre deux ticks).
+  const lockFile = file + '.lock';
   let jobs = [];
+  let lastMtimeMs = -1;
 
   function load() {
     try {
@@ -148,9 +165,21 @@ function createCronStore(ctx) {
         try { parseSchedule(j.schedule); } catch { j.enabled = false; j.__invalidSchedule = true; }
       }
       try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
+      try { lastMtimeMs = fs.statSync(file).mtimeMs; } catch { /* ignore */ }
     } catch {
       jobs = [];
+      lastMtimeMs = -1;
     }
+  }
+
+  // Recharge le fichier si un autre process (pont MCP vcw_cron_*) l'a modifié depuis notre lecture.
+  // Fichier absent → on garde l'état courant (ne PAS vider : le fichier peut être en cours de
+  // remplacement atomique tmp+rename côté pont).
+  function reloadIfChanged() {
+    try {
+      const st = fs.statSync(file);
+      if (st.mtimeMs !== lastMtimeMs) load();
+    } catch { /* fichier absent : rien à recharger */ }
   }
 
   function persist() {
@@ -161,6 +190,7 @@ function createCronStore(ctx) {
       fs.chmodSync(tmp, 0o600);
       fs.renameSync(tmp, file);
       try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
+      try { lastMtimeMs = fs.statSync(file).mtimeMs; } catch { /* ignore */ }
     } catch (e) {
       try { fs.unlinkSync(tmp); } catch { /* ignore */ }
       throw new HttpError(500, 'internal', `persistance cron.json impossible: ${String(e.message).slice(0, 120)}`);
@@ -171,23 +201,30 @@ function createCronStore(ctx) {
 
   return {
     file,
-    list: () => jobs,
-    get: (id) => jobs.find((j) => j && j.id === id) || null,
+    lockFile,
+    list: () => withLockSync(lockFile, () => { reloadIfChanged(); return jobs; }),
+    get: (id) => withLockSync(lockFile, () => { reloadIfChanged(); return jobs.find((j) => j && j.id === id) || null; }),
     save(job) {
-      const i = jobs.findIndex((j) => j && j.id === job.id);
-      if (i >= 0) jobs[i] = job;
-      else jobs.push(job);
-      persist();
-      return job;
+      return withLockSync(lockFile, () => {
+        reloadIfChanged(); // ne jamais écraser un job écrit par le pont entre-temps
+        const i = jobs.findIndex((j) => j && j.id === job.id);
+        if (i >= 0) jobs[i] = job;
+        else jobs.push(job);
+        persist();
+        return job;
+      });
     },
     remove(id) {
-      const i = jobs.findIndex((j) => j && j.id === id);
-      if (i < 0) return false;
-      jobs.splice(i, 1);
-      persist();
-      return true;
+      return withLockSync(lockFile, () => {
+        reloadIfChanged();
+        const i = jobs.findIndex((j) => j && j.id === id);
+        if (i < 0) return false;
+        jobs.splice(i, 1);
+        persist();
+        return true;
+      });
     },
-    persistAll: persist,
+    persistAll: () => withLockSync(lockFile, () => { reloadIfChanged(); persist(); }),
   };
 }
 
@@ -584,6 +621,12 @@ async function runJob(ctx, store, rt, job, { manual = false, ip = 'cron' } = {})
   try {
     job.nextRunAt = job.enabled ? nextRunFor(job.schedule, Date.now(), job.timezone || null) : null;
   } catch { job.nextRunAt = null; } // schedule illisible : plus d'exécution auto
+  // P5.3 — job ponctuel (schedule kind 'once', créé ex. via vcw_cron_create « dans 30 min ») :
+  // le run est lancé → le job est CONSOMMÉ : désactivé, plus de prochaine exécution
+  if (job.schedule && job.schedule.kind === 'once') {
+    job.enabled = false;
+    job.nextRunAt = null;
+  }
   job.updatedAt = nowIso;
   store.save(job);
   // v9 §48.3 — exécution « pendante » : finalisée (status/endedAt/durationMs) par le hook onRunFinished,
@@ -618,6 +661,15 @@ export function register(ctx) {
   for (const job of store.list()) {
     if (job.__invalidSchedule && logger) {
       logger.error(`cron: job ${job.id} « ${job.name} » — schedule illisible (fichier édité à la main ?), job désactivé`);
+    }
+    // P5.3 — job ponctuel (once) dont le runAt est passé (ex. serveur arrêté pendant l'échéance)
+    // → consommé au boot : désactivé, jamais exécuté
+    if (job.enabled && job.schedule && job.schedule.kind === 'once' && Number.isFinite(job.schedule.runAt) && job.schedule.runAt <= Date.now()) {
+      job.enabled = false;
+      job.nextRunAt = null;
+      bootFixed++;
+      if (logger) logger.warn(`cron: job ponctuel ${job.id} « ${job.name} » — échéance passée pendant l'arrêt, job désactivé`);
+      continue;
     }
     if (job.enabled && (!Number.isFinite(job.nextRunAt) || job.nextRunAt <= 0)) {
       try {
@@ -727,10 +779,20 @@ export function register(ctx) {
         rt.runSeqBefore.delete(execRunId);
         // P2.10 — transcript lu depuis le store (getEntries/lastEntries), pas session.entries
         const text = gatewayModule.lastRunAssistantText(ctx, ctx.store, session.id, execRunId, seqBefore) || 'run terminé sans réponse';
+        // P5.3 — marqueur [SILENT] : si la réponse du run le contient → AUCUNE livraison (ni
+        // delivery gateway v9 ni deliver legacy §24), audité « silent » (jamais de contenu) ;
+        // sinon le marqueur est retiré du texte livré (défensif : il ne devrait plus rester).
+        const RE_SILENT = /\[\s*silent\s*\]/i;
+        if (RE_SILENT.test(text)) {
+          auditCall(ctx, 'cron', 'cron.deliver', `${job.id}:silent`, 'silent-no-delivery'); // jamais de contenu
+          if (logger) logger.info(`cron job ${job.id}: réponse [SILENT] — aucune livraison`);
+          return;
+        }
+        const deliverText = text.replace(RE_SILENT, '').trim();
         const d = job.delivery;
         if (d && d.type === 'gateway') {
           // v9 §48.3 — livraison via sendToPlatform(ctx, platform, chatId, text) importé de ./gateway.js (§48.2)
-          Promise.resolve(sendToPlatform(ctx, d.platform, d.chatId, text, { label: d.label || null, jobId: job.id }))
+          Promise.resolve(sendToPlatform(ctx, d.platform, d.chatId, deliverText, { label: d.label || null, jobId: job.id }))
             .then((ok) => {
               // audit = ids uniquement, jamais le contenu du message
               auditCall(ctx, 'cron', 'cron.deliver', `${job.id}:${d.platform}:${d.chatId}`, ok ? 'sent' : 'failed');
@@ -741,7 +803,7 @@ export function register(ctx) {
         if (!job.deliver || typeof ctx.gatewaySend !== 'function') return;
         // §24 — livraison historique (champ deliver)
         Promise.resolve(
-          ctx.gatewaySend(job.deliver.platform, job.deliver.roomId, text)
+          ctx.gatewaySend(job.deliver.platform, job.deliver.roomId, deliverText)
         ).then((ok) => {
           auditCall(ctx, 'cron', 'cron.deliver', `${job.id}:${job.deliver.platform}:${job.deliver.roomId}`, ok ? 'sent' : 'failed');
         }).catch(() => {});

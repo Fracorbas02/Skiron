@@ -166,7 +166,10 @@ import { HttpError, RE_ID, wrap, auditCall, sendJson, dataDir, validateWorkdir }
 // P4.5 — file de validation memory_pending : helpers partagés avec les routes web
 // (features/memory.js n'importe pas gateway.js → aucun cycle)
 // P4.8 — consumeMemoryTouched : marqueur « mémoire touchée pendant le run » (notification fin de run)
-import { listPendingRows, getPendingRow, deletePendingRow, applyPendingRow, consumeMemoryTouched } from './memory.js';
+// F5-gateway (vague 5a) — claimPendingRow/releasePendingClaim : claim atomique des pendings depuis
+// le chat aussi (commandes /memory approve|reject → 409 si déjà claimé, comme la route web)
+import { listPendingRows, getPendingRow, deletePendingRow, applyPendingRow, consumeMemoryTouched, claimPendingRow, releasePendingClaim } from './memory.js';
+import { withLockSync } from '../core/lock.js'; // P5.4 — verrou cross-process de l'outbox gateway-outbox.json (écrit par le pont MCP)
 import { entryText, entryRole } from '../core/search.js';
 import { saveSessionMeta } from '../core/store.js'; // P2.2c — helper meta-only partagé (store.js n'importe pas gateway, aucun cycle)
 import {
@@ -1984,11 +1987,26 @@ export function register(ctx) {
           break;
         }
         if ((sub === 'approve' || sub === 'reject') && RE_ID.test(argId)) {
-          const row = getPendingRow(db, argId);
-          if (!row || (roomProfile && row.profile != null && String(row.profile) !== roomProfile)) {
+          const existing = getPendingRow(db, argId);
+          if (!existing || (roomProfile && existing.profile != null && String(existing.profile) !== roomProfile)) {
             await reply(`Pending « ${argId} » introuvable${roomProfile ? ` pour le profil « ${roomProfile} »` : ''}. /memory pending pour la liste.`);
             break;
           }
+          // F5-gateway (vague 5a) — CLAIM ATOMIQUE avant toute action (UNE tx, comme la route web
+          // POST /api/profiles/:name/memory/pending/:id) : un approve/reject concurrent (UI web
+          // ou autre room) voit status='claimed' → 409 explicite ici, AUCUNE double écriture
+          const by = `gateway:${pf.key}:${roomId}`;
+          const claim = claimPendingRow(db, argId, by);
+          if (claim.missing) {
+            await reply(`Pending « ${argId} » introuvable. /memory pending pour la liste.`);
+            break;
+          }
+          if (claim.conflict) {
+            auditCall(ctx, pf.key, 'memory.pending.claim', `${pf.key}:${roomId}`, `${argId} conflict claimed_by=${claim.row.claimed_by || '?'}`); // jamais de contenu
+            await reply(`Pending « ${argId} » déjà en cours de traitement par « ${claim.row.claimed_by || '?'} » (409) — aucune modification effectuée ; réessayez plus tard.`);
+            break;
+          }
+          const row = claim.row;
           if (sub === 'reject') {
             deletePendingRow(db, argId);
             auditCall(ctx, pf.key, 'memory.pending.reject', `${pf.key}:${roomId}`, `${argId} ${row.kind}/${row.action}`); // jamais le contenu
@@ -2001,8 +2019,9 @@ export function register(ctx) {
             auditCall(ctx, pf.key, 'memory.pending.approve', `${pf.key}:${roomId}`, `${argId} ${applied.kind}/${applied.action}`); // jamais le contenu
             await reply(`Pending ${argId} approuvé (${applied.kind}/${applied.action}) : ${applied.detail}`);
           } catch (e) {
-            // l'application a échoué (doublon/plafond/ambigu/profil disparu…) : la ligne RESTE
-            // en attente (reject manuel possible) ; audit sans contenu
+            // l'application a échoué (doublon/plafond/ambigu/profil disparu…) : claim RELÂCHÉ,
+            // la ligne RESTE en attente (reject manuel possible) ; audit sans contenu
+            releasePendingClaim(db, argId, by);
             auditCall(ctx, pf.key, 'memory.pending.approve', `${pf.key}:${roomId}`, `${argId} ${row.kind}/${row.action} failed`);
             await reply(`Approbation de ${argId} impossible : ${String((e && e.message) || e).slice(0, 200)} — la ligne reste en attente (/memory reject ${argId} pour la supprimer).`);
           }
@@ -2726,6 +2745,117 @@ export function register(ctx) {
   // B2 §48.2 — runtime exposé à l'export de module sendToPlatform (B3 l'importe en lecture seule)
   // S1d — deliverySend/deliveryGateDenies exposés pour le re-check du gate de livraison
   gatewayRuntime = { ctx, platforms, store, pairing, deliverySend, deliveryGateDenies };
+
+  /* ---------- P5.4 — outbox « vcw_send_message » (pont MCP → serveur) ----------
+   * Le pont MCP (process fils : ni token serveur ni tokens bot) dépose les messages à envoyer
+   * dans data/gateway-outbox.json sous verrou cross-process ; ce poller (toutes les 2 s, unref)
+   * les livre via sendToPlatform (export §48.2 — le gate de livraison S1d est re-vérifié à
+   * l'envoi : room non approuvée → AUCUN envoi, message marqué « dropped » + audité).
+   * Claim en deux phases pour ne JAMAIS tenir le verrou (sync) pendant un appel réseau :
+   *   1. sous verrou : pending → 'sending' (+ attempts) ;
+   *   2. hors verrou : sendToPlatform ;
+   *   3. sous verrou : 'sent' | 'dropped' (gate) | 'failed' (5 tentatives) | repasse 'pending'.
+   * Audit = ids + room uniquement, JAMAIS le contenu du message. */
+  const OUTBOX_FILE = path.join(dataDir(ctx), 'gateway-outbox.json');
+  const OUTBOX_LOCK = OUTBOX_FILE + '.lock';
+  const OUTBOX_MAX_PENDING = 500;
+  const OUTBOX_KEEP_DONE = 100;
+  const OUTBOX_MAX_ATTEMPTS = 5;
+  function loadOutbox() {
+    try {
+      const raw = JSON.parse(fs.readFileSync(OUTBOX_FILE, 'utf8'));
+      const arr = raw && Array.isArray(raw.messages) ? raw.messages : [];
+      return { messages: arr.filter((m) => m && typeof m === 'object' && typeof m.id === 'string') };
+    } catch {
+      return { messages: [] };
+    }
+  }
+  function saveOutbox(ob) {
+    try { fs.mkdirSync(path.dirname(OUTBOX_FILE), { recursive: true }); } catch { /* ignore */ }
+    const tmp = `${OUTBOX_FILE}.tmp-${randomUUID()}`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(ob, null, 2), { mode: 0o600 });
+      fs.chmodSync(tmp, 0o600);
+      fs.renameSync(tmp, OUTBOX_FILE);
+      try { fs.chmodSync(OUTBOX_FILE, 0o600); } catch { /* ignore */ }
+    } catch (e) {
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+      throw e;
+    }
+  }
+  function pruneOutbox(ob) {
+    const pending = ob.messages.filter((m) => m.status === 'pending' || m.status === 'sending');
+    const done = ob.messages.filter((m) => m.status !== 'pending' && m.status !== 'sending');
+    ob.messages = [...pending.slice(-OUTBOX_MAX_PENDING), ...done.slice(-OUTBOX_KEEP_DONE)];
+  }
+  let outboxTicking = false;
+  async function pollOutbox() {
+    if (outboxTicking) return;
+    outboxTicking = true;
+    try {
+      // phase 1 (sous verrou) : claim des messages pending
+      const todo = withLockSync(OUTBOX_LOCK, () => {
+        const ob = loadOutbox();
+        const picked = [];
+        let changed = false;
+        for (const m of ob.messages) {
+          if (m.status !== 'pending') continue;
+          if (typeof m.platform !== 'string' || typeof m.chatId !== 'string' || typeof m.text !== 'string' || !m.text.trim() || !m.text.slice(0, MAX_SEND_TEXT).trim()) {
+            m.status = 'dropped';
+            m.error = 'malformed';
+            changed = true;
+            continue;
+          }
+          m.status = 'sending';
+          m.attempts = (Number.isInteger(m.attempts) ? m.attempts : 0) + 1;
+          changed = true;
+          picked.push({ id: m.id, platform: m.platform, chatId: String(m.chatId), text: m.text.slice(0, MAX_SEND_TEXT) });
+        }
+        if (changed) { pruneOutbox(ob); saveOutbox(ob); }
+        return picked;
+      });
+      // phase 2 (hors verrou) : livraison via sendToPlatform (gate S1d re-vérifié à l'intérieur)
+      for (const m of todo) {
+        const pf = platforms[m.platform];
+        if (!pf) {
+          withLockSync(OUTBOX_LOCK, () => {
+            const ob = loadOutbox();
+            const e = ob.messages.find((x) => x.id === m.id);
+            if (e && e.status === 'sending') { e.status = 'dropped'; e.error = 'platform-inconnue'; pruneOutbox(ob); saveOutbox(ob); }
+          });
+          auditCall(ctx, m.platform, 'gateway.outbox.dropped', `${m.platform}:${m.chatId}`, `id:${m.id} platform-inconnue`); // jamais de contenu
+          continue;
+        }
+        let ok = false;
+        try {
+          ok = await sendToPlatform(ctx, m.platform, m.chatId, m.text, { outboxId: m.id });
+        } catch { ok = false; }
+        withLockSync(OUTBOX_LOCK, () => {
+          const ob = loadOutbox();
+          const e = ob.messages.find((x) => x.id === m.id);
+          if (!e || e.status !== 'sending') return; // déjà finalisé entre-temps
+          if (ok) {
+            e.status = 'sent';
+          } else {
+            const why = deliveryGateDenies(pf, m.chatId, undefined);
+            if (why) { e.status = 'dropped'; e.error = 'delivery-gate:' + why; }
+            else if ((Number.isInteger(e.attempts) ? e.attempts : 0) >= OUTBOX_MAX_ATTEMPTS) { e.status = 'failed'; e.error = 'send-failed'; }
+            else { e.status = 'pending'; } // retenté au prochain tick
+          }
+          pruneOutbox(ob);
+          saveOutbox(ob);
+        });
+        auditCall(ctx, pf.key, ok ? 'gateway.outbox.sent' : 'gateway.outbox.not-sent', `${pf.key}:${m.chatId}`, `id:${m.id}`); // jamais de contenu
+      }
+    } catch (e) {
+      try { logger.warn(`gateway outbox: poll échoué: ${String((e && e.message) || e).slice(0, 120)}`); } catch { /* ignore */ }
+    } finally {
+      outboxTicking = false;
+    }
+  }
+  const outboxTimer = setInterval(() => { pollOutbox().catch(() => {}); }, 2000);
+  if (typeof outboxTimer.unref === 'function') outboxTimer.unref();
+  pollOutbox().catch(() => {}); // traitement immédiat au boot (messages déposés serveur arrêté)
 
   // p3c — contrat inter-agents (restore de backup, agent p3c-backup) : recharge EN MÉMOIRE
   // store.data depuis data/gateway.json et pairing.data depuis data/pairing.json, SANS persist()
