@@ -355,6 +355,31 @@ async function syncVibe(ctx, p) {
   await writeAtomic(path.join(vd.prompts, `${p.name}.md`), vibePromptMd(p));
 }
 
+/* v9.2 — guérison au boot : tout TOML d'agent existant d'un profil Skiron doit contenir les
+ * globs '*vcw_*' et '*vcwx_*' dans enabled_tools (§39), pour ne jamais bloquer les outils MCP
+ * du serveur « vibecodeweb-tools » (natifs vcw_* + custom vcwx_*). On AJOUTE ce qui manque,
+ * on ne retire jamais rien (les ajouts manuels sont préservés). Sans liste enabled_tools,
+ * rien à faire (défaut vibe = tous les outils). Best-effort : ne bloque jamais le boot. */
+function healAgentTomls(ctx) {
+  try {
+    const vd = vibeDirs(ctx);
+    for (const p of listProfiles(ctx)) {
+      if (p.kind === 'mistral' || !p.hasVibeAgent) continue;
+      const file = path.join(vd.agents, `${p.name}.toml`);
+      let raw;
+      try { raw = fs.readFileSync(file, 'utf8'); } catch { continue; }
+      const m = /^enabled_tools\s*=\s*\[([^\]]*)\]/m.exec(raw);
+      if (!m) continue;
+      const items = m[1].split(',').map((s) => s.trim()).filter(Boolean);
+      const missing = ['*vcw_*', '*vcwx_*'].filter((g) => !items.includes(`"${g}"`) && !items.includes(g));
+      if (missing.length === 0) continue;
+      const newLine = `enabled_tools = [${[...items, ...missing.map((g) => `"${g}"`)].join(', ')}]`;
+      fs.writeFileSync(file, raw.replace(m[0], newLine), { mode: 0o600 });
+      try { ctx.logger && ctx.logger.info(`profiles: TOML agent « ${p.name} » guéri au boot (+${missing.join(', ')})`); } catch { /* ignore */ }
+    }
+  } catch { /* best-effort */ }
+}
+
 async function removeVibeSync(ctx, name) {
   const vd = vibeDirs(ctx);
   for (const f of [path.join(vd.agents, `${name}.toml`), path.join(vd.prompts, `${name}.md`)]) {
@@ -671,6 +696,7 @@ export function register(ctx) {
   const { app } = ctx;
 
   ensureBundledSkills(ctx); // v9.2 — skills bundled du repo (vcw-tools…) installées si absentes
+  healAgentTomls(ctx); // v9.2 — guérison au boot des TOML agent existants (+ '*vcw_*', '*vcwx_*')
 
   // hook mémoire de fin de run : P4.7, no-op (plus d'écriture de SESSIONS.md — le passé est
   // consultable via la recherche FTS vcw_sessions_search filtrable par profil)
@@ -866,4 +892,4 @@ export function register(ctx) {
   }));
 }
 
-export const __test = { vibeAgentToml, existingAgentTools, syncVibe, ensureBundledSkills, sessionMemoryHook };
+export const __test = { vibeAgentToml, existingAgentTools, syncVibe, ensureBundledSkills, healAgentTomls, sessionMemoryHook };

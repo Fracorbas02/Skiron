@@ -88,3 +88,30 @@ test('v9.2 — ensureBundledSkills copie les skills du repo (vcw-tools…) dans 
   ensureBundledSkills(ctx);
   assert.ok(fs.readFileSync(sk, 'utf8').includes('MARQUEUR'), 'pas d’écrasement au 2e appel');
 });
+
+test('healAgentTomls — au boot, ajoute *vcw_* et *vcwx_* à enabled_tools sans rien retirer (idempotent)', () => {
+  const { healAgentTomls } = __test;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-heal-home-'));
+  const profDir = path.join(home, 'profiles', 'joe');
+  fs.mkdirSync(profDir, { recursive: true });
+  fs.writeFileSync(path.join(profDir, 'profile.toml'), 'display_name = "Joe"\n');
+  const agentsDir = path.join(VIBE_HOME_TMP, '.vibe', 'agents');
+  fs.mkdirSync(agentsDir, { recursive: true });
+  const tomlFile = path.join(agentsDir, 'joe.toml');
+  fs.writeFileSync(tomlFile, 'agent_type = "agent"\nenabled_tools = ["bash", "web_search"]\n', { mode: 0o600 });
+  const ctx = { config: { homeDir: home }, logger: null };
+  healAgentTomls(ctx);
+  let doc = parseToml(fs.readFileSync(tomlFile, 'utf8'));
+  assert.deepEqual([...doc.enabled_tools].sort(), ['*vcw_*', '*vcwx_*', 'bash', 'web_search'].sort(),
+    'globs ajoutés, outils existants préservés');
+  assert.equal(doc.agent_type, 'agent', 'le reste du TOML est intact');
+  const before = fs.readFileSync(tomlFile, 'utf8');
+  healAgentTomls(ctx); // idempotent
+  assert.equal(fs.readFileSync(tomlFile, 'utf8'), before, '2e appel = no-op');
+  assert.equal(fs.statSync(tomlFile).mode & 0o777, 0o600, 'TOML réécrit en 0600');
+  // profil sans TOML agent → rien créé, pas de crash
+  fs.rmSync(tomlFile);
+  healAgentTomls(ctx);
+  assert.ok(!fs.existsSync(tomlFile), 'pas de TOML créé pour un profil sans agent vibe');
+  fs.rmSync(home, { recursive: true, force: true });
+});
