@@ -210,6 +210,34 @@ export const MIGRATIONS = [
     // resynchronise entries_fts from scratch (rebuild) : index neuf, cohérent avec la table
     db.exec(`INSERT INTO entries_fts(entries_fts) VALUES('rebuild')`);
   },
+
+  // v3 — P4.5 : file de validation des écritures mémoire/skill (audit §5 P4.5) :
+  // une écriture vcw_memory (add|patch|remove) ou vcw_skill_write provenant d'une source
+  // soumise à validation (settings.v9 memory.writeApproval / skills.writeApproval, défaut true
+  // pour gateway/cron, false pour web) n'est PAS écrite sur disque mais insérée ici, en attente
+  // d'approbation (routes web features/memory.js ou commandes gateway « /memory approve|reject »).
+  //   - kind   : memory|user|soul (écriture mémoire) ou skill (vcw_skill_write) ;
+  //   - action : add|patch|remove (mémoire) ou write_skill (skill) ;
+  //   - payload: JSON des arguments normalisés de l'écriture (rejoué tel quel à l'approbation) ;
+  //   - source : source brute du run (web|gateway:<pf>:<chat>|cron:<job>|…) ;
+  //   - created_by : id de session du run (VCW_RUN_SESSION) ou profil.
+  // L'approbation applique l'écriture via core/memory.js (addEntry/patchEntry/removeEntry/writeDoc)
+  // ou core/skillsmd.js (writeSkillFile) PUIS supprime la ligne ; le rejet supprime la ligne.
+  function v3(db) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS memory_pending (
+        id TEXT PRIMARY KEY,
+        profile TEXT,
+        kind TEXT NOT NULL,
+        action TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        source TEXT,
+        created_at TEXT,
+        created_by TEXT
+      );
+      CREATE INDEX IF NOT EXISTS memory_pending_profile ON memory_pending(profile);
+    `);
+  },
 ];
 
 // Applique les migrations manquantes sur une DatabaseSync nue (exporté pour les tests).

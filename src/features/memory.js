@@ -17,6 +17,19 @@
  *                                               anti-injection ; audit = name/kind/bytes, JAMAIS le contenu)
  * Au boot (register) : migration P4.1 de MEMORY.md / USER.md de tous les profils existants
  * (format entrées « § », sauvegarde .pre-entries-<ts>, plafond du kind, idempotent).
+ *   P4.5 — file de validation (state.db table memory_pending, migration v3 de core/db.js) :
+ *   GET  /api/profiles/:name/memory/pending     → { pending: [...] } (payload inclus : l'admin
+ *                                               approuve en connaissance de cause ; audit = n:<count>,
+ *                                               JAMAIS le contenu)
+ *   GET  /api/memory/pending                     → idem, tous profils (admin)
+ *   POST /api/profiles/:name/memory/pending/:id  → body {action: approve|reject} : approve applique
+ *                                               l'écriture (core/memory.js add/patch/remove/writeDoc ou
+ *                                               core/skillsmd.js writeSkillFile) puis supprime la ligne
+ *                                               (422 + ligne conservée si l'application échoue) ; reject
+ *                                               supprime ; 404 si inconnu. Audit = name/id + kind/action,
+ *                                               jamais le payload.
+ *   Les helpers (pendingDb/listPendingRows/getPendingRow/deletePendingRow/insertPendingRow/
+ *   applyPendingRow) sont exportés pour la gateway (commandes « /memory … », gateway.js).
  *   POST /api/profiles/:name/memory/curate   → body {sessionId?} → 202 { sessionId, runId } : crée ou
  *                                               réutilise une session dédiée (titre « Curator <name>",
  *                                               workdir = homeDir) et y lance un run vibe via ctx.vibe
@@ -40,10 +53,14 @@ import {
   maxCharsForKind,
   validateEntryContent,
   migrateDocToEntries,
+  addEntry,
+  patchEntry,
+  removeEntry,
   RE_KIND,
   MEMORY_KINDS,
   MAX_DOC_CHARS,
 } from '../core/memory.js';
+import { writeSkillFile } from '../core/skillsmd.js'; // P4.5 — approbation d'un pending skill (write_skill)
 import { hasProfile, refreshProfileContext } from './profiles.js';
 
 /** Prompt de curation (constante) envoyé au run vibe du curator — l'agent édite via les outils MCP. */
@@ -78,6 +95,156 @@ function requireProfile(ctx, name) {
   if (!hasProfile(ctx, name)) {
     throw new HttpError(404, 'not_found', `profil « ${name} » introuvable`);
   }
+}
+
+/* ==================== P4.5 — file de validation memory_pending (state.db, migration v3) ====================
+ * Helpers partagés (exportés) : utilisés par les routes de CE fichier ET par les commandes
+ * gateway « /memory pending|approve|reject » (src/features/gateway.js importe ces helpers —
+ * aucun cycle : ce module n'importe pas gateway.js).
+ *
+ * - pendingDb(ctx)          → handle openStateDb (ctx.store.db) ou null (mode JSON pur legacy)
+ * - listPendingRows(db, profile) → lignes memory_pending (profile null/absent = tous profils),
+ *                              triées par created_at croissant ; payload renvoyé TEL QUEL (JSON string)
+ * - getPendingRow(db, id)    → ligne ou null (id validé RE_ID par l'appelant)
+ * - deletePendingRow(db, id)→ true si une ligne a été supprimée (dans UNE tx)
+ * - insertPendingRow(db, row) → insère la ligne (UNE tx) ; row = { id, profile, kind, action,
+ *                              payload (objet → sérialisé), source, created_by }
+ * - applyPendingRow(ctx, row) → applique l'écriture en attente (add/patch/remove via
+ *                              core/memory.js, write_skill via core/skillsmd.js) + régénère le
+ *                              contexte du profil ; retourne une chaîne de détail ; LÈVE HttpError
+ *                              404/422 si l'écriture est impossible (profil disparu, payload
+ *                              illisible, doublon/plafond/ambigu — mêmes erreurs que core/memory.js)
+ *                              → l'appelant décide de garder la ligne (reject manuel possible).
+ * Audit : toujours ids/kind/action, JAMAIS le contenu du payload. */
+
+export function pendingDb(ctx) {
+  const db = ctx && ctx.store && ctx.store.db;
+  return db && typeof db.prepare === 'function' ? db : null;
+}
+
+const PENDING_COLS = 'id, profile, kind, action, payload, source, created_at, created_by';
+
+export function listPendingRows(db, profile) {
+  if (!db) return [];
+  const sql = profile
+    ? `SELECT ${PENDING_COLS} FROM memory_pending WHERE profile = ? ORDER BY created_at ASC, id ASC`
+    : `SELECT ${PENDING_COLS} FROM memory_pending ORDER BY created_at ASC, id ASC`;
+  return db.prepare(sql).all(...(profile ? [String(profile)] : []));
+}
+
+export function getPendingRow(db, id) {
+  if (!db || typeof id !== 'string' || !RE_ID.test(id)) return null;
+  return db.prepare(`SELECT ${PENDING_COLS} FROM memory_pending WHERE id = ?`).get(id) || null;
+}
+
+export function deletePendingRow(db, id) {
+  if (!db || typeof id !== 'string' || !RE_ID.test(id)) return false;
+  return db.tx((tx) => Number(tx.prepare('DELETE FROM memory_pending WHERE id = ?').run(id).changes) > 0);
+}
+
+export function insertPendingRow(db, row) {
+  const o = row && typeof row === 'object' ? row : {};
+  const id = String(o.id || '');
+  if (!RE_ID.test(id)) throw new HttpError(400, 'bad_request', 'id de pending invalide');
+  const payload = typeof o.payload === 'string' ? o.payload : JSON.stringify(o.payload ?? {});
+  db.tx((tx) => {
+    tx.prepare(
+      'INSERT INTO memory_pending (id, profile, kind, action, payload, source, created_at, created_by) VALUES (?,?,?,?,?,?,?,?)'
+    ).run(
+      id,
+      o.profile != null ? String(o.profile) : null,
+      String(o.kind || ''),
+      String(o.action || ''),
+      payload,
+      o.source != null ? String(o.source).slice(0, 160) : null,
+      o.created_at || new Date().toISOString(),
+      o.created_by != null ? String(o.created_by).slice(0, 128) : null,
+    );
+  });
+  return id;
+}
+
+// Applique une écriture en attente. row = ligne memory_pending (payload = JSON string).
+// Retourne { kind, action, detail } ; lève HttpError en cas d'impossibilité.
+export async function applyPendingRow(ctx, row) {
+  if (!row || typeof row !== 'object' || typeof row.id !== 'string') {
+    throw new HttpError(404, 'not_found', 'entrée pending introuvable');
+  }
+  let payload;
+  try {
+    payload = JSON.parse(String(row.payload || '{}'));
+  } catch {
+    throw new HttpError(422, 'invalid_payload', `payload JSON illisible (pending ${row.id})`);
+  }
+  const p = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+  const kind = String(row.kind || '');
+  const action = String(row.action || '');
+  const memCtx = { config: { homeDir: ctx.config.homeDir } }; // même ctx minimal que le pont MCP
+
+  // kind=skill → write_skill via core/skillsmd.js (base inscriptible ~/.vibe/skills)
+  if (kind === 'skill') {
+    if (action !== 'write_skill') throw new HttpError(422, 'invalid_action', `action « ${action} » inconnue pour kind=skill (attendu write_skill)`);
+    const base = path.join(vibeHome(), '.vibe', 'skills');
+    const r = writeSkillFile(base, {
+      name: String(p.name || ''),
+      description: String(p.description || ''),
+      content: String(p.content || ''),
+    });
+    return { kind, action, detail: `skill « ${String(p.name || '')} » écrite (${r.bytes} octets) : ${r.path}` };
+  }
+
+  // kind memory|user|soul → add/patch/remove via core/memory.js (mêmes règles P4.2/P4.3)
+  if (!RE_KIND.test(kind)) throw new HttpError(422, 'invalid_kind', `kind « ${kind} » invalide (attendu ${MEMORY_KINDS.join('|')}|skill)`);
+  const name = String(row.profile || '');
+  if (!RE_ID.test(name) || !hasProfile(ctx, name)) {
+    throw new HttpError(404, 'not_found', `profil « ${name} » introuvable (pending ${row.id})`);
+  }
+  let detail;
+  if (action === 'add') {
+    const text = String(p.text ?? '');
+    if (kind === 'soul') {
+      const w = await writeDoc(memCtx, name, 'soul', text + '\n');
+      if (!w) throw new HttpError(404, 'not_found', `profil « ${name} » introuvable`);
+      detail = `SOUL.md du profil « ${name} » remplacé (${w.bytes} octets)`;
+    } else {
+      const r = addEntry(memCtx, name, kind, text);
+      if (!r) throw new HttpError(404, 'not_found', `profil « ${name} » introuvable`);
+      detail = `entrée ajoutée à « ${kind === 'user' ? 'USER.md' : 'MEMORY.md'} » du profil « ${name} » (${r.bytes} octets, ${r.entries} entrée(s))`;
+    }
+  } else if (action === 'patch') {
+    const r = patchEntry(memCtx, name, kind, { find: p.find, replace: p.replace });
+    if (!r) throw new HttpError(404, 'not_found', `profil « ${name} » introuvable`);
+    detail = `entrée patchée dans le document « ${kind} » du profil « ${name} » (${r.bytes} octets)`;
+  } else if (action === 'remove') {
+    const r = removeEntry(memCtx, name, kind, { contains: p.contains });
+    if (!r) throw new HttpError(404, 'not_found', `profil « ${name} » introuvable`);
+    detail = `entrée supprimée du document « ${kind} » du profil « ${name} » (${r.bytes} octets)`;
+  } else {
+    throw new HttpError(422, 'invalid_action', `action « ${action} » invalide (attendu add|patch|remove|write_skill)`);
+  }
+  // effets de bord post-écriture (comme la route PUT) : régénère context/AGENTS.md du profil,
+  // resync du prompt vibe si kind=soul — best-effort (ne masque pas l'écriture réussie)
+  try {
+    await refreshProfileContext(ctx, name, { withVibeSync: kind === 'soul' });
+  } catch (e) {
+    ctx.logger.warn('refresh contexte profil après approbation pending:', String((e && e.message) || e).slice(0, 150));
+  }
+  return { kind, action, detail };
+}
+
+// Projection « admin » d'une ligne pending pour la route GET : le payload EST renvoyé (l'admin
+// approuve en connaissance de cause — route authentifiée), mais l'AUDIT ne logue que id/kind/action.
+function pendingToJson(row) {
+  return {
+    id: row.id,
+    profile: row.profile,
+    kind: row.kind,
+    action: row.action,
+    payload: row.payload,
+    source: row.source,
+    created_at: row.created_at,
+    created_by: row.created_by,
+  };
 }
 
 /** Session dédiée au curator d'un profil : retrouvée (champ curator) ou créée (titre « Curator <name>»). */
@@ -148,6 +315,79 @@ export function register(ctx) {
   } catch (e) {
     ctx.logger.warn('P4.1 migration mémoire au boot interrompue :', String((e && e.message) || e).slice(0, 150));
   }
+
+  // P4.5 — file de validation (state.db, migration v3) : routes ENREGISTRÉES AVANT
+  // /api/profiles/:name/memory/:kind (le routeur matche au premier enregistré : « pending »
+  // ne doit pas être capturé par le paramètre :kind).
+  // Toutes wrappées auth + X-Requested-With + audit ; l'audit ne logue QUE ids/kind/action,
+  // JAMAIS le contenu du payload.
+
+  // GET /api/profiles/:name/memory/pending → { pending: [...] } (payload inclus : l'admin approuve
+  // en connaissance de cause — route authentifiée ; l'audit, lui, ne retient que n:<count>)
+  app.get('/api/profiles/:name/memory/pending', wrap(ctx, 'GET', '/api/profiles/:name/memory/pending', async (c) => {
+    const name = c.params.name;
+    requireProfile(ctx, name); // 400 name invalide, 404 profil inconnu
+    const db = pendingDb(ctx);
+    if (!db) throw new HttpError(503, 'not_available', 'state.db indisponible — file de validation inactive (mode sans base)');
+    const rows = listPendingRows(db, name);
+    auditCall(ctx, c.ip, 'memory.pending.list', name, `n:${rows.length}`); // jamais de contenu
+    sendJson(c.res, 200, { pending: rows.map(pendingToJson) });
+  }));
+
+  // GET /api/memory/pending → { pending: [...] } tous profils confondus (admin)
+  app.get('/api/memory/pending', wrap(ctx, 'GET', '/api/memory/pending', async (c) => {
+    const db = pendingDb(ctx);
+    if (!db) throw new HttpError(503, 'not_available', 'state.db indisponible — file de validation inactive (mode sans base)');
+    const rows = listPendingRows(db, null);
+    auditCall(ctx, c.ip, 'memory.pending.list', '*', `n:${rows.length}`); // jamais de contenu
+    sendJson(c.res, 200, { pending: rows.map(pendingToJson) });
+  }));
+
+  // POST /api/profiles/:name/memory/pending/:id body {action: approve|reject} →
+  //   approve : applique l'écriture (core/memory.js ou core/skillsmd.js) PUIS supprime la ligne ;
+  //             si l'application échoue (doublon/plafond/ambigu/profil disparu…) → 422, la ligne
+  //             est CONSERVÉE (reject manuel possible) ;
+  //   reject  : supprime la ligne sans rien écrire ;
+  //   404 si id inconnu (ou profil ≠ name), 400 si action invalide.
+  app.post('/api/profiles/:name/memory/pending/:id', wrap(ctx, 'POST', '/api/profiles/:name/memory/pending/:id', async (c) => {
+    const { res, body, params, ip } = c;
+    const name = params.name;
+    requireProfile(ctx, name);
+    const id = String(params.id || '');
+    if (!RE_ID.test(id)) throw new HttpError(400, 'bad_request', 'id invalide (attendu ^[A-Za-z0-9_-]{1,64}$)');
+    const action = body && typeof body.action === 'string' ? body.action : '';
+    if (!['approve', 'reject'].includes(action)) {
+      throw new HttpError(400, 'bad_request', 'action invalide (attendu approve|reject)');
+    }
+    const db = pendingDb(ctx);
+    if (!db) throw new HttpError(503, 'not_available', 'state.db indisponible — file de validation inactive (mode sans base)');
+    const row = getPendingRow(db, id);
+    // 404 si inconnu, ou si la ligne appartient à un AUTRE profil (les pendings skill sans
+    // profil — run sans profil actif — restent approuvables depuis n'importe quelle route profil :
+    // la route exige de toute façon l'auth admin)
+    if (!row || (row.profile != null && String(row.profile) !== name)) {
+      throw new HttpError(404, 'not_found', `pending « ${id} » introuvable pour le profil « ${name} »`);
+    }
+    if (action === 'reject') {
+      deletePendingRow(db, id);
+      auditCall(ctx, ip, 'memory.pending.reject', `${name}/${id}`, `${row.kind}/${row.action}`); // jamais le contenu
+      sendJson(res, 200, { id, status: 'rejected' });
+      return;
+    }
+    // approve : applique l'écriture puis supprime la ligne ( DANS UNE TX pour la suppression :
+    // l'écriture disque, elle, est atomique via core/memory.js — ordre : écriture d'abord, puis
+    // suppression de la ligne ; si l'écriture lève → 422 et la ligne reste)
+    let applied;
+    try {
+      applied = await applyPendingRow(ctx, row);
+    } catch (e) {
+      if (e && Number.isInteger(e.status)) throw e; // HttpError (404/422…) → propagée telle quelle
+      throw new HttpError(422, 'apply_failed', String((e && e.message) || e).slice(0, 300));
+    }
+    deletePendingRow(db, id);
+    auditCall(ctx, ip, 'memory.pending.approve', `${name}/${id}`, `${row.kind}/${row.action}`); // jamais le contenu
+    sendJson(res, 200, { id, status: 'approved', kind: applied.kind, action: applied.action, detail: applied.detail });
+  }));
 
   // GET /api/profiles/:name/memory → { memory, user, soul }
   app.get('/api/profiles/:name/memory', wrap(ctx, 'GET', '/api/profiles/:name/memory', async (c) => {

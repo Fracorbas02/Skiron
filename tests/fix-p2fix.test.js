@@ -143,7 +143,7 @@ test('P2.2c-1c — deux connexions séquentielles sur base v0 : la 1re applique 
   } finally { cleanup(dir); }
 });
 
-test('P2.2c-1d — base v1 (schéma v1 posé, user_version=1) : openStateDb applique seulement v2, la 2e ouverture skippe', () => {
+test('P2.2c-1d — base v1 (schéma v1 posé, user_version=1) : openStateDb applique v2+v3 (p4c : v3 = memory_pending), la 2e ouverture skippe', () => {
   const dir = tmpDir();
   try {
     const dataDir = path.join(dir, 'data');
@@ -159,12 +159,12 @@ test('P2.2c-1d — base v1 (schéma v1 posé, user_version=1) : openStateDb appl
     const counts = MIGRATIONS.map(() => 0);
     MIGRATIONS.forEach((_, i) => { MIGRATIONS[i] = (db) => { counts[i]++; return orig[i](db); }; });
     try {
-      const a = openStateDb(dataDir); // applique v2 seulement
+      const a = openStateDb(dataDir); // applique v2 + v3 (p4c)
       assert.equal(a.userVersion, MIGRATIONS.length);
-      assert.deepEqual(counts, [0, 1], 'v1 déjà en place (pas rejouée), v2 appliquée une fois');
+      assert.deepEqual(counts, [0, 1, 1], 'v1 déjà en place (pas rejouée), v2 et v3 appliquées une fois');
       const b = openStateDb(dataDir); // 2e ouverture : rien à rejouer
       assert.equal(b.userVersion, MIGRATIONS.length);
-      assert.deepEqual(counts, [0, 1], '2e ouverture skippe sans erreur');
+      assert.deepEqual(counts, [0, 1, 1], '2e ouverture skippe sans erreur');
       a.close();
       b.close();
     } finally {

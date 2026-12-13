@@ -96,8 +96,9 @@ import { sanitizedChildEnv } from './core/config.js';
 import { searchSessions, snippetAround, entryIndexText, foldText, entryText } from './core/search.js'; // P2.8 — recherche FTS5 (module pur, aucun import node:sqlite → aucun cycle avec le garde-fou boot) ; P2.res — entryIndexText/foldText pour le repli anti-fuite ; F15/B12 — entryText (gère text ET content) pour la réponse du sous-agent délégué
 import { isBlockedIp, safeLookup } from './core/netguard.js'; // SSRF VULN-01 (définitions déplacées dans core/netguard.js)
 import { withLockSync } from './core/lock.js'; // M9 — verrou cross-process partagé avec l'API web
-import { readDoc, writeDoc, addEntry, patchEntry, removeEntry, maxCharsForKind, RE_KIND, MEMORY_KINDS } from './core/memory.js'; // v9 §48.1 + P4.1/P4.2/P4.3 — mémoire/persona des profils (entrées « § », plafonds, verrou, anti-injection)
-import { writeSkillFile } from './core/skillsmd.js'; // v9 — self-improvement : vcw_skill_write
+import { readDoc, writeDoc, addEntry, patchEntry, removeEntry, maxCharsForKind, validateEntryContent, RE_KIND, MEMORY_KINDS } from './core/memory.js'; // v9 §48.1 + P4.1/P4.2/P4.3 — mémoire/persona des profils (entrées « § », plafonds, verrou, anti-injection) ; P4.5 : validateEntryContent à l'enfilage
+// v9 — self-improvement : vcw_skill_write ; P4.5 : validateSkillName/MAX_SKILL_CONTENT à l'enfilage
+import { writeSkillFile, validateSkillName, MAX_SKILL_CONTENT } from './core/skillsmd.js';
 // P2.9 — le pont travaille directement sur data/state.db (WAL + busy_timeout + tx() avec
 // retry) : la concurrence multi-process avec le serveur est gérée par SQLite (corrige B1 :
 // le fork écrit DANS la base, il n'est plus écrasé par un sessions.json écrit en parallèle).
@@ -182,9 +183,10 @@ const MEM_CTX = { config: { homeDir: HOME_DIR } };
  *     visibles/forkables ; 'cron:<jobId>' → sessions du même job ; 'web' → accès complet
  *     (comportement actuel) ; toute autre source (team…) → sessions de la même source uniquement.
  *     Fail-closed si la room est introuvable.
- *   - vcw_skill_write : refusé quand le contexte de run vient d'une source NON « web » (gateway,
- *     cron, système, équipe…) — l'empoisonnement persistant de skills (préchargées dans toutes
- *     les futures sessions) est réservé à la source web (admin) ;
+ *   - vcw_skill_write : en contexte de run non-web, soumis à la file de validation P4.5
+ *     (memory_pending kind=skill) quand skills.writeApproval est actif pour la source (défaut true
+ *     hors web) — l'empoisonnement persistant de skills (préchargées dans toutes les futures
+ *     sessions) est réservé à la source web (admin) ou à une approbation explicite ;
  *   - vcw_delegate : en contexte de run, un agent différent de VCW_RUN_PROFILE est refusé
  *     explicitement (pas de sous-agent cross-profils depuis un chat/cron) ; F15/B12 : le
  *     sous-run travaille dans VCW_RUN_WORKDIR (workdir du parent), est enregistré comme
@@ -241,6 +243,105 @@ function runSource() {
   }
   if (s.startsWith('cron:')) return { active: true, kind: 'cron', jobId: s.slice('cron:'.length) };
   return { active: true, kind: 'other', source: s };
+}
+
+/* ================= P4.5 — file de validation des écritures mémoire/skill (memory_pending) =================
+ * Réglage par source dans settings.v9 (lu depuis data/settings.json À CHAQUE appel — éditable
+ * à chaud, jamais mis en cache) :
+ *   v9.memory.writeApproval : booléen (toutes sources) OU { <clé>: bool } où <clé> = kind de
+ *                             source (web|gateway|cron|other) ou source brute (« gateway:telegram:123 ») ;
+ *                             DÉFAUT : true pour gateway/cron (et toute source non-web),
+ *                             false pour web (et pont standalone sans contexte de run) ;
+ *   v9.skills.writeApproval : idem, pour vcw_skill_write.
+ * La source du run est résolue D'ABORD depuis state.db (table sessions, ligne d'id
+ * VCW_RUN_SESSION : colonne gateway → 'gateway', cron_job_id → 'cron', sinon colonne source,
+ * ex. 'web'), sinon env de repli (VCW_RUN_SOURCE via runSource()).
+ * Quand la source est soumise à validation : PAS d'écriture disque — insertion dans
+ * memory_pending (UNE transaction) + réponse explicite « en attente d'approbation » à l'agent.
+ * L'approbation (routes web features/memory.js ou commandes gateway « /memory approve ») rejoue
+ * l'écriture via les mêmes helpers (core/memory.js / core/skillsmd.js). */
+const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
+
+function readSettingsV9() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
+    if (raw && typeof raw === 'object' && !Array.isArray(raw) && raw.v9 && typeof raw.v9 === 'object' && !Array.isArray(raw.v9)) {
+      return raw.v9;
+    }
+  } catch { /* absent/illisible → {} */ }
+  return {};
+}
+
+// P4.5 — la section ('memory'|'skills') est-elle soumise à approbation pour cette source ?
+// map = booléen (toutes sources) ou { clé: bool } (clé = kind de source ou source brute).
+// Défaut : web/standalone → false (écriture directe) ; gateway/cron/autre → true (validation).
+function writeApprovalFor(section, sourceKind, rawSource) {
+  const sec = readSettingsV9()[section];
+  const map = sec && typeof sec === 'object' && !Array.isArray(sec) ? sec.writeApproval : undefined;
+  if (typeof map === 'boolean') return map;
+  if (map && typeof map === 'object' && !Array.isArray(map)) {
+    for (const key of [String(sourceKind || ''), String(rawSource || '')]) {
+      if (key && typeof map[key] === 'boolean') return map[key];
+    }
+  }
+  const k = String(sourceKind || 'none');
+  return !(k === 'web' || k === 'none'); // défaut : non-web → validation requise
+}
+
+// P4.5 — kind de source du run : ligne sessions de state.db (VCW_RUN_SESSION) d'abord,
+// env de repli (runSource()) sinon. Retourne 'web'|'gateway'|'cron'|'other'|'none'.
+async function runSourceKind() {
+  await initSessionsStore();
+  if (SESSIONS_MODE === 'db' && STATE_DB && RUN_SESSION) {
+    try {
+      const row = STATE_DB.prepare('SELECT source, gateway, cron_job_id AS cronJobId FROM sessions WHERE id = ?').get(RUN_SESSION);
+      if (row) {
+        if (row.gateway) return 'gateway';
+        if (row.cronJobId) return 'cron';
+        if (typeof row.source === 'string' && row.source) {
+          const s = row.source;
+          if (s === 'web' || s === 'gateway' || s === 'cron') return s;
+          return 'other';
+        }
+      }
+    } catch { /* repli env ci-dessous */ }
+  }
+  return runSource().kind;
+}
+
+// P4.5 — enfile l'écriture dans memory_pending (UNE tx) et retourne le texte « en attente
+// d'approbation » (avec l'id). Si state.db est indisponible → isError fail-closed (rien d'écrit).
+async function queuePendingWrite({ profile, kind, action, payload, sourceKind }) {
+  await initSessionsStore();
+  if (SESSIONS_MODE !== 'db' || !STATE_DB) {
+    return {
+      isError: true,
+      text: `écriture soumise à validation (P4.5, source « ${sourceKind} ») mais data/state.db est indisponible — AUCUNE écriture effectuée (fail-closed) ; démarrez le serveur Skiron (la base) ou désactivez settings.v9.${kind === 'skill' ? 'skills' : 'memory'}.writeApproval pour cette source`,
+    };
+  }
+  const id = 'mp-' + randomUUID();
+  const source = (RUN_SOURCE_RAW || String(sourceKind || '')).slice(0, 160);
+  STATE_DB.tx((tx) => {
+    tx.prepare(
+      'INSERT INTO memory_pending (id, profile, kind, action, payload, source, created_at, created_by) VALUES (?,?,?,?,?,?,?,?)'
+    ).run(
+      id,
+      profile ? String(profile) : null,
+      String(kind || ''),
+      String(action || ''),
+      JSON.stringify(payload || {}),
+      source,
+      new Date().toISOString(),
+      String(RUN_SESSION || RUN_PROFILE || '').slice(0, 128),
+    );
+  });
+  return {
+    text:
+      `Écriture soumise à validation (P4.5) — AUCUNE modification sur disque. ` +
+      `File « memory_pending » : id=${id} (profil « ${profile || '-'} », kind=${kind}, action=${action}, source=${source}). ` +
+      `Statut : EN ATTENTE D'APPROBATION — un approbateur doit valider (UI web : GET/POST /api/profiles/${profile || '-'}/memory/pending, ` +
+      `ou depuis la gateway : « /memory approve ${id} » ; rejeter : « /memory reject ${id} »).`,
+  };
 }
 
 /* ================= P2.9 — sessions dans state.db (source unique) =================
@@ -796,6 +897,42 @@ async function nativeMemory(args) {
   const scope = memoryWriteScope(args && args.profile);
   if (scope.error) return scope.error;
   const name = scope.profile;
+  // P4.5 — file de validation : si la source du run est soumise à approbation
+  // (settings.v9 memory.writeApproval, défaut true pour gateway/cron, false pour web) →
+  // PAS d'écriture disque : la demande est insérée dans memory_pending (state.db) et un
+  // statut explicite « en attente d'approbation » est retourné à l'agent. La source est lue
+  // dans state.db (session VCW_RUN_SESSION) avec env de repli. Les règles complètes P4.2/P4.3
+  // (doublon, plafond, ambiguïté, anti-injection) sont rejouées à l'APPROBATION par
+  // applyPendingRow (features/memory.js) ; ici validation minimale à l'enfilage.
+  const srcKind = await runSourceKind();
+  if (writeApprovalFor('memory', srcKind, RUN_SOURCE_RAW)) {
+    const payload = {};
+    if (action === 'add') {
+      const text = String((args && (args.text !== undefined ? args.text : args.content)) || '').trim();
+      if (!text || text.length > 8000) return { isError: true, text: 'text requis (1..8000 caractères)' };
+      try {
+        validateEntryContent(text); // P4.3 — refus dès l'enfilage si contenu injecté
+      } catch (e) {
+        return { isError: true, text: String((e && e.message) || e).slice(0, 400) };
+      }
+      payload.text = text;
+    } else if (action === 'patch') {
+      if (!args || typeof args.find !== 'string' || typeof args.replace !== 'string') {
+        return { isError: true, text: 'find et replace requis (chaînes)' };
+      }
+      payload.find = args.find;
+      payload.replace = args.replace;
+    } else { // remove
+      if (!args || typeof args.contains !== 'string' || !String(args.contains).trim()) {
+        return { isError: true, text: 'contains requis (chaîne non vide)' };
+      }
+      payload.contains = String(args.contains);
+    }
+    if (kind === 'soul' && action !== 'add') {
+      return { isError: true, text: 'kind=soul : seule l\'action add est supportée (remplacement entier de SOUL.md)' };
+    }
+    return queuePendingWrite({ profile: name, kind, action, payload, sourceKind: srcKind });
+  }
   try {
     if (action === 'add') {
       const text = String((args && (args.text !== undefined ? args.text : args.content)) || '').trim();
@@ -912,16 +1049,36 @@ function nativeSkillRead(args) {
 /* v9 — self-improvement façon Hermes : l'agent écrit/met à jour LUI-MÊME une skill dans
  * ~/.vibe/skills/<name>/SKILL.md (la 1re base, inscriptible ; ~/.agents/skills reste read-only).
  * Écriture 0600 atomique via writeSkillFile (validation nom, taille, anti-symlink). */
-function nativeSkillWrite(args) {
-  // F6 (S6b) — en contexte de run, une source NON « web » (gateway, cron, système, équipe…) ne
-  // peut PAS écrire de skill : une skill écrite depuis un chat/cron serait préchargée dans TOUTES
-  // les futures sessions (empoisonnement persistant cross-profils). Seule la source web (admin)
-  // conserve vcw_skill_write. Hors contexte de run (pont standalone) → comportement historique.
-  if (HAS_RUN_CTX && runSource().kind !== 'web') {
-    return {
-      isError: true,
-      text: `écriture de skill refusée depuis la source « ${RUN_SOURCE_RAW} » : l'empoisonnement persistant de skills est réservé à la source web (admin) — F6/S6`,
-    };
+async function nativeSkillWrite(args) {
+  // F6 (S6b) + P4.5 — en contexte de run, une source NON « web » (gateway, cron, système,
+  // équipe…) ne peut écrire de skill QUE via la file de validation : une skill écrite depuis un
+  // chat/cron serait préchargée dans TOUTES les futures sessions (empoisonnement persistant
+  // cross-profils). Par défaut (settings.v9 skills.writeApproval, défaut true hors web), la
+  // demande est enfilée dans memory_pending (kind=skill, action=write_skill) — PAS d'écriture
+  // disque, réponse « en attente d'approbation ». Si l'admin a désactivé la validation pour
+  // cette source (writeApproval=false), retombe sur l'écriture directe ci-dessous (choix
+  // explicite). Source web (admin) → écriture directe. Hors contexte de run (pont standalone)
+  // → comportement historique (écriture directe).
+  if (HAS_RUN_CTX) {
+    const srcKind = await runSourceKind();
+    if (srcKind !== 'web' && writeApprovalFor('skills', srcKind, RUN_SOURCE_RAW)) {
+      const name = String((args && args.name) || '').trim();
+      const description = String((args && args.description) || '').trim();
+      const content = String((args && args.content) || '');
+      const nameErr = validateSkillName(name);
+      if (nameErr) return { isError: true, text: nameErr };
+      if (!content.trim()) return { isError: true, text: 'content vide — rien à écrire' };
+      if (content.length > MAX_SKILL_CONTENT) {
+        return { isError: true, text: `content trop long (max ${MAX_SKILL_CONTENT} car.)` };
+      }
+      return queuePendingWrite({
+        profile: RUN_PROFILE || null,
+        kind: 'skill',
+        action: 'write_skill',
+        payload: { name, description, content },
+        sourceKind: srcKind,
+      });
+    }
   }
   const name = String((args && args.name) || '').trim();
   const description = String((args && args.description) || '').trim();
@@ -1586,7 +1743,7 @@ const NATIVE_TOOLS = [
   },
   {
     name: 'vcw_memory',
-    description: 'Gère la mémoire persistante d\'un profil PAR ENTRÉES « § » (P4.1/P4.2) dans ~/.vibecodeweb/profiles/<profile>/memory/MEMORY.md (kind "memory", défaut) ou USER.md (kind "user"). action="add" (défaut) : ajoute UNE entrée (text ; une 1re ligne « § … » facultative sert d\'en-tête, sinon la date du jour) — doublon exact refusé, plafond du kind dépassé refusé (consolidez/supprimez DANS LE MÊME TOUR, pas de compaction auto) ; action="patch" : remplace une sous-chaîne UNIQUE (find→replace) dans UNE entrée (0 ou 2+ correspondances → refus) ; action="remove" : supprime l\'entrée contenant une sous-chaîne unique (contains). Toutes les écritures sont sous verrou cross-process et passent le contrôle anti-injection (P4.3). kind="soul" : add remplace SOUL.md entier (persona). + régénère context/AGENTS.md / resynchronise le prompt vibe. En contexte de run, profile est scopé au profil actif (F6/S6).',
+    description: 'Gère la mémoire persistante d\'un profil PAR ENTRÉES « § » (P4.1/P4.2) dans ~/.vibecodeweb/profiles/<profile>/memory/MEMORY.md (kind "memory", défaut) ou USER.md (kind "user"). action="add" (défaut) : ajoute UNE entrée (text ; une 1re ligne « § … » facultative sert d\'en-tête, sinon la date du jour) — doublon exact refusé, plafond du kind dépassé refusé (consolidez/supprimez DANS LE MÊME TOUR, pas de compaction auto) ; action="patch" : remplace une sous-chaîne UNIQUE (find→replace) dans UNE entrée (0 ou 2+ correspondances → refus) ; action="remove" : supprime l\'entrée contenant une sous-chaîne unique (contains). Toutes les écritures sont sous verrou cross-process et passent le contrôle anti-injection (P4.3). kind="soul" : add remplace SOUL.md entier (persona). + régénère context/AGENTS.md / resynchronise le prompt vibe. En contexte de run, profile est scopé au profil actif (F6/S6). P4.5 : depuis une source soumise à validation (settings.v9 memory.writeApproval, défaut true pour gateway/cron, false pour web), l\'écriture n\'est PAS appliquée : elle est mise en file « memory_pending » et le statut « en attente d\'approbation » est retourné (approbation par l\'admin : routes /api/profiles/:name/memory/pending ou gateway « /memory approve <id> »).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1655,7 +1812,7 @@ const NATIVE_TOOLS = [
   },
   {
     name: 'vcw_skill_write',
-    description: 'Écrit ou met à jour une skill dans ~/.vibe/skills/<name>/SKILL.md (self-improvement façon Hermes : quand tu formalises une procédure réutilisable, écris-la ici). REFUSÉ en contexte de run hors source web (anti-empoisonnement persistant cross-profils — F6/S6).',
+    description: 'Écrit ou met à jour une skill dans ~/.vibe/skills/<name>/SKILL.md (self-improvement façon Hermes : quand tu formalises une procédure réutilisable, écris-la ici). En contexte de run hors source web, l\'écriture est soumise à validation (P4.5 : file memory_pending, settings.v9 skills.writeApproval, défaut true hors web) — aucune écriture disque tant qu\'un approbateur ne valide (anti-empoisonnement persistant cross-profils — F6/S6). Source web (admin) : écriture directe.',
     inputSchema: {
       type: 'object',
       properties: {

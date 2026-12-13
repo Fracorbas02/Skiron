@@ -475,7 +475,9 @@ test('F1 (in-process) — hook : curseurs par salon (slack ts, discord snowflake
     // état initial (mémoire au register) : curseurs "récents" C1
     fs.writeFileSync(gwFile, JSON.stringify({
       telegram: { enabled: false, initialized: true, lastUpdateId: 50, lastMessageId: null, lastTs: null, chats: { '123': { sessionId: 's1', cursor: '50' } } },
-      discord: { enabled: false, initialized: true, lastUpdateId: null, lastMessageId: '900', lastTs: null, chats: { '888': { sessionId: 's1', cursor: '900' } } },
+      // p4c — curseurs par salon VALIDÉS à la lecture (snowflake 17-20 chiffres discord, ts slack
+      // ^\d+\.\d{6}$) : les valeurs de fixture sont mises au format valide
+      discord: { enabled: false, initialized: true, lastUpdateId: null, lastMessageId: '900', lastTs: null, chats: { '888': { sessionId: 's1', cursor: '900000000000000009' } } },
       slack: { enabled: false, initialized: true, lastUpdateId: null, lastMessageId: null, lastTs: '200.000002', chats: { C111: { sessionId: 's1', cursor: '200.000002' } } },
       whatsapp: { enabled: false, initialized: true, lastUpdateId: null, lastMessageId: null, lastTs: null, chats: {} },
     }), { mode: 0o600 });
@@ -525,8 +527,8 @@ test('F1 (in-process) — hook : curseurs par salon (slack ts, discord snowflake
     // le disque est réécrit avec un backup ANCIEN : curseurs C0 < C1 + une room en plus (C999)
     fs.writeFileSync(gwFile, JSON.stringify({
       telegram: { enabled: true, initialized: true, lastUpdateId: 10, lastMessageId: null, lastTs: null, chats: { '123': { sessionId: 'sX', cursor: '10', title: 'old' } } },
-      discord: { enabled: true, initialized: true, lastUpdateId: null, lastMessageId: '100', lastTs: null, chats: { '888': { sessionId: 'sX', cursor: '100' } } },
-      slack: { enabled: true, initialized: true, lastUpdateId: null, lastMessageId: null, lastTs: '100.000001', chats: { C111: { sessionId: 'sX', cursor: '100.000001' }, C999: { sessionId: 'sX', cursor: '5' } } },
+      discord: { enabled: true, initialized: true, lastUpdateId: null, lastMessageId: '100', lastTs: null, chats: { '888': { sessionId: 'sX', cursor: '100000000000000009' } } },
+      slack: { enabled: true, initialized: true, lastUpdateId: null, lastMessageId: null, lastTs: '100.000001', chats: { C111: { sessionId: 'sX', cursor: '100.000001' }, C999: { sessionId: 'sX', cursor: '5.000005' } } },
       whatsapp: { enabled: true, initialized: true, lastUpdateId: null, lastMessageId: null, lastTs: null, chats: {} },
     }), { mode: 0o600 });
     const gwBytes = fs.readFileSync(gwFile);
@@ -555,9 +557,9 @@ test('F1 (in-process) — hook : curseurs par salon (slack ts, discord snowflake
     // curseurs PAR SALON = max(mémoire, disque) ; métadonnées = disque
     assert.equal(gw.telegram.chats['123'].cursor, '50', 'curseur salon telegram = max(50, 10) (sans le fix: 10)');
     assert.equal(gw.telegram.chats['123'].sessionId, 'sX', 'sessionId du chat = disque (restore maître du mapping)');
-    assert.equal(gw.discord.chats['888'].cursor, '900', 'curseur salon discord (snowflake BigInt) = max(900, 100) (sans le fix: 100)');
+    assert.equal(gw.discord.chats['888'].cursor, '900000000000000009', 'curseur salon discord (snowflake BigInt) = max(900000000000000009, 100000000000000009) (sans le fix: 100000000000000009)');
     assert.equal(gw.slack.chats.C111.cursor, '200.000002', 'curseur salon slack (ts lexicographique) = max(200.000002, 100.000001) (sans le fix: 100.000001)');
-    assert.equal(gw.slack.chats.C999.cursor, '5', 'room présente seulement côté disque conservée telle quelle');
+    assert.equal(gw.slack.chats.C999.cursor, '5.000005', 'room présente seulement côté disque conservée telle quelle (ts valide)');
     assert.ok(gw.slack.chats.C222.sessionId, 'nouveau mapping persisté');
     // enabled vient du disque (maître) même si la mémoire avait false
     assert.equal(gw.telegram.enabled, true, 'enabled = disque (maître pour la config)');

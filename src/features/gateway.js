@@ -130,6 +130,14 @@
  *   - (a) curseur PAR SALON pour Discord (lastMessageId) et Slack (lastTs) : stocké par chat dans
  *     gateway.json (chats[roomId].cursor), jamais global — un salon ne fait plus avancer le curseur
  *     des autres (B3). Les rooms non encore mappées ont une entrée « tombstone » { cursor }.
+ *     p4c (relecteur verify-p3d, LOW) : chats[room].cursor est VALIDÉ à la lecture de
+ *     gateway.json (parseFile → normalizeChats/validRoomCursor : discord /^(0|\d{17,20})$/,
+ *     slack /^\d+\.\d{6}$/, telegram|whatsapp /^\d+$/) — invalide → null, ignoré par le max de
+ *     mergeChatsCursors.
+ *   - P4.5 — commandes « /memory pending|approve <id>|reject <id> » (handleCommand), réservées
+ *     aux approbateurs (isMemoryApprover : allowlist userGate, sinon settings approvals.approvers,
+ *     sinon refus fail-closed) : file de validation memory_pending (state.db) des écritures
+ *     mémoire/skill soumises à validation. Audit sans contenu (ids/kind/action seulement).
  *   - (b) garde de réentrance sur pollOnce : si un poll est en cours, le suivant est sauté (B4).
  *   - (c) première activation d'une plateforme (toggle on, ou boot avec enabled déjà true) : snapshot
  *     des curseurs à « maintenant » (dernier message de chaque salon) — l'historique des 100/200
@@ -155,6 +163,9 @@ import crypto, { randomUUID } from 'node:crypto';
 import { isBlockedIp, safeLookup } from '../core/netguard.js'; // CWE-918 — même denylist que le pont MCP
 import { openStateDb } from '../core/db.js'; // F9 — lecture du run_id des entrées (state.db, WAL : 2e connexion OK)
 import { HttpError, RE_ID, wrap, auditCall, sendJson, dataDir, validateWorkdir } from './mcp.js';
+// P4.5 — file de validation memory_pending : helpers partagés avec les routes web
+// (features/memory.js n'importe pas gateway.js → aucun cycle)
+import { listPendingRows, getPendingRow, deletePendingRow, applyPendingRow } from './memory.js';
 import { entryText, entryRole } from '../core/search.js';
 import { saveSessionMeta } from '../core/store.js'; // P2.2c — helper meta-only partagé (store.js n'importe pas gateway, aucun cycle)
 import {
@@ -298,6 +309,36 @@ function cursorGreater(pfKey, a, b) {
   return sa > sb; // Slack ts : comparaison lexicographique sûre
 }
 
+/* p4c (relecteur verify-p3d, finding LOW) — validation des curseurs PAR SALON à la lecture de
+ * gateway.json, mêmes formats que les globaux/pollers : Discord snowflake /^(0|\d{17,20})$/,
+ * Slack ts /^\d+\.\d{6}$/ (« 1234567890.123456 »), Telegram update_id /^\d+$/, WhatsApp id
+ * numérique /^\d+$/. Un curseur invalide vaut null → ignoré par le max de mergeChatsCursors
+ * (jamais de régression de curseur, donc jamais de re-traitement d'historique, à cause d'un
+ * curseur corrompu/forgé sur disque). */
+const RE_ROOM_CURSOR = {
+  discord: /^(0|\d{17,20})$/,
+  slack: /^\d+\.\d{6}$/,
+  telegram: /^\d+$/,
+  whatsapp: /^\d+$/,
+};
+function validRoomCursor(pfKey, c) {
+  if (c === undefined || c === null) return null;
+  const s = String(c);
+  const re = RE_ROOM_CURSOR[pfKey] || /^\d+$/;
+  return re.test(s) ? s : null;
+}
+// Normalise chats = { "<roomId>": {...} } lu depuis le disque : entrées non-objet ignorées,
+// curseur de chaque salon validé (invalide → null, ignoré ensuite par mergeChatsCursors).
+function normalizeChats(pfKey, chats) {
+  const out = {};
+  if (!chats || typeof chats !== 'object' || Array.isArray(chats)) return out;
+  for (const [room, entry] of Object.entries(chats)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    out[String(room)] = { ...entry, cursor: validRoomCursor(pfKey, entry.cursor) };
+  }
+  return out;
+}
+
 /* p3d — max de deux curseurs globaux (null = aucun curseur posé) : lastUpdateId (entier JSON) et
  * lastMessageId (snowflake string) via BigInt comme les pollers (Telegram/Discord), lastTs (string
  * Slack) via comparaison lexicographique. */
@@ -369,7 +410,9 @@ function createGatewayStore(ctx) {
           // chats = { "<roomId>": { sessionId?, title?, createdAt?, profile?, isPrivate?, cursor? } }
           // F11(a) — chats[roomId].cursor = curseur PAR SALON (Discord lastMessageId / Slack lastTs) ;
           // une room pas encore mappée n'a qu'une entrée « tombstone » { cursor }
-          chats: p.chats && typeof p.chats === 'object' && !Array.isArray(p.chats) ? p.chats : {},
+          // p4c — curseur de chaque salon VALIDÉ à la lecture (validRoomCursor : invalide → null,
+          // ignoré par le max de mergeChatsCursors)
+          chats: normalizeChats(key, p.chats),
         };
       }
     }
@@ -1504,6 +1547,27 @@ export function register(ctx) {
     return !isUserAllowed(allowedUsers[pf.key], inc.userId);
   }
 
+  // P4.5 — approbateur des commandes « /memory … » : réutilise le mécanisme userGate
+  // (allowlist VIBECODEWEB_GATEWAY_ALLOWED_USERS / VIBECODEWEB_<PF>_ALLOWED_USERS : si elle est
+  // définie, seuls ses membres sont approbateurs) ; sinon retombe sur la config
+  // « approvals.approvers » (settings, liste d'ids — mécanisme P5.6) ; si RIEN n'est configuré
+  // → refus (fail-closed : aucune approbation de mémoire/skill depuis le chat).
+  function isMemoryApprover(pf, userId) {
+    const allow = allowedUsers[pf.key];
+    if (allow !== null && allow !== undefined) return isUserAllowed(allow, userId);
+    try {
+      const st = typeof ctx.store.getSettings === 'function' ? ctx.store.getSettings() : {};
+      const ap = st && st.approvals && Array.isArray(st.approvals.approvers) && st.approvals.approvers.length
+        ? st.approvals.approvers
+        : null;
+      if (ap) {
+        if (userId === undefined || userId === null || userId === '') return false;
+        return ap.some((x) => String(x).slice(0, 64) === String(userId).slice(0, 64));
+      }
+    } catch { /* settings illisibles → fail-closed ci-dessous */ }
+    return false;
+  }
+
   // S1b — TOCTOU : re-vérification du gate AU MOMENT DU DRAIN (juste avant startRun) et dans le
   // callback onRunFinished qui enchaîne. Si le chat a été révoqué (ou si la config a basculé, ou si
   // l'utilisateur n'est plus dans l'allowlist) entre l'arrivée du message et le drain, le message
@@ -1783,7 +1847,7 @@ export function register(ctx) {
       case '/start':
       case '/help':
         ensureRoom(pf, roomId, label, undefined, isPrivate);
-        await reply('Skiron — commandes : /help, /new (nouvelle conversation), /stop (arrêter le run en cours), /status, /title [texte] (renommer), /model [nom] (modèle de la room), /profile [nom|none] (profil/agent de cette room), /compact (compacter le contexte). Tout autre message est transmis à l’agent vibe ; la conversation apparaît aussi dans l’UI web.');
+        await reply('Skiron — commandes : /help, /new (nouvelle conversation), /stop (arrêter le run en cours), /status, /title [texte] (renommer), /model [nom] (modèle de la room), /profile [nom|none] (profil/agent de cette room), /compact (compacter le contexte), /memory pending|approve <id>|reject <id> (approuver les écritures mémoire/skill en attente — approbateurs uniquement). Tout autre message est transmis à l’agent vibe ; la conversation apparaît aussi dans l’UI web.');
         break;
       case '/compact':
         // §38 — vibe compacte AUTOMATIQUEMENT le contexte quand il déborde : rien à déclencher ici,
@@ -1869,6 +1933,70 @@ export function register(ctx) {
         ensureRoom(pf, roomId, label, undefined, isPrivate);
         await reply('Nouvelle conversation créée.');
         break;
+      case '/memory': {
+        // P4.5 — file de validation memory_pending : commandes RÉSERVÉES AUX APPROBATEURS
+        // (isMemoryApprover : allowlist userGate, sinon settings approvals.approvers, sinon refus
+        // fail-closed). « /memory pending » liste les écritures en attente (profil de la room +
+        // pendings sans profil) AVEC LEURS IDS mais SANS le contenu ; « /memory approve <id> »
+        // applique l'écriture (core/memory.js ou core/skillsmd.js via applyPendingRow) puis
+        // supprime la ligne ; « /memory reject <id> » supprime sans écrire. Audit = ids/kind/
+        // action, JAMAIS le contenu du payload.
+        const parts = text.trim().split(/\s+/);
+        const sub = (parts[1] || '').toLowerCase();
+        const argId = (parts[2] || '').trim();
+        if (!isMemoryApprover(pf, userId)) {
+          auditCall(ctx, pf.key, 'gateway.command.denied', `${pf.key}:${roomId}`, 'memory-not-approver'); // jamais de contenu
+          await reply('Commande « /memory » réservée aux approbateurs (allowlist utilisateurs ou approvals.approvers) — refusée.');
+          break;
+        }
+        const db = ctx.store && ctx.store.db;
+        if (!db || typeof db.prepare !== 'function') {
+          await reply('File de validation indisponible (state.db absent sur ce serveur).');
+          break;
+        }
+        const roomProfile = (chats[roomId] && chats[roomId].profile) || null;
+        if (sub === 'pending') {
+          const rows = roomProfile
+            ? [...listPendingRows(db, roomProfile), ...listPendingRows(db, null).filter((r) => r.profile == null)]
+            : listPendingRows(db, null);
+          if (!rows.length) {
+            await reply(`Aucune écriture en attente d'approbation (profil « ${roomProfile || 'tous'} »).`);
+            break;
+          }
+          // liste SANS payload (canal chat) : ids + kind/action/source/date uniquement
+          const lines = rows.map((r) => `- ${r.id} | kind=${r.kind} | action=${r.action} | source=${r.source || '-'} | ${r.created_at || ''}`);
+          auditCall(ctx, pf.key, 'gateway.command', `${pf.key}:${roomId}`, `memory.pending n:${rows.length}`); // jamais de contenu
+          await reply(`Écritures en attente d'approbation (${rows.length}) — profil « ${roomProfile || 'tous'} » :\n${lines.join('\n')}\nApprouver : /memory approve <id> — refuser : /memory reject <id>`);
+          break;
+        }
+        if ((sub === 'approve' || sub === 'reject') && RE_ID.test(argId)) {
+          const row = getPendingRow(db, argId);
+          if (!row || (roomProfile && row.profile != null && String(row.profile) !== roomProfile)) {
+            await reply(`Pending « ${argId} » introuvable${roomProfile ? ` pour le profil « ${roomProfile} »` : ''}. /memory pending pour la liste.`);
+            break;
+          }
+          if (sub === 'reject') {
+            deletePendingRow(db, argId);
+            auditCall(ctx, pf.key, 'memory.pending.reject', `${pf.key}:${roomId}`, `${argId} ${row.kind}/${row.action}`); // jamais le contenu
+            await reply(`Pending ${argId} refusé (${row.kind}/${row.action}) — rien n'a été écrit.`);
+            break;
+          }
+          try {
+            const applied = await applyPendingRow(ctx, row);
+            deletePendingRow(db, argId);
+            auditCall(ctx, pf.key, 'memory.pending.approve', `${pf.key}:${roomId}`, `${argId} ${applied.kind}/${applied.action}`); // jamais le contenu
+            await reply(`Pending ${argId} approuvé (${applied.kind}/${applied.action}) : ${applied.detail}`);
+          } catch (e) {
+            // l'application a échoué (doublon/plafond/ambigu/profil disparu…) : la ligne RESTE
+            // en attente (reject manuel possible) ; audit sans contenu
+            auditCall(ctx, pf.key, 'memory.pending.approve', `${pf.key}:${roomId}`, `${argId} ${row.kind}/${row.action} failed`);
+            await reply(`Approbation de ${argId} impossible : ${String((e && e.message) || e).slice(0, 200)} — la ligne reste en attente (/memory reject ${argId} pour la supprimer).`);
+          }
+          break;
+        }
+        await reply('Usage : /memory pending | /memory approve <id> | /memory reject <id>');
+        break;
+      }
       case '/stop':
         if (session && ctx.vibe.hasActiveRun(session)) {
           ctx.vibe.stopSession(session);

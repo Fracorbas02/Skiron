@@ -235,8 +235,8 @@ test('F6 — pont en contexte gateway:telegram:123 + profil neo : mémoire scop�
   const runEnv = { VCW_RUN_PROFILE: 'neo', VCW_RUN_SOURCE: 'gateway:telegram:123', VCW_RUN_CHAT: '123' };
   const { responses, stderr } = await mcpSession(env, runEnv, [
     { name: 'vcw_memory_write', args: { profile: 'autre', content: 'pirate' } },                 // 1 → erreur explicite
-    { name: 'vcw_memory_write', args: { profile: 'neo', content: 's6 memo neo' } },               // 2 → OK
-    { name: 'vcw_memory_write', args: { profile: 'neo', kind: 'soul', content: 'soul s6 v2' } }, // 3 → OK (SOUL du profil du run)
+    { name: 'vcw_memory_write', args: { profile: 'neo', content: 's6 memo neo' } },               // 2 → P4.5 : pending (source gateway soumise à validation)
+    { name: 'vcw_memory_write', args: { profile: 'neo', kind: 'soul', content: 'soul s6 v2' } }, // 3 → P4.5 : pending
     { name: 'vcw_memory_read', args: { profile: 'autre' } },                                     // 4 → forcé à neo
     { name: 'vcw_soul_read', args: { profile: 'autre' } },                                       // 5 → forcé à neo
     { name: 'vcw_sessions_read', args: { sessionId: 's-web' } },                                 // 6 → hors périmètre
@@ -254,13 +254,23 @@ test('F6 — pont en contexte gateway:telegram:123 + profil neo : mémoire scop�
   // le profil « autre » n'a PAS été modifié
   assert.equal(fs.readFileSync(path.join(env.homeDir, 'profiles', 'autre', 'memory', 'MEMORY.md'), 'utf8'), '# mem autre\n');
 
-  /* mémoire : écriture vers le profil du run → OK */
+  /* mémoire : écriture vers le profil du run → P4.5 : source gateway soumise à validation →
+   * EN ATTENTE (memory_pending), RIEN sur disque tant que pas approuvé */
   const r2 = callR(responses, 2);
   assert.equal(r2.isError, false, r2.text);
-  assert.match(fs.readFileSync(path.join(env.homeDir, 'profiles', 'neo', 'memory', 'MEMORY.md'), 'utf8'), /s6 memo neo/);
+  assert.match(r2.text, /EN ATTENTE D'APPROBATION/, 'écriture gateway → pending P4.5 (pas d\'écriture directe)');
+  assert.equal(fs.readFileSync(path.join(env.homeDir, 'profiles', 'neo', 'memory', 'MEMORY.md'), 'utf8'), '# mem neo\n', 'rien écrit sur disque tant que pas approuvé');
   const r3 = callR(responses, 3);
   assert.equal(r3.isError, false, r3.text);
-  assert.match(fs.readFileSync(path.join(env.homeDir, 'profiles', 'neo', 'SOUL.md'), 'utf8'), /soul s6 v2/);
+  assert.match(r3.text, /EN ATTENTE D'APPROBATION/);
+  assert.equal(fs.readFileSync(path.join(env.homeDir, 'profiles', 'neo', 'SOUL.md'), 'utf8'), 'soul neo\n', 'SOUL.md inchangé tant que pas approuvé');
+  // les 2 écritures sont bien en file dans state.db (memory_pending)
+  const dbP = openStateDb(env.dataDir);
+  const pendRows = dbP.prepare("SELECT kind, action, profile FROM memory_pending WHERE profile = 'neo' ORDER BY created_at").all();
+  dbP.close();
+  assert.equal(pendRows.length, 2, '2 lignes memory_pending (memory add + soul add)');
+  assert.deepEqual(pendRows.map((r) => r.kind), ['memory', 'soul']);
+  assert.ok(pendRows.every((r) => r.action === 'add'));
 
   /* lectures : paramètre profile IGNORÉ, forcé à VCW_RUN_PROFILE */
   const r4 = callR(responses, 4);
@@ -269,7 +279,7 @@ test('F6 — pont en contexte gateway:telegram:123 + profil neo : mémoire scop�
   const r5 = callR(responses, 5);
   assert.equal(r5.isError, false, r5.text);
   assert.equal(JSON.parse(r5.text).profile, 'neo', 'vcw_soul_read profile=autre → lit neo');
-  assert.match(JSON.parse(r5.text).content, /soul s6 v2/);
+  assert.match(JSON.parse(r5.text).content, /soul neo/, 'SOUL.md relu = contenu disque (l\'écriture pending n\'a pas touché le disque)');
 
   /* sessions : hors room → erreur explicite ; même room → OK */
   for (const [i, sid] of [[6, 's-web'], [7, 's-dc'], [8, 's-cron']]) {
@@ -435,7 +445,7 @@ test('F6 — pont SANS contexte de run (standalone, tests) : comportement histor
   assert.equal(callR(responses, 2).isError, false);
 });
 
-test('F6b — pont en contexte de run gateway:telegram:roomA + profil neo : profile_memory/memory_search scopés, fork hors périmètre refusé, skill_write refusé (source non-web), delegate agent≠profil refusé', async (t) => {
+test('F6b — pont en contexte de run gateway:telegram:roomA + profil neo : profile_memory/memory_search scopés, fork hors périmètre refusé, skill_write en pending P4.5 (source non-web), delegate agent≠profil refusé', async (t) => {
   const env = pontEnv(t);
   const runEnv = {
     VCW_RUN_PROFILE: 'neo',
@@ -448,7 +458,7 @@ test('F6b — pont en contexte de run gateway:telegram:roomA + profil neo : prof
     { name: 'vcw_memory_search', args: { q: 'mem' } },                             // 2 → seul le profil neo
     { name: 'vcw_sessions_fork', args: { sessionId: 's-dc' } },                   // 3 → hors périmètre → refusé
     { name: 'vcw_sessions_fork', args: { sessionId: 's-tg' } },                   // 4 → même room → OK
-    { name: 'vcw_skill_write', args: { name: 'evil-skill', content: '# x\n' } }, // 5 → refusé (source gateway)
+    { name: 'vcw_skill_write', args: { name: 'evil-skill', content: '# x\n' } }, // 5 → P4.5 : pending (source gateway soumise à validation)
     { name: 'vcw_delegate', args: { task: 'sous-tâche test', agent: 'autre' } },// 6 → refusé (agent ≠ profil du run)
     { name: 'vcw_delegate', args: { task: 'sous-tâche test', agent: 'neo' } },   // 7 → autorisé (spawn /bin/true)
   ]);
@@ -477,12 +487,18 @@ test('F6b — pont en contexte de run gateway:telegram:roomA + profil neo : prof
   dbAfter.close();
   assert.ok(forked.length >= 1, 'le fork est bien persisté dans state.db');
 
-  /* vcw_skill_write : refusé depuis une source non-web (empoisonnement persistant cross-profils) */
+  /* vcw_skill_write : depuis une source non-web → P4.5 : EN ATTENTE de validation (memory_pending
+   * kind=skill), aucune écriture disque (anti-empoisonnement persistant cross-profils) */
   const r5 = callR(responses, 5);
-  assert.equal(r5.isError, true, r5.text);
-  assert.match(r5.text, /skill/i);
-  assert.match(r5.text, /refusée/, 'message explicite');
-  assert.ok(!fs.existsSync(path.join(env.vibeHome, '.vibe', 'skills', 'evil-skill')), 'aucune skill écrite sur disque');
+  assert.equal(r5.isError, false, r5.text);
+  assert.match(r5.text, /EN ATTENTE D'APPROBATION/, 'skill depuis gateway → pending P4.5');
+  assert.match(r5.text, /kind=skill/);
+  assert.ok(!fs.existsSync(path.join(env.vibeHome, '.vibe', 'skills', 'evil-skill')), 'aucune skill écrite sur disque tant que pas approuvée');
+  const dbS = openStateDb(env.dataDir);
+  const skillPend = dbS.prepare("SELECT kind, action FROM memory_pending WHERE kind = 'skill'").all();
+  dbS.close();
+  assert.equal(skillPend.length, 1, '1 ligne memory_pending kind=skill action=write_skill');
+  assert.equal(skillPend[0].action, 'write_skill');
 
   /* vcw_delegate : agent !== RUN_PROFILE → refusé ; agent = RUN_PROFILE → autorisé */
   const r6 = callR(responses, 6);
@@ -494,19 +510,22 @@ test('F6b — pont en contexte de run gateway:telegram:roomA + profil neo : prof
   assert.doesNotMatch(r7.text, /refusée/, 'délégation vers le profil du run non refusée (spawn /bin/true → terminé sans réponse textuelle)');
 });
 
-test('F6b — contexte de run SANS profil (source non-web) : memory_search fail-closed (aucun profil), skill_write refusé ; source « web » : skill_write autorisé (admin)', async (t) => {
+test('F6b — contexte de run SANS profil (source non-web) : memory_search fail-closed (aucun profil), skill_write en pending P4.5 ; source « web » : skill_write autorisé (admin)', async (t) => {
   const env = pontEnv(t);
   // (a) gateway:telegram:roomA sans VCW_RUN_PROFILE
   const g = await mcpSession(env, { VCW_RUN_SOURCE: 'gateway:telegram:roomA', VCW_RUN_CHAT: 'roomA' }, [
     { name: 'vcw_memory_search', args: { q: 'mem' } },                 // 1 → aucune occurrence (fail-closed)
-    { name: 'vcw_skill_write', args: { name: 'evil2', content: 'x' } }, // 2 → refusé (source non-web)
+    { name: 'vcw_skill_write', args: { name: 'evil2', content: 'x' } }, // 2 → P4.5 : pending (source non-web soumise à validation)
     { name: 'vcw_memory_write', args: { profile: 'neo', content: 'x' } }, // 3 → refusé (lecture seule, déjà couvert en F6)
   ]);
   const g1 = callR(g.responses, 1);
   assert.equal(g1.isError, false, g1.text);
   assert.match(g1.text, /Aucune occurrence/, 'sans profil actif : aucune mémoire de profil lisible (fail-closed)');
   assert.ok(!g1.text.includes('[neo/memory') && !g1.text.includes('[autre/memory'), 'aucun hit de profil');
-  assert.equal(callR(g.responses, 2).isError, true, 'skill_write refusé sans profil hors web');
+  const g2 = callR(g.responses, 2);
+  assert.equal(g2.isError, false, g2.text);
+  assert.match(g2.text, /EN ATTENTE D'APPROBATION/, 'skill_write sans profil hors web → pending P4.5 (pas d\'écriture directe)');
+  assert.ok(!fs.existsSync(path.join(env.vibeHome, '.vibe', 'skills', 'evil2')), 'aucune skill écrite sur disque');
   assert.equal(callR(g.responses, 3).isError, true);
   // (b) source web + profil neo → skill_write autorisé (admin)
   const w = await mcpSession(env, { VCW_RUN_SOURCE: 'web', VCW_RUN_PROFILE: 'neo' }, [
