@@ -152,6 +152,41 @@
  *   message neutre « run terminé sans réponse » au lieu de la réponse précédente.
  * Correctif F12 (audit §5, B5) : session gateway avec profil actif → workdir = profiles/<p>/context
  *   (même logique que POST /api/sessions) pour que la mémoire du profil soit injectée.
+ *
+ * Addendum P5.6 (approbations interactives côté gateway) — si server.js installe le registre
+ * ctx.approvals (request/decide/onRequest/emit/listPending, timeout 300 s géré par le registre),
+ * la gateway s'y branche via onRequest :
+ *   - à chaque demande, si la room d'origine de la session est résolvable (approval.room, sinon
+ *     résolution session → data/gateway.json chats[roomId].sessionId, même logique que P5.4
+ *     vcw_send_message) → un message de demande est ENVOYÉ à cette room, après re-vérification du
+ *     gate de livraison S1d (room non approuvée/hors allowlist → aucun envoi, audité) ;
+ *   - boutons : Telegram inline_keyboard (callback_data « appr:<id>:allow_once|cancelled »),
+ *     Discord components (custom_id idem), Slack blocks (action_id idem) ; WhatsApp : texte
+ *     « répondre oui/non » (les boutons interactifs WhatsApp exigent des modèles approuvés) ;
+ *   - callbacks entrants : Telegram callback_query intercepté DANS LE POLL (getUpdates
+ *     allowed_updates=message,callback_query → answerCallbackQuery 200 + editMessageText
+ *     « ✅ Approuvé par <by> » / « ❌ Refusé par <by> ») ; Discord interactions via la route publique
+ *     POST /api/gateway/discord/interactions (vérification ed25519 X-Signature-Ed25519 sur
+ *     req.rawBody, DISCORD_PUBLIC_KEY requis sinon 503, PING → PONG) ; Slack via
+ *     POST /api/gateway/slack/interactions (HMAC v0 X-Slack-Signature sur req.rawBody,
+ *     SLACK_SIGNING_SECRET requis sinon 503 ; content-type JSON accepté — le parser de corps du
+ *     core (httpd.js) n'accepte que application/json, donc un payload Slack form-encoded est
+ *     refusé 400 : pour Slack le chemin FIABLE est la réponse texte) ;
+ *   - réponse TEXTE « oui »/« non » (« approve »/« deny », FR/EN, insensible à la casse) dans la
+ *     room pendant le timeout → decide — CHEMIN COUVERT PAR TOUTES LES PLATEFORMES (poll
+ *     Telegram/Discord/Slack + webhook WhatsApp) ; le message verdict ne déclenche jamais de run ;
+ *   - approbateur = allowlist utilisateurs existante (VIBECODEWEB_GATEWAY_ALLOWED_USERS /
+ *     VIBECODEWEB_<PLATFORM>_ALLOWED_USERS, mécanisme userGate) PUIS settings
+ *     v9.approvals.approvers (lu à chaud via ctx.store.getSettings, sanitizeV9) — et
+ *     settings.approvals.approvers (chemin P4.5 historique) ; rien de configuré → refus
+ *     fail-closed côté chat (le web authentifié reste approbateur côté serveur). Non-approbateur
+ *     → ignoré silencieusement (audit « gateway.approval.ignored » SANS contenu) ;
+ *   - decide : ctx.approvals.decide(id, decision, by=`<platform>:<userId>`) ; le registre gère le
+ *     timeout (settings.v9.approvals.timeoutSec, défaut 300 s) → 'cancelled' automatique ;
+ *   - AUDIT : id + decision + by uniquement, JAMAIS le toolTitle ni le contenu du message.
+ * Couverture par plateforme : Telegram = boutons + callback_query + texte (complet) ; Discord =
+ * composants + route interactions (ed25519) + texte ; Slack = blocs + route interactions (JSON) +
+ * texte (fiable) ; WhatsApp = texte uniquement (webhook existant).
  */
 
 import fs from 'node:fs';
@@ -972,7 +1007,9 @@ export function register(ctx) {
         // snapshot à « maintenant » et ne traite AUCUN update (pas de runs sur l'historique)
         if (!state().initialized) { await snapshotTelegram(); return; }
         const last = state().lastUpdateId;
-        const r = await call('getUpdates', { query: { timeout: '0', allowed_updates: 'message', ...(last === null ? {} : { offset: String(last + 1) }) } });
+        // P5.6 — allowed_updates inclut callback_query : les clics sur les boutons des demandes
+        // d'approbation arrivent ICI (poll), pas besoin de webhook entrant Telegram
+        const r = await call('getUpdates', { query: { timeout: '0', allowed_updates: 'message,callback_query', ...(last === null ? {} : { offset: String(last + 1) }) } });
         if (!r.json || r.json.ok !== true) {
           logger.warn('gateway telegram: getUpdates a échoué (status HTTP', r.status + ')');
           return;
@@ -984,6 +1021,31 @@ export function register(ctx) {
           if (Number.isInteger(id) && (state().lastUpdateId === null || id > state().lastUpdateId)) {
             state().lastUpdateId = id;
             changed = true;
+          }
+          // P5.6 — callback_query (clic sur un bouton « appr:<id>:… » d'une demande d'approbation) :
+          // transmis à onIncoming comme un entrant dédié kind:'callback' (jamais de run, jamais de
+          // commande bot) ; le curseur update_id avance comme pour un message (déjà fait ci-dessus)
+          const cq = u && u.callback_query;
+          if (cq) {
+            const cqChat = cq.message && cq.message.chat;
+            const cqRoom = cqChat && cqChat.id != null ? String(cqChat.id) : '';
+            if (RE_TG_CHAT_ID.test(cqRoom)) {
+              await onIncoming({
+                kind: 'callback',
+                roomId: cqRoom,
+                text: '',
+                label: (cqChat.title || [cq.from && cq.from.first_name, cq.from && cq.from.last_name].filter(Boolean).join(' ') || cqRoom),
+                attachments: [],
+                isPrivate: cqChat.type === 'private',
+                userId: cq.from && cq.from.id != null ? String(cq.from.id) : undefined,
+                callback: {
+                  id: cq.id != null ? String(cq.id) : '',
+                  data: typeof cq.data === 'string' ? cq.data : '',
+                  messageId: cq.message && cq.message.message_id != null ? String(cq.message.message_id) : null,
+                },
+              });
+            }
+            continue;
           }
           const message = u && u.message;
           if (!message || !message.chat) continue;
@@ -1019,6 +1081,49 @@ export function register(ctx) {
       async sendTyping(roomId) {
         const r = await call('sendChatAction', { payload: { chat_id: roomId, action: 'typing' } });
         if (!r.json || r.json.ok !== true) logger.warn('gateway telegram: sendChatAction a échoué (status HTTP', r.status + ')');
+      },
+      // P5.6 — envoi d'une demande d'approbation AVEC boutons inline_keyboard
+      // (callback_data « appr:<id>:allow_once » / « appr:<id>:cancelled »)
+      async sendApproval(roomId, text, approvalId) {
+        const r = await call('sendMessage', {
+          payload: {
+            chat_id: roomId,
+            text: String(text).slice(0, TG_TEXT_MAX),
+            disable_web_page_preview: true,
+            reply_markup: {
+              inline_keyboard: [[
+                { text: '✅ Approuver', callback_data: `appr:${approvalId}:allow_once` },
+                { text: '❌ Refuser', callback_data: `appr:${approvalId}:cancelled` },
+              ]],
+            },
+          },
+        });
+        if (!r.json || r.json.ok !== true) {
+          logger.warn('gateway telegram: sendMessage (approval) a échoué (status HTTP', r.status + ')');
+          return false;
+        }
+        return true;
+      },
+      // P5.6 — acquittement d'un callback_query (Telegram exige une réponse, sinon l'UI
+      // « spinner » reste bloquée côté client) : answerCallbackQuery → HTTP 200
+      async answerCallback(queryId, text) {
+        const r = await call('answerCallbackQuery', { payload: { callback_query_id: queryId, ...(text ? { text: String(text).slice(0, 200) } : {}) } });
+        if (!r.json || r.json.ok !== true) logger.warn('gateway telegram: answerCallbackQuery a échoué (status HTTP', r.status + ')');
+        return Boolean(r.json && r.json.ok === true);
+      },
+      // P5.6 — édite le message de demande après décision : « ✅ Approuvé par <by> » (clavier retiré)
+      async editApprovalMessage(roomId, messageId, text) {
+        const mid = Number(messageId);
+        const r = await call('editMessageText', {
+          payload: {
+            chat_id: roomId,
+            message_id: Number.isNaN(mid) ? messageId : mid, // l'API Telegram attend un entier
+            text: String(text).slice(0, TG_TEXT_MAX),
+            disable_web_page_preview: true,
+            reply_markup: { inline_keyboard: [] },
+          },
+        });
+        if (!r.json || r.json.ok !== true) logger.warn('gateway telegram: editMessageText (approval) a échoué (status HTTP', r.status + ')');
       },
     };
   })();
@@ -1195,6 +1300,26 @@ export function register(ctx) {
         const r = await post(`/channels/${roomId}/typing`, {});
         if (r.status < 200 || r.status >= 300) logger.warn('gateway discord: typing a échoué (status HTTP', r.status + ')');
       },
+      // P5.6 — envoi d'une demande d'approbation AVEC composants (boutons custom_id
+      // « appr:<id>:allow_once » / « appr:<id>:cancelled » — clics reçus via la route publique
+      // POST /api/gateway/discord/interactions, voir plus bas)
+      async sendApproval(roomId, text, approvalId) {
+        const r = await post(`/channels/${roomId}/messages`, {
+          content: String(text).slice(0, DC_TEXT_MAX),
+          components: [{
+            type: 1, // action row
+            components: [
+              { type: 2, style: 3, label: 'Approuver', custom_id: `appr:${approvalId}:allow_once` }, // style 3 = success
+              { type: 2, style: 4, label: 'Refuser', custom_id: `appr:${approvalId}:cancelled` }, // style 4 = danger
+            ],
+          }],
+        });
+        if (r.status < 200 || r.status >= 300) {
+          logger.warn('gateway discord: envoi message (approval) a échoué (status HTTP', r.status + ')');
+          return false;
+        }
+        return true;
+      },
     };
   })();
 
@@ -1345,6 +1470,31 @@ export function register(ctx) {
         const r = await post('/chat.postMessage', { channel: roomId, text: String(text).slice(0, 4000) });
         if (!r.json || r.json.ok !== true) logger.warn('gateway slack: chat.postMessage a échoué (status HTTP', r.status + ')');
       },
+      // P5.6 — envoi d'une demande d'approbation AVEC blocs (boutons action_id
+      // « appr:<id>:allow_once » / « appr:<id>:cancelled » — clics reçus via la route publique
+      // POST /api/gateway/slack/interactions, voir plus bas)
+      async sendApproval(roomId, text, approvalId) {
+        const t = String(text).slice(0, 3900);
+        const r = await post('/chat.postMessage', {
+          channel: roomId,
+          text: t,
+          blocks: [
+            { type: 'section', text: { type: 'mrkdwn', text: t } },
+            {
+              type: 'actions',
+              elements: [
+                { type: 'button', text: { type: 'plain_text', text: 'Approuver' }, action_id: `appr:${approvalId}:allow_once`, style: 'primary' },
+                { type: 'button', text: { type: 'plain_text', text: 'Refuser' }, action_id: `appr:${approvalId}:cancelled`, style: 'danger' },
+              ],
+            },
+          ],
+        });
+        if (!r.json || r.json.ok !== true) {
+          logger.warn('gateway slack: chat.postMessage (approval) a échoué (status HTTP', r.status + ')');
+          return false;
+        }
+        return true;
+      },
     };
   })();
 
@@ -1383,6 +1533,22 @@ export function register(ctx) {
           body: { messaging_product: 'whatsapp', recipient_type: 'individual', to: roomId, type: 'text', text: { body: String(text).slice(0, 4096) } },
         });
         if (r.status < 200 || r.status >= 300) logger.warn('gateway whatsapp: envoi message a échoué (status HTTP', r.status + ')');
+      },
+      // P5.6 — demande d'approbation WhatsApp : PAS de boutons (les messages interactifs exigent
+      // des modèles approuvés par Meta) → texte « répondre oui/non » ; le verdict texte arrive
+      // par le webhook existant et est traité par handleIncoming (chemin commun à toutes les plateformes)
+      async sendApproval(roomId, text, approvalId) {
+        const body = `${String(text).slice(0, 3800)}\nRépondez « oui » (approuver une fois) ou « non » (refuser).`;
+        const r = await httpJson(`${base}/${encodeURIComponent(phoneNumberId)}/messages`, {
+          method: 'POST',
+          headers: auth,
+          body: { messaging_product: 'whatsapp', recipient_type: 'individual', to: roomId, type: 'text', text: { body: body.slice(0, 4096) } },
+        });
+        if (r.status < 200 || r.status >= 300) {
+          logger.warn('gateway whatsapp: envoi message (approval) a échoué (status HTTP', r.status + ')');
+          return false;
+        }
+        return true;
       },
       // F11(d) — extraction SYNCHRONE des messages d'un payload webhook Meta (SANS traitement) :
       // le handler webhook marque les message.id vus (dédup) puis répond 200 immédiatement ;
@@ -1551,26 +1717,31 @@ export function register(ctx) {
     return !isUserAllowed(allowedUsers[pf.key], inc.userId);
   }
 
-  // P4.5 — approbateur des commandes « /memory … » : réutilise le mécanisme userGate
-  // (allowlist VIBECODEWEB_GATEWAY_ALLOWED_USERS / VIBECODEWEB_<PF>_ALLOWED_USERS : si elle est
-  // définie, seuls ses membres sont approbateurs) ; sinon retombe sur la config
-  // « approvals.approvers » (settings, liste d'ids — mécanisme P5.6) ; si RIEN n'est configuré
-  // → refus (fail-closed : aucune approbation de mémoire/skill depuis le chat).
-  function isMemoryApprover(pf, userId) {
+  // P4.5 + P5.6 — approbateur côté chat (commandes « /memory … » ET demandes de permission) :
+  // réutilise le mécanisme userGate (allowlist VIBECODEWEB_GATEWAY_ALLOWED_USERS /
+  // VIBECODEWEB_<PF>_ALLOWED_USERS : si elle est définie, seuls ses membres sont approbateurs) ;
+  // sinon retombe sur la config « approvers » (settings.v9.approvals.approvers — mécanisme P5.6,
+  // sanitizeV9 — et settings.approvals.approvers, chemin P4.5 historique), liste d'ids lue À
+  // CHAUD via ctx.store.getSettings ; si RIEN n'est configuré → refus (fail-closed : aucune
+  // approbation depuis le chat ; le web authentifié reste approbateur côté serveur).
+  function isApprover(pf, userId) {
     const allow = allowedUsers[pf.key];
     if (allow !== null && allow !== undefined) return isUserAllowed(allow, userId);
     try {
       const st = typeof ctx.store.getSettings === 'function' ? ctx.store.getSettings() : {};
-      const ap = st && st.approvals && Array.isArray(st.approvals.approvers) && st.approvals.approvers.length
-        ? st.approvals.approvers
-        : null;
-      if (ap) {
+      const lists = [];
+      const v9 = st && typeof st.v9 === 'object' && !Array.isArray(st.v9) ? st.v9 : {};
+      if (v9.approvals && Array.isArray(v9.approvals.approvers)) lists.push(v9.approvals.approvers);
+      if (st.approvals && Array.isArray(st.approvals.approvers)) lists.push(st.approvals.approvers);
+      if (lists.some((l) => l.length > 0)) {
         if (userId === undefined || userId === null || userId === '') return false;
-        return ap.some((x) => String(x).slice(0, 64) === String(userId).slice(0, 64));
+        return lists.some((l) => l.some((x) => String(x).slice(0, 64) === String(userId).slice(0, 64)));
       }
     } catch { /* settings illisibles → fail-closed ci-dessous */ }
     return false;
   }
+  // P4.5 — alias historique (commandes « /memory … »)
+  const isMemoryApprover = isApprover;
 
   // S1b — TOCTOU : re-vérification du gate AU MOMENT DU DRAIN (juste avant startRun) et dans le
   // callback onRunFinished qui enchaîne. Si le chat a été révoqué (ou si la config a basculé, ou si
@@ -1632,6 +1803,156 @@ export function register(ctx) {
       }
     }
     return null;
+  }
+
+  /* ================= P5.6 — approbations interactives côté gateway =================
+   * Le registre ctx.approvals (installé par server.js) expose request/decide/onRequest/emit/
+   * listPending et gère LUI-MÊME le timeout (settings.v9.approvals.timeoutSec, défaut 300 s)
+   * → 'cancelled' automatique. La gateway ne fait que : (a) à onRequest, envoyer la demande
+   * à la room d'origine de la session AVEC boutons ; (b) sur callback bouton ou réponse texte
+   * « oui/non » d'un APPROBATEUR dans la room, appeler decide ; (c) auditer id+decision+by,
+   * jamais le toolTitle. Sans ctx.approvals (headless autonome) → rien n'est câblé ici, le pont
+   * ACP garde son comportement F2 (cancelled). */
+  const RE_APPR_CB = /^appr:([A-Za-z0-9_-]{1,64}):(allow_once|cancelled)$/;
+  const RE_VERDICT_ALLOW = /^(oui|yes|approve|approuver|allow|j['’]approuve)$/i;
+  const RE_VERDICT_DENY = /^(non|no|deny|refuser|reject|cancel|annuler)$/i;
+
+  // Verdict texte « oui »/« non » (« approve »/« deny », FR/EN, insensible à la casse) → decision
+  function parseApprovalVerdict(text) {
+    const t = String(text || '').trim();
+    if (!t || t.length > 40) return null;
+    if (RE_VERDICT_ALLOW.test(t)) return 'allow_once';
+    if (RE_VERDICT_DENY.test(t)) return 'cancelled';
+    return null;
+  }
+
+  // toolTitle reçu du fils ACP : nettoyé (caractères de contrôle retirés) et tronqué avant
+  // d'être affiché dans la room — et JAMAIS audité/loggué
+  function sanitizeApprovalTitle(t) {
+    return String(t || '')
+      .replace(/[\u0000-\u001f\u007f]/g, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim()
+      .slice(0, 140);
+  }
+
+  function approvalsApi() {
+    const ap = ctx.approvals;
+    return ap && typeof ap.request === 'function' && typeof ap.decide === 'function' ? ap : null;
+  }
+
+  // Room d'une demande : approval.room si présent, sinon résolution session → gateway.json
+  // (chats[roomId].sessionId), même logique que P5.4 vcw_send_message (roomForSession ci-dessus)
+  function approvalRoomOf(approval) {
+    const room = approval && approval.room;
+    if (room && typeof room === 'object' && !Array.isArray(room)
+      && PLATFORM_KEYS.includes(String(room.platform || ''))
+      && room.chatId !== undefined && room.chatId !== null && room.chatId !== '') {
+      return { platform: String(room.platform), chatId: String(room.chatId) };
+    }
+    const sid = approval && approval.sessionId;
+    if (sid) {
+      const hit = roomForSession(String(sid));
+      if (hit) return { platform: hit.pf.key, chatId: String(hit.roomId) };
+    }
+    return null;
+  }
+
+  // Demandes en attente résolues vers CETTE room (room du payload ou de la session)
+  function pendingApprovalsForRoom(pf, roomId) {
+    const ap = approvalsApi();
+    if (!ap || typeof ap.listPending !== 'function') return [];
+    let list;
+    try { list = ap.listPending() || []; } catch { return []; }
+    const out = [];
+    for (const a of list) {
+      if (!a || typeof a !== 'object') continue;
+      const room = approvalRoomOf(a);
+      if (room && room.platform === pf.key && room.chatId === String(roomId)) out.push(a);
+    }
+    return out;
+  }
+
+  // P5.6 — onRequest : envoie la demande d'approbation à la room (avec boutons si la plateforme
+  // le supporte). Gate de livraison S1d re-vérifié : room non approuvée → AUCUN envoi, audité.
+  async function handleApprovalRequest(approval) {
+    if (!approvalsApi() || !approval || typeof approval.id !== 'string' || !RE_ID.test(approval.id)) return;
+    const room = approvalRoomOf(approval);
+    if (!room) {
+      // session web (pas de room gateway) → aucun message côté messagerie (la carte reste côté web/SSE)
+      auditCall(ctx, 'gateway', 'gateway.approval.no-room', '-', `id:${approval.id}`); // jamais de contenu
+      return;
+    }
+    const pf = platforms[room.platform];
+    if (!pf || !pf.configured || !pf.validateRoomId(room.chatId)) return;
+    const why = deliveryGateDenies(pf, room.chatId, undefined);
+    if (why) {
+      auditCall(ctx, pf.key, 'gateway.approval.dropped', `${pf.key}:${room.chatId}`, `id:${approval.id} ${why}`); // jamais de contenu
+      logger.warn(`gateway ${pf.key}: demande d'approbation ${approval.id} non envoyée à la room ${room.chatId} — gate de livraison (${why})`);
+      return;
+    }
+    const title = sanitizeApprovalTitle(approval.toolTitle);
+    const text = `🔐 Demande d'approbation — session « ${String(approval.sessionId || '').slice(0, 8)} »\n`
+      + `Outil demandé : ${title || '(sans titre)'}\n`
+      + `Autoriser UNE FOIS ? Répondez « oui » / « non » ou utilisez les boutons.`;
+    try {
+      const send = typeof pf.sendApproval === 'function'
+        ? pf.sendApproval.bind(pf)
+        : (rid, t) => sendText(pf, rid, `${t}\nRépondez « oui » ou « non ».`).then(() => true);
+      const sent = await send(room.chatId, text, approval.id);
+      // audit : id + statut UNIQUEMENT — JAMAIS le toolTitle
+      auditCall(ctx, pf.key, 'gateway.approval.request', `${pf.key}:${room.chatId}`, `id:${approval.id} ${sent ? 'sent' : 'send-failed'}`);
+    } catch (e) {
+      auditCall(ctx, pf.key, 'gateway.approval.request', `${pf.key}:${room.chatId}`, `id:${approval.id} send-failed`);
+      logger.warn(`gateway ${pf.key}: envoi de la demande d'approbation impossible:`, String((e && e.message) || e).slice(0, 120));
+    }
+  }
+
+  // P5.6 — décide depuis le chat (callback bouton OU réponse texte) : approbateur requis
+  // (isApprover : allowlist userGate puis settings approvals.approvers, fail-closed) ; non
+  // approbateur → ignoré silencieusement (audit sans contenu). Retourne true si décidé.
+  // AUDIT : id + decision + by, JAMAIS le toolTitle.
+  function decideApprovalFromChat(pf, roomId, userId, approvalId, decision) {
+    const ap = approvalsApi();
+    if (!ap || typeof approvalId !== 'string' || !RE_ID.test(approvalId)
+      || (decision !== 'allow_once' && decision !== 'cancelled')) return false;
+    const by = `${pf.key}:${userId !== undefined && userId !== null && userId !== '' ? String(userId) : '-'}`;
+    if (!isApprover(pf, userId)) {
+      auditCall(ctx, pf.key, 'gateway.approval.ignored', `${pf.key}:${roomId}`, `id:${approvalId}`); // sans contenu
+      return false;
+    }
+    let ok = false;
+    try { ok = ap.decide(approvalId, decision, by) === true; } catch { ok = false; }
+    auditCall(ctx, pf.key, ok ? 'gateway.approval.decide' : 'gateway.approval.ignored', `${pf.key}:${roomId}`, `id:${approvalId} ${decision} by:${by}`); // jamais le toolTitle
+    return ok;
+  }
+
+  // P5.6 — callback bouton (Telegram callback_query ; Discord/Slack interactions routées ici
+  // aussi) : parse « appr:<id>:<decision> », decide si approbateur, acquitte la plateforme
+  // (Telegram : answerCallbackQuery 200 + editMessageText « approuvé par <by> »)
+  async function handleApprovalCallback(pf, inc) {
+    const cb = inc.callback || {};
+    const m = RE_APPR_CB.exec(String(cb.data || ''));
+    if (!m) return; // callback hors approbation → ignoré
+    const [, approvalId, decision] = m;
+    const ok = decideApprovalFromChat(pf, inc.roomId, inc.userId, approvalId, decision);
+    if (pf.key === 'telegram' && cb.id) {
+      // acquittement 200 (obligatoire côté Telegram) — sans rien révéler si non décidée
+      await pf.answerCallback(cb.id, ok ? (decision === 'allow_once' ? 'Approuvé' : 'Refusé') : '').catch(() => {});
+      if (ok && cb.messageId) {
+        const by = `${pf.key}:${inc.userId !== undefined && inc.userId !== null && inc.userId !== '' ? String(inc.userId) : '-'}`;
+        await pf.editApprovalMessage(inc.roomId, cb.messageId, `${decision === 'allow_once' ? '✅ Approuvé' : '❌ Refusé'} par ${by}`).catch(() => {});
+      }
+    }
+  }
+
+  // Câblage du registre (si présent) : chaque nouvelle demande part vers la room d'origine
+  if (approvalsApi() && typeof ctx.approvals.onRequest === 'function') {
+    ctx.approvals.onRequest((approval) => {
+      void handleApprovalRequest(approval).catch((e) => {
+        try { logger.warn('gateway: handleApprovalRequest a échoué:', String((e && e.message) || e).slice(0, 120)); } catch { /* ignore */ }
+      });
+    });
   }
 
   // P4.8 — réglage settings.v9.memory.notifications : 'off'|'on', défaut 'on' (lu à chaque fin
@@ -2100,6 +2421,12 @@ export function register(ctx) {
       auditCall(ctx, pf.key, 'gateway.message.denied', `${pf.key}:${inc.roomId}`, 'not-allowed'); // jamais de contenu
       return;
     }
+    // P5.6 — entrant « kind:callback » (Telegram callback_query, Discord/Slack interactions) :
+    // traité comme une réponse à une demande d'approbation (jamais de run, jamais de commande bot)
+    if (inc.kind === 'callback') {
+      await handleApprovalCallback(pf, inc).catch(() => {});
+      return;
+    }
     // F1/S1 — allowlist par UTILISATEUR : si une allowlist est définie (non vide) pour la plateforme,
     // CHAQUE message (même dans un chat approuvé) doit venir d'un userId de la liste → sinon AUCUN run,
     // message de refus (ou silence pour un groupe si dmOnly:true, même règle que le gate pairing)
@@ -2164,6 +2491,23 @@ export function register(ctx) {
       return;
     }
     const rawText = String(inc.text || '');
+    // P5.6 — réponse TEXTE à une demande d'approbation en attente pour cette room (« oui »/« non »,
+    // « approve »/« deny », FR/EN, insensible à la casse) : consommée ICI, ne déclenche JAMAIS de
+    // run ; décide (ctx.approvals.decide) UNIQUEMENT si l'expéditeur est approbateur, sinon
+    // ignorée silencieusement (audit « gateway.approval.ignored » sans contenu). Chemin couvert
+    // par TOUTES les plateformes (poll Telegram/Discord/Slack + webhook WhatsApp).
+    const verdict = parseApprovalVerdict(rawText);
+    if (verdict) {
+      const pendings = pendingApprovalsForRoom(pf, inc.roomId);
+      if (pendings.length) {
+        const target = pendings[0]; // la plus ancienne en attente pour cette room
+        const ok = decideApprovalFromChat(pf, inc.roomId, inc.userId, target.id, verdict);
+        if (ok) {
+          await sendText(pf, inc.roomId, verdict === 'allow_once' ? '✅ Approbation accordée (une seule fois).' : '❌ Approbation refusée.').catch(() => {});
+        }
+        return; // un verdict ne déclenche JAMAIS de run, même ignoré
+      }
+    }
     if (rawText.trim().startsWith('/')) {
       // commande bot (pas de run) — détectée ici pour toutes les plateformes
       // (userId transmis : le re-check du gate avant chaque reply() de handleCommand en a besoin, S1d)
@@ -2739,6 +3083,174 @@ export function register(ctx) {
         return null;
       }
       return g; // { ok:false, status, code, message, headers } → réponse sans lire le corps
+    },
+  });
+
+  /* ---------- P5.6 — routes publiques d'INTERACTIONS (clics sur les boutons d'approbation) ----------
+   * Discord et Slack ne livrent pas les clics de boutons par polling : ils POSTent une interaction
+   * sur une URL publique. Deux petites routes publiques (même pattern que le webhook WhatsApp :
+   * { public:true, maxBody:256 KiB, preBody }) :
+   *   POST /api/gateway/discord/interactions  — vérif ed25519 (X-Signature-Ed25519 +
+   *     X-Signature-Timestamp sur req.rawBody, clé publique DISCORD_PUBLIC_KEY) ; PING (type 1) →
+   *     PONG ; MESSAGE_COMPONENT (type 3) avec custom_id « appr:<id>:<decision> » → decide +
+   *     réponse type 4 (le message édité « approuvé par <by> », composants retirés).
+   *   POST /api/gateway/slack/interactions    — vérif HMAC v0 (X-Slack-Signature =
+   *     v0=HMAC_SHA256(signing_secret, "v0:<ts>:<rawBody>"), SLACK_SIGNING_SECRET, ts à ±5 min) ;
+   *     url_verification → challenge ; block_actions (action_id « appr:… ») → decide + 200.
+   *     NB : le parser de corps du core (httpd.js) n'accepte que application/json → un payload
+   *     Slack form-encoded (default) est refusé 400 AVANT le handler ; pour Slack, le chemin
+   *     FIABLE reste la réponse texte « oui/non » (poll). La route JSON couvre un relais/proxy
+   *     qui re-encode en JSON.
+   * Fail-closed : clé de vérification absente → 503 (preBody, avant lecture du corps) ; signature
+   * invalide → 401 ; plateforme désactivée → 404 ; rate-limit 30 req/min/IP → 429. Audit sans
+   * contenu (jamais le toolTitle). */
+  const INTERACTION_RL_WINDOW_MS = 60_000;
+  const INTERACTION_RL_MAX = 30;
+  const interHits = new Map(); // ip -> timestamps dans la fenêtre
+  function interactionRateLimited(ip) {
+    const now = Date.now();
+    const key = String(ip || '-');
+    const arr = (interHits.get(key) || []).filter((t) => now - t < INTERACTION_RL_WINDOW_MS);
+    if (arr.length >= INTERACTION_RL_MAX) { interHits.set(key, arr); return true; }
+    arr.push(now);
+    interHits.set(key, arr);
+    if (interHits.size > 10_000) {
+      for (const [k, v] of interHits) {
+        if (!v.length || now - v[v.length - 1] >= INTERACTION_RL_WINDOW_MS) interHits.delete(k);
+      }
+    }
+    return false;
+  }
+  const INTERACTION_MAX_BODY = 256 * 1024;
+
+  // Discord — clé publique ed25519 (hex 64 octets) ; l'objet clé est mis en cache
+  const dcPublicKey = String(process.env.DISCORD_PUBLIC_KEY || '');
+  let dcKeyObj = null;
+  function dcVerifySignature(req) {
+    const sig = String((req.headers && req.headers['x-signature-ed25519']) || '');
+    const ts = String((req.headers && req.headers['x-signature-timestamp']) || '');
+    if (!/^[0-9a-f]{128}$/i.test(sig) || !ts || !Buffer.isBuffer(req.rawBody)) return false;
+    try {
+      if (!dcKeyObj) {
+        const raw = Buffer.from(dcPublicKey, 'hex');
+        if (raw.length !== 32) return false; // clé ed25519 brute = 32 octets (64 hex)
+        // SPKI DER d'une clé ed25519 : préfixe fixe 302a300506032b6570032100 + clé brute 32 o
+        const der = Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), raw]);
+        dcKeyObj = crypto.createPublicKey({ key: der, format: 'der', type: 'spki' });
+      }
+      const msg = Buffer.concat([Buffer.from(ts, 'utf8'), req.rawBody]);
+      return crypto.verify(null, msg, dcKeyObj, Buffer.from(sig, 'hex')); // ed25519 : algo null
+    } catch {
+      return false;
+    }
+  }
+
+  ctx.app.post('/api/gateway/discord/interactions', async (c) => {
+    const { res, req, body, ip } = c;
+    if (!dcVerifySignature(req)) {
+      auditCall(ctx, ip, 'gateway.interaction', 'discord', 'bad_signature');
+      sendJson(res, 401, { error: 'unauthorized', message: 'signature Discord invalide' });
+      return;
+    }
+    // PING → PONG (vérification d'URL par Discord)
+    if (body && body.type === 1) {
+      sendJson(res, 200, { type: 1 });
+      return;
+    }
+    // MESSAGE_COMPONENT (type 3) : custom_id « appr:<id>:<decision> » sur le salon d'origine
+    if (body && body.type === 3 && body.data && typeof body.data.custom_id === 'string') {
+      const m = RE_APPR_CB.exec(body.data.custom_id);
+      if (m) {
+        const pf = platforms.discord;
+        const roomId = String(body.channel_id || (body.channel && body.channel.id) || '');
+        const userId = body.member && body.member.user && body.member.user.id != null
+          ? String(body.member.user.id)
+          : (body.user && body.user.id != null ? String(body.user.id) : undefined);
+        const [, approvalId, decision] = m;
+        const ok = pf.validateRoomId(roomId) && isRoomAllowed(pf, roomId)
+          ? decideApprovalFromChat(pf, roomId, userId, approvalId, decision)
+          : false;
+        if (ok) {
+          const by = `discord:${userId != null && userId !== '' ? String(userId) : '-'}`;
+          // type 4 = mise à jour du message d'origine (boutons retirés, verdict affiché)
+          sendJson(res, 200, { type: 4, data: { content: `${decision === 'allow_once' ? '✅ Approuvé' : '❌ Refusé'} par ${by}`, components: [] } });
+          return;
+        }
+        sendJson(res, 200, { type: 6 }); // defer sans édition (non approbateur / déjà résolue)
+        return;
+      }
+    }
+    sendJson(res, 200, { ok: true }); // interaction hors approbation → acquittée, ignorée
+  }, {
+    public: true, // route publique (interactions Discord : ni cookie ni X-Requested-With)
+    maxBody: INTERACTION_MAX_BODY,
+    preBody: (req, params, ip) => {
+      if (interactionRateLimited(ip)) return { ok: false, status: 429, code: 'rate_limited', message: `trop de requêtes (max ${INTERACTION_RL_MAX} req/min/IP)`, headers: { 'Retry-After': '60' } };
+      if (!store.data.discord.enabled) return { ok: false, status: 404, code: 'not_found', message: 'plateforme discord désactivée' };
+      if (!dcPublicKey) return { ok: false, status: 503, code: 'not_configured', message: 'DISCORD_PUBLIC_KEY non configuré — interactions indisponibles (réponse texte « oui/non » disponible)' };
+      if (!req.headers['x-signature-ed25519'] || !req.headers['x-signature-timestamp']) {
+        return { ok: false, status: 401, code: 'unauthorized', message: 'headers X-Signature-Ed25519 / X-Signature-Timestamp requis' };
+      }
+      return null;
+    },
+  });
+
+  // Slack — secret de signature (SLACK_SIGNING_SECRET) ; vérification HMAC v0 sur req.rawBody
+  const slackSigningSecret = String(process.env.SLACK_SIGNING_SECRET || '');
+  function slackVerifySignature(req) {
+    if (!slackSigningSecret) return false;
+    const ts = String((req.headers && req.headers['x-slack-request-timestamp']) || '');
+    const sig = String((req.headers && req.headers['x-slack-signature']) || '');
+    const m = /^v0=([0-9a-f]{64})$/i.exec(sig);
+    if (!m || !/^\d+$/.test(ts) || !Buffer.isBuffer(req.rawBody)) return false;
+    if (Math.abs(Date.now() / 1000 - Number(ts)) > 300) return false; // anti-rejeu ±5 min
+    const base = `v0:${ts}:${req.rawBody.toString('utf8')}`;
+    const expected = 'v0=' + crypto.createHmac('sha256', slackSigningSecret).update(base).digest('hex');
+    // comparaison en temps constant sur la chaîne complète « v0=<hex> » (67 car.) des deux côtés
+    const ha = crypto.createHash('sha256').update(expected).digest();
+    const hb = crypto.createHash('sha256').update(sig.toLowerCase()).digest();
+    return crypto.timingSafeEqual(ha, hb);
+  }
+
+  ctx.app.post('/api/gateway/slack/interactions', async (c) => {
+    const { res, req, body, ip } = c;
+    if (!slackVerifySignature(req)) {
+      auditCall(ctx, ip, 'gateway.interaction', 'slack', 'bad_signature');
+      sendJson(res, 401, { error: 'unauthorized', message: 'signature Slack invalide' });
+      return;
+    }
+    // url_verification (handshake Slack) → challenge
+    if (body && body.type === 'url_verification') {
+      sendJson(res, 200, { challenge: String(body.challenge || '') });
+      return;
+    }
+    // block_actions / interactive : actions[].action_id « appr:<id>:<decision> »
+    const action = body && (body.type === 'block_actions' || body.type === 'interactive')
+      && Array.isArray(body.actions) && body.actions[0];
+    if (action && typeof action.action_id === 'string') {
+      const m = RE_APPR_CB.exec(action.action_id);
+      if (m) {
+        const pf = platforms.slack;
+        const roomId = String((body.channel && body.channel.id) || body.channel_id || '');
+        const userId = body.user && body.user.id != null ? String(body.user.id) : undefined;
+        const [, approvalId, decision] = m;
+        if (pf.validateRoomId(roomId) && isRoomAllowed(pf, roomId)) {
+          decideApprovalFromChat(pf, roomId, userId, approvalId, decision);
+        }
+      }
+    }
+    sendJson(res, 200, { ok: true }); // Slack exige un 200 rapide
+  }, {
+    public: true,
+    maxBody: INTERACTION_MAX_BODY,
+    preBody: (req, params, ip) => {
+      if (interactionRateLimited(ip)) return { ok: false, status: 429, code: 'rate_limited', message: `trop de requêtes (max ${INTERACTION_RL_MAX} req/min/IP)`, headers: { 'Retry-After': '60' } };
+      if (!store.data.slack.enabled) return { ok: false, status: 404, code: 'not_found', message: 'plateforme slack désactivée' };
+      if (!slackSigningSecret) return { ok: false, status: 503, code: 'not_configured', message: 'SLACK_SIGNING_SECRET non configuré — interactions indisponibles (réponse texte « oui/non » disponible)' };
+      if (!req.headers['x-slack-signature'] || !req.headers['x-slack-request-timestamp']) {
+        return { ok: false, status: 401, code: 'unauthorized', message: 'headers X-Slack-Signature / X-Slack-Request-Timestamp requis' };
+      }
+      return null;
     },
   });
 
