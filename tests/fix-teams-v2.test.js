@@ -14,6 +14,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,6 +28,8 @@ let srv; // process fils server.js
 let PORT;
 let scenarioFile; // chemin du scénario JSON courant (réécrit avant chaque run)
 let captureFile; // fichier de capture des appels du faux vibe (vidé avant chaque run)
+let mistralMock; // serveur http mock de l'API Mistral (membres kind=mistral)
+let mistralCapture; // bodies reçus par le mock Mistral (NDJSON)
 
 /* ================= Faux binaire vibe « scénario » ================= */
 
@@ -73,6 +76,8 @@ function makeEnv(extra = {}) {
     VIBECODEWEB_PAIRING: '0',
     VIBECODEWEB_VIBE_BIN: writeFakeVibe(base),
     VIBECODEWEB_VIBE_MODE: 'headless',
+    MISTRAL_API_KEY: 'fake-key', // pont mistral configuré vers le mock local
+    VIBECODEWEB_MISTRAL_API_BASE: `http://127.0.0.1:${mistralMock.address().port}`,
     FAKE_VIBE_SCENARIO: scenarioFile,
     FAKE_VIBE_CAPTURE: captureFile,
     ...extra,
@@ -148,6 +153,20 @@ test.before(async () => {
   captureFile = path.join(base, 'capture.ndjson');
   fs.writeFileSync(scenarioFile, '{"calls":[]}');
   fs.writeFileSync(captureFile, '');
+  // mock de l'API Mistral (POST /v1/agents/completions) : capture le body reçu, répond une
+  // complétion fixe — AUCUN vrai appel Mistral
+  mistralCapture = path.join(base, 'mistral-capture.ndjson');
+  fs.writeFileSync(mistralCapture, '');
+  mistralMock = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      fs.appendFileSync(mistralCapture, body + '\n');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content: 'réponse mistral du run' } }] }));
+    });
+  });
+  await new Promise((r) => mistralMock.listen(0, '127.0.0.1', r));
   // agents vibe factices (TOML requis par validateTeamPayload)
   const adir = path.join(base, 'vibehome', '.vibe', 'agents');
   fs.mkdirSync(adir, { recursive: true });
@@ -174,6 +193,7 @@ test.before(async () => {
 
 test.after(() => {
   try { srv.kill('SIGKILL'); } catch { /* ignore */ }
+  try { mistralMock.close(); } catch { /* ignore */ }
   if (!process.env.VCW_KEEP_TMP) {
     try { fs.rmSync(base, { recursive: true, force: true }); } catch { /* ignore */ }
   } else {
@@ -479,5 +499,39 @@ test('T2 §2.3 — [TERMINÉ] cité au milieu de la réponse → le run continue
   assert.equal(me.length, 2, 'le run a continué après le [TERMINÉ] cité (2 tours effectués)');
   assert.match(me[0].text, /\[TERMINÉ\] cité/);
   assert.equal(me[1].memberIndex, 1);
+  await api('DELETE', `/api/teams/${team.id}`);
+});
+
+/* ================= 10 — membre Mistral : pas de bloc mémoire/SOUL, pas de dossier agents/ag_… ================= */
+
+test('T3 retour relecteur — membre Mistral : prompt sans [MÉMOIRE]/[SOUL], aucun dossier agents/ag_… créé', async () => {
+  fs.writeFileSync(mistralCapture, '');
+  writeScenario([]); // aucun appel vibe attendu (membre 100 % mistral)
+  const team = await createTeam({
+    name: 'Salle V2-10',
+    task: 't10',
+    members: [{ kind: 'mistral', agentId: 'ag_test1', name: 'Agent Rédaction' }],
+    maxRounds: 1,
+  });
+  const done = await runTeam(team.id);
+  assert.equal(done.status, 'done', JSON.stringify(done.transcript));
+  const me = memberEntries(done);
+  assert.equal(me.length, 1);
+  assert.equal(me[0].label, 'Agent Rédaction');
+  assert.equal(me[0].text, 'réponse mistral du run');
+  // le prompt envoyé au pont Mistral (messages[0].content) ne contient ni bloc mémoire ni SOUL
+  const bodies = fs.readFileSync(mistralCapture, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  assert.equal(bodies.length, 1, 'un seul appel completions');
+  assert.equal(bodies[0].agent_id, 'ag_test1');
+  const prompt = bodies[0].messages[0].content;
+  assert.ok(!prompt.includes('[MÉMOIRE'), 'pas de bloc mémoire pour un membre Mistral (profil ag_… inexistant)');
+  assert.ok(!prompt.includes('[SOUL]'), 'pas de SOUL pour un membre Mistral');
+  assert.ok(prompt.includes('Objectif du projet : t10'), 'objectif présent');
+  assert.ok(prompt.includes('Agent Rédaction —'), 'roster présent (label sans @)');
+  assert.ok(prompt.includes('handles : Agent-Redaction'), 'handle slugifié dans la ligne de règle (§2.4)');
+  // aucun dossier agents/ag_… créé dans le homeDir (le workdir d'un membre Mistral hors projet est vide)
+  const agentsDir = path.join(base, 'home', 'agents');
+  const entries = fs.existsSync(agentsDir) ? fs.readdirSync(agentsDir) : [];
+  assert.ok(!entries.some((e) => e.startsWith('ag_')), 'aucun dossier agents/ag_… créé : ' + entries.join(','));
   await api('DELETE', `/api/teams/${team.id}`);
 });

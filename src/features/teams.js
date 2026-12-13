@@ -443,6 +443,9 @@ export function register(ctx) {
    * validateTeamPayload → pas de traversée). Le dossier courant est comparé à member.workdir :
    * s'il est absent ou différent, la reprise de session est impossible (tour neuf). */
   function memberWorkdir(team, member) {
+    // membre Mistral hors projet : pas de workdir de spawn (aucun vibe lancé) — on ne crée
+    // PAS de dossier agents/<agentId> à chaque tour (retour relecteur)
+    if (member.kind !== 'vibe' && !(team.projectId && RE_ID.test(team.projectId))) return '';
     const raw = team.projectId && RE_ID.test(team.projectId)
       ? teamWorkdirRoot(team)
       : path.join(config.homeDir, 'agents', member.kind === 'vibe' ? member.agent : member.agentId);
@@ -488,28 +491,38 @@ export function register(ctx) {
     const handles = teamHandles(team);
     const label = memberLabel(member);
     if (!resume) {
-      const profile = member.kind === 'vibe' ? member.agent : member.agentId;
-      const memorySnapshot = readMemorySnapshot(profile);
-      const pseudoSession = {
-        id: team.id,
-        agent: profile,
-        profile,
-        source: `team:${team.id}`,
-        memorySnapshot,
-      };
-      const soul = readProfileSoul(ctx, profile);
-      const runOpts = resolveRunOptions({
-        session: pseudoSession,
-        settings: store.getSettings(),
-        config,
-        soul,
-        memorySnapshot,
-        runSource: `team:${team.id}`,
-      });
+      // SOUL + bloc mémoire UNIQUEMENT pour les membres vibe (profil local
+      // <homeDir>/profiles/<agent>) : un membre Mistral (profil ag_… inexistant côté
+      // profils, outils vcw_* indisponibles) ne doit pas recevoir un bloc mémoire qui ne
+      // lui sert à rien (retour relecteur).
+      let promptPrefix = '';
+      let memoryPrefix = '';
+      if (member.kind === 'vibe') {
+        const profile = member.agent;
+        const memorySnapshot = readMemorySnapshot(profile);
+        const pseudoSession = {
+          id: team.id,
+          agent: profile,
+          profile,
+          source: `team:${team.id}`,
+          memorySnapshot,
+        };
+        const soul = readProfileSoul(ctx, profile);
+        const runOpts = resolveRunOptions({
+          session: pseudoSession,
+          settings: store.getSettings(),
+          config,
+          soul,
+          memorySnapshot,
+          runSource: `team:${team.id}`,
+        });
+        promptPrefix = runOpts.promptPrefix;
+        memoryPrefix = runOpts.memoryPrefix;
+      }
       // la politique d'approbation du spawn reste celle du membre (jamais celle de resolveRunOptions)
       return buildFreshPrompt({
-        promptPrefix: runOpts.promptPrefix,
-        memoryPrefix: runOpts.memoryPrefix,
+        promptPrefix,
+        memoryPrefix,
         skill: readTeamCollabSkill(),
         task: team.task,
         deliverable: team.deliverable || '',
