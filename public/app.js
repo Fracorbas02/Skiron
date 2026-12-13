@@ -315,6 +315,7 @@ async function onLogout() {
   state.folded = new Set();
   state.projectsAll = false;
   state.convProjectId = null;
+  clearApprovalCards(); // P5.6
   closeStream();
   closeTeamStream();
   showLogin();
@@ -1183,6 +1184,7 @@ async function deleteSession(id) {
       state.rendered = new Set();
       state.thoughtEls = new Map();
       state.msgEls = new Map();
+      clearApprovalCards(); // P5.6
       byId('chat-log').replaceChildren(el('p', 'empty', 'Créez un chat ou sélectionnez-en une.'));
       byId('session-title').textContent = 'Aucune conversation sélectionnée';
       renderChatBadges();
@@ -1290,6 +1292,7 @@ async function selectSession(id) {
   state.thoughtEls = new Map();
   state.msgEls = new Map();
   state.typingEl = null;
+  clearApprovalCards(); // P5.6 — les cartes d'approbation appartiennent à la session courante
   const entries = Array.isArray(s.entries) ? s.entries : [];
   if (!entries.length) {
     log.appendChild(el('p', 'empty', 'Aucun message pour l’instant — envoyez un message ci-dessous.'));
@@ -1403,6 +1406,215 @@ function openStream(id) {
     if (state.subPanelOpen) renderSubagentPanel();
     if (state.subModalId === d.subId) renderSubagentModal();
   });
+
+  // P5.6 — approbations interactives : à chaque demande de permission de l'agent, une carte
+  // NON BLOQUANTE (jamais de modale) est empilée en haut du transcript (voir section dédiée
+  // ci-dessous : addApprovalCard / decideApproval / resolveApprovalCard).
+  es.addEventListener('permission-request', (ev) => {
+    let a = null;
+    try { a = JSON.parse(ev.data); } catch { return; }
+    addApprovalCard(a);
+  });
+  es.addEventListener('permission-resolved', (ev) => {
+    let d = null;
+    try { d = JSON.parse(ev.data); } catch { return; }
+    resolveApprovalCard(d);
+  });
+}
+
+/* ---------- P5.6 — cartes d'approbation du chat (permission-request / permission-resolved) ----------
+ * Le serveur (registre ctx.approvals) diffuse sur le stream SSE de la session :
+ *   - event 'permission-request'  data = { id, sessionId, runId, toolTitle, options, source, room, createdAt }
+ *   - event 'permission-resolved' data = { id, decision, by, … }  (decision ∈ 'allow_once' | 'cancelled')
+ * Chaque demande ouverte = UNE carte empilée en haut du transcript (plusieurs demandes simultanées
+ * = plusieurs cartes). Décision par POST /api/sessions/:id/approvals/:id { decision } via le helper
+ * api() (cookie + X-Requested-With). Erreur 409/404 (déjà décidé / inconnu / expiré) → carte retirée
+ * + toast (banner). La carte disparaît à 'permission-resolved', résultat affiché brièvement.
+ * XSS : toolTitle/options/labels rendus UNIQUEMENT via textContent — aucun innerHTML ici
+ * (le seul innerHTML du fichier reste renderMarkdown, sur texte échappé). */
+const APPROVAL_TIMEOUT_MS = 300_000; // contrat P5.6 : timeout serveur 300 s (countdown depuis createdAt)
+const approvalCards = new Map(); // approvalId -> { root, timer, removeTimer, deadline, sessionId, buttons, result, decided }
+
+function approvalsBox() {
+  // conteneur créé à la volée, inséré juste au-dessus du transcript (#chat-log)
+  let box = byId('approvals-box');
+  if (!box) {
+    box = el('div');
+    box.id = 'approvals-box';
+    // styles inline (style.css non modifié par cette tâche) : même largeur que la barre des
+    // sous-agents, en haut de la colonne de chat
+    box.style.setProperty('flex', '0 0 auto');
+    box.style.setProperty('width', 'min(var(--chat-w), calc(100% - 64px))');
+    box.style.setProperty('margin', '0 auto');
+    box.style.setProperty('padding', '10px 0 0');
+    box.style.setProperty('display', 'flex');
+    box.style.setProperty('flex-direction', 'column');
+    box.style.setProperty('gap', '8px');
+    const log = byId('chat-log');
+    if (log && log.parentNode) log.parentNode.insertBefore(box, log);
+    else document.getElementById('chat-view').appendChild(box);
+  }
+  return box;
+}
+
+function approvalDeadline(a) {
+  // createdAt peut être un epoch ms (number) ou une date ISO (string) ; repli = maintenant
+  const c = a && a.createdAt !== undefined && a.createdAt !== null ? a.createdAt : null;
+  const t = typeof c === 'number' ? c : (typeof c === 'string' ? Date.parse(c) : NaN);
+  return (Number.isFinite(t) ? t : Date.now()) + APPROVAL_TIMEOUT_MS;
+}
+
+function fmtCountdown(msLeft) {
+  const s = Math.max(0, Math.ceil(msLeft / 1000));
+  return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+}
+
+function addApprovalCard(a) {
+  if (!a || typeof a !== 'object' || a.id === undefined || a.id === null) return;
+  const id = String(a.id);
+  const old = approvalCards.get(id);
+  if (old) removeApprovalCard(id); // re-émission (reconnexion SSE) : on remplace la carte
+  const box = approvalsBox();
+  const card = {
+    id,
+    sessionId: a.sessionId != null ? String(a.sessionId) : state.currentSessionId,
+    deadline: approvalDeadline(a),
+    timer: 0,
+    removeTimer: 0,
+    decided: false,
+    root: null, cd: null, buttons: [], result: null,
+  };
+  const root = el('div', 'approval-card');
+  root.dataset.approvalId = id;
+  root.style.setProperty('border', '1px solid var(--accent-line)');
+  root.style.setProperty('background', 'var(--raised)');
+  root.style.setProperty('color', 'var(--fg)');
+  root.style.setProperty('border-radius', 'var(--r-sm)');
+  root.style.setProperty('padding', '10px 12px');
+  root.style.setProperty('box-shadow', 'var(--shadow)');
+
+  // ligne d'en-tête : titre de l'outil (textContent uniquement) + countdown du timeout
+  const head = el('div');
+  head.style.setProperty('display', 'flex');
+  head.style.setProperty('align-items', 'center');
+  head.style.setProperty('gap', '8px');
+  const title = el('strong', null, '◆ ' + String(a.toolTitle || 'Outil demandé')); // §44 : symboles monochromes uniquement (zéro emoji)
+  title.style.setProperty('margin-right', 'auto');
+  title.style.setProperty('overflow-wrap', 'anywhere');
+  const cd = el('span', 'badge', fmtCountdown(card.deadline - Date.now()));
+  cd.style.setProperty('color', 'var(--warn)');
+  cd.style.setProperty('background', 'var(--warn-soft)');
+  cd.title = 'Temps restant avant refus automatique (timeout 300 s, contrat P5.6)';
+  head.appendChild(title);
+  head.appendChild(cd);
+  root.appendChild(head);
+
+  // options proposées par l'agent (labels en textContent uniquement)
+  const opts = Array.isArray(a.options) ? a.options : [];
+  if (opts.length) {
+    const list = el('div');
+    list.style.setProperty('margin', '6px 0 0');
+    for (const o of opts) {
+      const label = (o && typeof o === 'object') ? (o.label != null ? o.label : o.optionId) : o;
+      list.appendChild(el('div', 'small dim', '• ' + String(label == null ? '' : label)));
+    }
+    root.appendChild(list);
+  }
+
+  // boutons de décision (jamais de modale : la carte ne bloque pas l'UI)
+  const row = el('div', 'btn-row tight');
+  const bAllow = el('button', 'btn-mini primary', 'Approuver une fois');
+  bAllow.type = 'button';
+  bAllow.title = "Décision 'allow_once' (une seule fois)";
+  const bDeny = el('button', 'btn-mini danger', 'Refuser');
+  bDeny.type = 'button';
+  bDeny.title = "Décision 'cancelled' (refus)";
+  bAllow.addEventListener('click', () => decideApproval(id, 'allow_once'));
+  bDeny.addEventListener('click', () => decideApproval(id, 'cancelled'));
+  row.appendChild(bAllow);
+  row.appendChild(bDeny);
+  root.appendChild(row);
+
+  // ligne de résultat (affichée à la résolution)
+  const result = el('div', 'small approval-result');
+  result.hidden = true;
+  root.appendChild(result);
+
+  card.root = root;
+  card.cd = cd;
+  card.buttons = [bAllow, bDeny];
+  card.result = result;
+  card.timer = setInterval(() => {
+    const left = card.deadline - Date.now();
+    cd.textContent = fmtCountdown(left);
+    if (left <= 0) {
+      cd.textContent = '0:00';
+      clearInterval(card.timer);
+      card.timer = 0;
+    }
+  }, 500);
+  approvalCards.set(id, card);
+  box.appendChild(root); // les demandes simultanées s'empilent (une carte par demande)
+  box.hidden = false;
+}
+
+async function decideApproval(id, decision) {
+  const card = approvalCards.get(id);
+  if (!card || card.decided) return;
+  card.decided = true;
+  for (const b of card.buttons) b.disabled = true;
+  const sid = card.sessionId || state.currentSessionId;
+  try {
+    await api('/api/sessions/' + encodeURIComponent(sid) + '/approvals/' + encodeURIComponent(id), {
+      method: 'POST',
+      body: { decision }, // 'allow_once' | 'cancelled'
+    });
+    // 200 : décision prise côté serveur ; le flux SSE 'permission-resolved' suit (résolution
+    // affichée puis carte retirée par resolveApprovalCard)
+    showApprovalResult(card, decision === 'allow_once' ? 'Décision envoyée : approuvé une fois…' : 'Décision envoyée : refus…', null);
+  } catch (e) {
+    // 409 (déjà décidé) / 404 (inconnu ou expiré) / autre erreur : carte retirée + toast
+    removeApprovalCard(id);
+    if (e && e.status !== 401) banner('Approbation non prise en compte (' + (e.status || 'erreur') + ') : ' + e.message, true);
+  }
+}
+
+function showApprovalResult(card, text, ok) {
+  if (!card || !card.result) return;
+  card.result.textContent = text; // textContent uniquement
+  card.result.hidden = false;
+  if (ok !== null && ok !== undefined) {
+    card.result.style.setProperty('color', ok ? 'var(--ok)' : 'var(--ko)');
+    card.result.style.setProperty('font-weight', '600');
+  }
+}
+
+function resolveApprovalCard(d) {
+  if (!d || typeof d !== 'object') return;
+  const id = String(d.id != null ? d.id : d.approvalId);
+  const card = approvalCards.get(id);
+  if (!card) return; // déjà retirée (ex. décision locale) : idempotent
+  const allow = d.decision === 'allow_once';
+  showApprovalResult(card, (allow ? '✓ Approuvé une fois' : '✗ Refusé') + (d.by ? ' (par ' + String(d.by) + ')' : ''), allow);
+  for (const b of card.buttons) b.disabled = true;
+  if (card.removeTimer) clearTimeout(card.removeTimer);
+  // le résultat reste affiché brièvement, puis la carte disparaît
+  card.removeTimer = setTimeout(() => removeApprovalCard(id), 2500);
+}
+
+function removeApprovalCard(id) {
+  const card = approvalCards.get(String(id));
+  if (!card) return;
+  if (card.timer) clearInterval(card.timer);
+  if (card.removeTimer) clearTimeout(card.removeTimer);
+  if (card.root) card.root.remove();
+  approvalCards.delete(String(id));
+  const box = byId('approvals-box');
+  if (box && approvalCards.size === 0) box.hidden = true;
+}
+
+function clearApprovalCards() {
+  for (const id of [...approvalCards.keys()]) removeApprovalCard(id);
 }
 
 function subEntryPut(subId, entry) {
