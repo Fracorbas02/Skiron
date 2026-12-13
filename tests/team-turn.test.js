@@ -67,6 +67,28 @@ test('réémission du même message avec generationStatus différent : texte de 
   assert.equal(r.entryId, 'a1');
 });
 
+test('retour relecteur : réémission d\'un ANCIEN message après la réponse finale ne la remplace pas', () => {
+  const t = createReplyTracker();
+  t.push(msg('m1', 'Je lis les fichiers, puis je passe à @neo')); // vieille narration
+  t.push(msg('m2', 'Voici le rapport final.')); // réponse finale retenue
+  t.push(msg('m1', 'Je lis les fichiers, puis je passe à @neo', { generationStatus: 'completed' })); // réémission de m1 (statut mis à jour)
+  const r = t.result();
+  assert.equal(r.final, true);
+  assert.equal(r.text, 'Voici le rapport final.'); // la réponse postée reste la réponse finale
+  assert.equal(r.entryId, 'm2');
+});
+
+test('retour relecteur : réémission d\'une vieille narration ne change pas non plus le partial', () => {
+  const t = createReplyTracker();
+  t.push(msg('m1', 'narration ancienne'));
+  t.push(msg('m2', 'narration récente'));
+  t.push({ type: 'effect', id: 'e1' }); // dernier événement nouveau = outil → interrompu
+  t.push(msg('m1', 'narration ancienne rejouée')); // réémission d'un ancien id
+  const r = t.result();
+  assert.equal(r.final, false);
+  assert.equal(r.partial, 'narration récente'); // pas la vieille narration rejouée
+});
+
 test("réémission d'un effect ancien APRÈS le message final ne rend pas le tour interrompu", () => {
   const t = createReplyTracker();
   t.push({ type: 'effect', id: 'e1', toolCallId: 'tc1' });

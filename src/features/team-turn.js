@@ -95,7 +95,11 @@ export function createReplyTracker() {
     const kind = entryKind(entry);
     if (kind === 'assistant') {
       const text = entryText(entry);
-      if (text) {
+      // Une réémission (id déjà vu) ne met à jour le texte retenu QUE si c'est le message
+      // déjà retenu (même id) : une vieille narration réémise APRÈS la réponse finale ne
+      // doit pas la remplacer (retour relecteur). Un message assistant NOUVEAU (id jamais
+      // vu) devient le retenu.
+      if (text && (!reemit || (lastAssistant != null && id === lastAssistant.id))) {
         lastAssistant = { text, id };
         lastNarration = text;
       }
