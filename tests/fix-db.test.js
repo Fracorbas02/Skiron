@@ -356,11 +356,11 @@ test('P2.2b — PRAGMA dans le bon ordre + vérification : busy_timeout avant jo
 test('P2.2b — migration v2 : entry_id NOT NULL (rebuild, rowids préservés, NULL→UUID, FTS rebuild) + base « du futur » throw', () => {
   const dir = tmpDir();
   try {
-    // (a) base fraîche : schéma v3, entry_id NOT NULL, user_version = MIGRATIONS.length
-    // (p4c — la migration v3 ajoute memory_pending, P4.5)
+    // (a) base fraîche : schéma v4, entry_id NOT NULL, user_version = MIGRATIONS.length
+    // (p4c — la migration v3 ajoute memory_pending, P4.5 ; p4d — la migration v4 ajoute profile_stats, P4.6)
     const s = openStateDb(path.join(dir, 'data'));
-    assert.equal(MIGRATIONS.length, 3, 'v1 (schéma) + v2 (entry_id NOT NULL) + v3 (memory_pending P4.5)');
-    assert.equal(s.userVersion, 3);
+    assert.equal(MIGRATIONS.length, 4, 'v1 (schéma) + v2 (entry_id NOT NULL) + v3 (memory_pending P4.5) + v4 (profile_stats P4.6)');
+    assert.equal(s.userVersion, 4);
     const col = s.db.prepare('PRAGMA table_info(entries)').all().find((c) => c.name === 'entry_id');
     assert.equal(col.notnull, 1, 'entry_id NOT NULL');
     insertSession(s, 's1');
@@ -378,7 +378,7 @@ test('P2.2b — migration v2 : entry_id NOT NULL (rebuild, rowids préservés, N
     raw.exec(`INSERT INTO entries(session_id, seq, entry_id, text, ts, data) VALUES ('s1', 2, NULL, 'sans id un', 2, '{}')`);
     raw.exec(`INSERT INTO entries(session_id, seq, entry_id, text, ts, data) VALUES ('s1', 3, NULL, 'sans id deux', 3, '{}')`);
     assert.equal(Number(raw.prepare('PRAGMA user_version').get().user_version), 1);
-    assert.equal(migrate(raw), 3, 'v2 (entry_id NOT NULL) + v3 (memory_pending) appliquées');
+    assert.equal(migrate(raw), 4, 'v2 (entry_id NOT NULL) + v3 (memory_pending) + v4 (profile_stats) appliquées');
     const rows = raw.prepare('SELECT rowid, seq, entry_id, text FROM entries ORDER BY seq').all();
     assert.deepEqual(rows.map((r) => r.seq), [1, 2, 3]);
     assert.deepEqual(rows.map((r) => r.rowid), [1, 2, 3], 'rowids préservés (content_rowid de entries_fts)');

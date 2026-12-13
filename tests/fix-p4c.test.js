@@ -38,7 +38,7 @@
 //      refus ; « /memory approve <id> » depuis le chat → appliquée ;
 //   6. vcw_skill_write depuis gateway → pending kind=skill ; approve → SKILL.md écrite ; web →
 //      directe ;
-//   7. migration v2→v3 (user_version, table memory_pending, CRUD via prepare/tx) ;
+//   7. migration v2→v4 (user_version, table memory_pending, CRUD via prepare/tx) ;
 //   8. curseur de salon invalide dans gateway.json → null (parseFile, test in-process) ;
 //   9. GET /api/memory/pending (tous profils) + payload exposé à l'admin mais absent de l'audit.
 //
@@ -632,9 +632,9 @@ test('P4.5 T9 — GET /api/memory/pending (tous profils, admin) reflète la file
   assert.equal(rej.status, 200, rej.text);
 });
 
-/* ==================== T7 — migration v2→v3 (unitaire) ==================== */
+/* ==================== T7 — migration v2→v4 (unitaire) ==================== */
 
-test('P4.5 T7 — migration v2→v3 : user_version 3 + table memory_pending (CRUD via prepare/tx)', async (t) => {
+test('P4.5 T7 — migration v2→v4 : user_version 4 + table memory_pending (CRUD via prepare/tx)', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'skiron-p4c-mig-'));
   t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } });
   // construit une base v2 à la main : applique MIGRATIONS[0] (v1) et MIGRATIONS[1] (v2), pose user_version=2
@@ -646,9 +646,9 @@ test('P4.5 T7 — migration v2→v3 : user_version 3 + table memory_pending (CRU
   raw.exec('PRAGMA user_version = 2');
   raw.close();
 
-  const h = openStateDb(dir); // applique la migration v3 dans une tx
+  const h = openStateDb(dir); // applique les migrations v3 + v4 dans une tx
   try {
-    assert.equal(h.userVersion, 3, 'user_version monté à 3');
+    assert.equal(h.userVersion, 4, 'user_version monté à 4');
     const tbl = h.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='memory_pending'").get();
     assert.ok(tbl && tbl.name === 'memory_pending', 'table memory_pending créée');
     // CRUD via les helpers prepare/tx réutilisés
@@ -670,12 +670,12 @@ test('P4.5 T7 — migration v2→v3 : user_version 3 + table memory_pending (CRU
     h.close();
   }
 
-  // base neuve → directement v3
+  // base neuve → directement v4
   const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'skiron-p4c-mig2-'));
   t.after(() => { try { fs.rmSync(dir2, { recursive: true, force: true }); } catch { /* ignore */ } });
   const h2 = openStateDb(dir2);
   try {
-    assert.equal(h2.userVersion, 3, 'base neuve : user_version 3 directement');
+    assert.equal(h2.userVersion, 4, 'base neuve : user_version 4 directement');
     assert.ok(h2.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='memory_pending'").get());
   } finally {
     h2.close();

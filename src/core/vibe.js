@@ -180,6 +180,17 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
       '--max-turns', String(config.maxTurns),
       '--approval-policy', runOpts.approvalPolicy, // §48.5 — policy résolue (session > source > config.defaultApproval)
     ];
+    // P4.6 — budget EXPLICITE du run (ex. curator de revue mémoire, opts.maxPrice/maxTokens) :
+    // --max-price / --max-tokens passés au binaire UNIQUEMENT quand fournis et valides en opts —
+    // AUCUN budget par défaut pour les autres runs (comportement inchangé)
+    const optMaxPrice = Number(opts.maxPrice);
+    if (opts.maxPrice !== undefined && opts.maxPrice !== null && Number.isFinite(optMaxPrice) && optMaxPrice >= 0) {
+      args.push('--max-price', String(optMaxPrice));
+    }
+    const optMaxTokens = Number(opts.maxTokens);
+    if (opts.maxTokens !== undefined && opts.maxTokens !== null && Number.isFinite(optMaxTokens) && optMaxTokens > 0) {
+      args.push('--max-tokens', String(Math.trunc(optMaxTokens)));
+    }
     // /!\t--model n'est accepté par vibe que pour une NOUVELLE session
     // ("Error: --model only applies to a new session") : on ne le passe pas avec --resume.
     if (session.model && !session.vibeSessionId) args.push('--model', session.model);

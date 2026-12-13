@@ -165,7 +165,8 @@ import { openStateDb } from '../core/db.js'; // F9 — lecture du run_id des ent
 import { HttpError, RE_ID, wrap, auditCall, sendJson, dataDir, validateWorkdir } from './mcp.js';
 // P4.5 — file de validation memory_pending : helpers partagés avec les routes web
 // (features/memory.js n'importe pas gateway.js → aucun cycle)
-import { listPendingRows, getPendingRow, deletePendingRow, applyPendingRow } from './memory.js';
+// P4.8 — consumeMemoryTouched : marqueur « mémoire touchée pendant le run » (notification fin de run)
+import { listPendingRows, getPendingRow, deletePendingRow, applyPendingRow, consumeMemoryTouched } from './memory.js';
 import { entryText, entryRole } from '../core/search.js';
 import { saveSessionMeta } from '../core/store.js'; // P2.2c — helper meta-only partagé (store.js n'importe pas gateway, aucun cycle)
 import {
@@ -1630,6 +1631,19 @@ export function register(ctx) {
     return null;
   }
 
+  // P4.8 — réglage settings.v9.memory.notifications : 'off'|'on', défaut 'on' (lu à chaque fin
+  // de run — settings éditables à chaud). 'off' → aucune notification « Mémoire mise à jour ».
+  function memoryNotificationsOn() {
+    try {
+      const st = typeof ctx.store.getSettings === 'function' ? ctx.store.getSettings() : {};
+      const v9 = st && typeof st.v9 === 'object' && !Array.isArray(st.v9) ? st.v9 : {};
+      const mem = v9.memory && typeof v9.memory === 'object' && !Array.isArray(v9.memory) ? v9.memory : {};
+      return mem.notifications !== 'off';
+    } catch {
+      return true; // settings illisibles → défaut 'on'
+    }
+  }
+
   // §30 — liste des profils disponibles (<homeDir>/profiles/<nom>/profile.toml)
   function listProfiles() {
     const dir = path.join(ctx.config.homeDir, 'profiles');
@@ -2190,6 +2204,20 @@ export function register(ctx) {
           }
         } catch (e) {
           logger.warn(`gateway ${pf.key}: envoi réponse impossible:`, String((e && e.message) || e).slice(0, 120));
+        }
+        // P4.8 — notification « 💾 Mémoire mise à jour » UNE FOIS à la fin du run, si une écriture
+        // mémoire (add/patch/remove approuvé ou direct) a eu lieu PENDANT CE run (marqueur posé par
+        // features/memory.js : set explicite applyPendingRow + re-check des mtimes au startRun).
+        // Réglage settings.v9.memory.notifications : 'off'|'on' (défaut on). Envoi via deliverySend
+        // → gate S1d respecté (room révoquée/non approuvée → aucun envoi, audité). Audit sans contenu.
+        try {
+          const touched = consumeMemoryTouched(ctx, session); // consomme le marqueur (une fois par run)
+          if (touched && memoryNotificationsOn()) {
+            const sent = await deliverySend(pf, roomId, '💾 Mémoire mise à jour', runMsg ? runMsg.userId : undefined);
+            auditCall(ctx, pf.key, 'gateway.memory.notify', `${pf.key}:${roomId}`, sent ? 'sent' : 'delivery-refused'); // jamais de contenu
+          }
+        } catch (e) {
+          logger.warn(`gateway ${pf.key}: notification mémoire impossible:`, String((e && e.message) || e).slice(0, 120));
         }
         // S1b — TOCTOU : re-vérifie le gate avant d'enchaîner le drain de la file ; si le chat a été
         // révoqué (ou l'utilisateur sorti de l'allowlist) pendant le run, on jette la file (audité)

@@ -238,6 +238,21 @@ export const MIGRATIONS = [
       CREATE INDEX IF NOT EXISTS memory_pending_profile ON memory_pending(profile);
     `);
   },
+
+  // v4 — P4.6 : compteur de runs terminés par profil pour les nudges de revue automatique
+  // (audit §5 P4.6) : à chaque fin de run (hook onRunFinished des ponts vibe, enregistré par
+  // features/memory.js) sur une session avec profil, runs_done est incrémenté pour ce profil ;
+  // tous les `settings.v9.memory.nudgeInterval` runs, un curator est lancé en arrière-plan
+  // (last_nudge_at = heure du dernier lancement).
+  function v4(db) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS profile_stats (
+        profile TEXT PRIMARY KEY,
+        runs_done INTEGER NOT NULL DEFAULT 0,
+        last_nudge_at TEXT
+      );
+    `);
+  },
 ];
 
 // Applique les migrations manquantes sur une DatabaseSync nue (exporté pour les tests).

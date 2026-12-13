@@ -37,6 +37,22 @@
  *                                               via vcw_memory_read et écrit via vcw_memory_write — le
  *                                               serveur ne parse pas le diff). 409 si un run est déjà
  *                                               actif sur la session, 404 si profil/session inconnu.
+ *   P4.6 — nudges auto (audit §5 ligne 323) : hook onRunFinished enregistré depuis register :
+ *                                               table profile_stats (migration v4), runs_done incrémenté
+ *                                               à chaque fin de run pour le profil de la session ; tous les
+ *                                               v9.memory.nudgeInterval runs (défaut 10), curator lancé en
+ *                                               arrière-plan (session dédiée + CURATOR_PROMPT) avec
+ *                                               opts.maxPrice = v9.memory.reviewMaxPrice (défaut 0.05 →
+ *                                               --max-price headless / set_config_option ACP) et
+ *                                               session.model = v9.memory.reviewModel si défini ; la
+ *                                               session curator hérite de la source du run déclencheur
+ *                                               (writeApproval P4.5 s'applique) ; pas de curator
+ *                                               concurrent (garde in-memory + hasActiveRun, 409/ignore).
+ *   P4.8 — notifications gateway (audit §5 ligne 324) : marqueur « mémoire touchée » par run
+ *                                               (markMemoryTouched / consumeMemoryTouched exportés, + snapshot
+ *                                               des mtimes au startRun via wrap de ctx.vibe.startRun) ;
+ *                                               gateway.js consomme à la fin du run pour livrer
+ *                                               « 💾 Mémoire mise à jour » (v9.memory.notifications, défaut on).
  *
  * Sécurité : aucun secret ni contenu de message loggué/audité ; ids validés RE_ID ; écritures 0600.
  */
@@ -62,6 +78,7 @@ import {
 } from '../core/memory.js';
 import { writeSkillFile } from '../core/skillsmd.js'; // P4.5 — approbation d'un pending skill (write_skill)
 import { hasProfile, refreshProfileContext } from './profiles.js';
+import { saveSessionMeta } from '../core/store.js'; // P4.6 — persistance meta-only de la session curator (store.js n'importe aucune feature → aucun cycle)
 
 /** Prompt de curation (constante) envoyé au run vibe du curator — l'agent édite via les outils MCP. */
 export function CURATOR_PROMPT(profile) {
@@ -190,6 +207,7 @@ export async function applyPendingRow(ctx, row) {
       description: String(p.description || ''),
       content: String(p.content || ''),
     });
+    try { markMemoryTouched(row.created_by); } catch { /* best-effort */ } // P4.8 — écriture appliquée pendant le run de created_by
     return { kind, action, detail: `skill « ${String(p.name || '')} » écrite (${r.bytes} octets) : ${r.path}` };
   }
 
@@ -229,6 +247,7 @@ export async function applyPendingRow(ctx, row) {
   } catch (e) {
     ctx.logger.warn('refresh contexte profil après approbation pending:', String((e && e.message) || e).slice(0, 150));
   }
+  try { markMemoryTouched(row.created_by); } catch { /* best-effort */ } // P4.8 — écriture appliquée pendant le run de created_by
   return { kind, action, detail };
 }
 
@@ -245,6 +264,170 @@ function pendingToJson(row) {
     created_at: row.created_at,
     created_by: row.created_by,
   };
+}
+
+/* ==================== P4.6 — revue automatique (nudges) + P4.8 — marqueur « mémoire touchée » ====================
+ * P4.6 (audit §5 ligne 323) — compteur de runs terminés par profil (table profile_stats,
+ * migration v4 de core/db.js) : à chaque fin de run (hook onRunFinished des ponts vibe, même
+ * mécanisme que cron.js — enregistré ici depuis register via ctx), runs_done est incrémenté
+ * pour le profil de la session (si session.profile). Tous les `settings.v9.memory.nudgeInterval`
+ * runs (défaut 10), le curator existant (curatorSession + CURATOR_PROMPT) est lancé EN
+ * ARRIÈRE-PLAN sur la session dédiée du profil, avec --max-price = v9.memory.reviewMaxPrice
+ * (défaut 0.05, passé en opts.maxPrice → --max-price côté headless, set_config_option côté ACP)
+ * et --model = v9.memory.reviewModel si défini (posé sur session.model). PAS de curator
+ * concurrent sur le même profil : garde in-memory (curatorBusy) + hasActiveRun sur la session
+ * curator (champ curator) → 409/ignore si déjà actif. La session curator HÉRITE de la source du
+ * run déclencheur (champ source = 'gateway' | 'cron' | source du run | 'web') pour que la file
+ * de validation P4.5 (writeApproval) s'applique à ses écritures.
+ *
+ * P4.8 (audit §5 ligne 324) — marqueur « mémoire touchée pendant le run » : un simple Set
+ * in-memory par session de run (markMemoryTouched, posé par applyPendingRow quand une écriture
+ * APPROUVÉE est appliquée pour le run queued (created_by = VCW_RUN_SESSION)) + un re-check à la
+ * fin du run : snapshot des mtimes des fichiers mémoire du profil de la session AU DÉMARRAGE du
+ * run (wrap de ctx.vibe.startRun ci-dessous — tous les lanceurs web/gateway/cron passent par là),
+ * comparé à la fin du run par consumeMemoryTouched → détecte aussi les écritures DIRECTES faites
+ * par le pont MCP fils (hors process serveur). gateway.js consomme ce marqueur à la livraison de
+ * fin de run pour envoyer « 💾 Mémoire mise à jour » (une fois par run). */
+
+const RE_RUN_SOURCE_KIND = /^[a-z][a-z0-9-]{0,19}$/; // même forme que RE_SOURCE (core/runopts.js)
+const NUDGE_INTERVAL_DEFAULT = 10;
+const REVIEW_MAX_PRICE_DEFAULT = 0.05;
+
+// Réglage v9.memory lu à chaque besoin (settings éditables à chaud, jamais mises en cache ici)
+function memorySettings(ctx) {
+  try {
+    const st = ctx && ctx.store && typeof ctx.store.getSettings === 'function' ? ctx.store.getSettings() : {};
+    const v9 = st && typeof st.v9 === 'object' && !Array.isArray(st.v9) ? st.v9 : {};
+    const mem = v9.memory && typeof v9.memory === 'object' && !Array.isArray(v9.memory) ? v9.memory : {};
+    return mem;
+  } catch {
+    return {};
+  }
+}
+
+// Profil actif d'une session (même règle que ensureMemorySnapshot des ponts : profile || agent)
+function sessionProfileOf(sess) {
+  const s = sess || {};
+  if (typeof s.profile === 'string' && RE_ID.test(s.profile)) return s.profile;
+  if (typeof s.agent === 'string' && RE_ID.test(s.agent)) return s.agent;
+  return '';
+}
+
+// P4.6 — garde in-memory : PAS de curator concurrent sur le même profil
+const curatorBusy = new Set(); // profils avec un curator en cours de lancement/actif
+
+// Source « kind » du run déclencheur, héritée par la session curator (champ source)
+function triggerSourceOf(sess) {
+  const s = sess || {};
+  if (typeof s.gateway === 'string' && s.gateway) return 'gateway';
+  if (typeof s.cronJobId === 'string' && s.cronJobId) return 'cron';
+  if (typeof s.source === 'string' && RE_RUN_SOURCE_KIND.test(s.source)) return s.source;
+  return 'web';
+}
+
+// P4.6 — lance le curator d'un profil en arrière-plan (session dédiée + CURATOR_PROMPT + budget).
+// Appelé sans await depuis le hook onRunFinished. 409/ignore si un curator est déjà actif.
+async function launchCurator(ctx, profile, triggerSession) {
+  if (curatorBusy.has(profile)) return; // garde in-memory (course entre deux fins de run)
+  const session = curatorSession(ctx, profile); // session dédiée (champ curator), créée si absente
+  if (ctx.vibe.hasActiveRun(session)) return; // déjà actif → ignore (équivalent 409)
+  curatorBusy.add(profile);
+  try {
+    const src = triggerSourceOf(triggerSession);
+    // la session curator hérite de la source du run déclencheur → writeApproval (P4.5) s'applique
+    session.source = src;
+    const mem = memorySettings(ctx);
+    if (typeof mem.reviewModel === 'string' && mem.reviewModel) session.model = mem.reviewModel; // → --model (1er run) / set_config_option model (ACP)
+    session.updatedAt = new Date().toISOString();
+    try { saveSessionMeta(ctx.store, session); } catch { /* best-effort : persisté au prochain save meta */ }
+    const opts = { ip: 'memory-nudge', source: src };
+    const mp = Number(mem.reviewMaxPrice);
+    // --max-price = reviewMaxPrice (défaut 0.05) — passé en opts.maxPrice (vibe.js / vibe-acp.js)
+    opts.maxPrice = Number.isFinite(mp) && mp >= 0 ? mp : REVIEW_MAX_PRICE_DEFAULT;
+    const runId = await ctx.vibe.startRun(session, CURATOR_PROMPT(profile), opts);
+    const db = pendingDb(ctx);
+    if (db) {
+      try {
+        db.prepare('UPDATE profile_stats SET last_nudge_at = ? WHERE profile = ?').run(new Date().toISOString(), profile);
+      } catch { /* best-effort */ }
+    }
+    auditCall(ctx, 'memory', 'memory.nudge', profile, `run:${runId} src:${src}`); // jamais le prompt
+    ctx.logger.info(`P4.6 nudge : curator lancé pour le profil « ${profile} » (run ${runId}, source=${src}, max-price=${opts.maxPrice})`);
+  } catch (e) {
+    // 409 (run déjà actif sur la session curator) → ignoré silencieusement ; autre erreur → warn
+    if (!(e && e.code === 'conflict')) {
+      ctx.logger.warn('P4.6 nudge : lancement du curator a échoué:', String((e && e.message) || e).slice(0, 150));
+    }
+  } finally {
+    // la garde est relâchée par le hook de fin du run curator (register) ; ici couvre le cas
+    // où startRun a levé avant de poser activeRunId
+    if (!ctx.vibe.hasActiveRun(session)) curatorBusy.delete(profile);
+  }
+}
+
+/* ---------- P4.8 — marqueur « mémoire touchée pendant le run » ---------- */
+
+const memoryTouched = new Set(); // sessionId de runs marqués (écriture approuvée appliquée — applyPendingRow)
+const memBaseline = new Map(); // sessionId -> { '<fichier>': 'mtimeMs:size' } snapshot au startRun
+
+// Fichiers mémoire/persona du profil surveillés (mtime) pour détecter une écriture pendant le run
+function profileMemFiles(ctx, profile) {
+  const dir = profileDirOrNull(ctx, profile); // realpath + contrôle de préfixe
+  if (!dir) return [];
+  return [
+    path.join(dir, 'memory', 'MEMORY.md'),
+    path.join(dir, 'memory', 'USER.md'),
+    path.join(dir, 'SOUL.md'),
+  ];
+}
+
+function statSnapshot(files) {
+  const o = {};
+  for (const f of files) {
+    try {
+      const st = fs.statSync(f);
+      o[f] = `${st.mtimeMs}:${st.size}`;
+    } catch {
+      o[f] = ''; // fichier absent
+    }
+  }
+  return o;
+}
+
+function snapshotsDiffer(a, b) {
+  const keys = new Set([...Object.keys(a || {}), ...Object.keys(b || {})]);
+  for (const k of keys) {
+    if ((a || {})[k] !== (b || {})[k]) return true;
+  }
+  return false;
+}
+
+// Marque le run de la session comme « mémoire touchée » (appelé par applyPendingRow avec
+// created_by = VCW_RUN_SESSION du run qui a mis l'écriture en file)
+export function markMemoryTouched(sessionId) {
+  if (typeof sessionId === 'string' && RE_ID.test(sessionId)) memoryTouched.add(sessionId);
+}
+
+// Consomme le marqueur du run de la session : true si une écriture mémoire (add/patch/remove,
+// approuvée ou directe) a eu lieu PENDANT ce run — marqueur explicite (applyPendingRow) OU
+// re-check des mtimes des fichiers mémoire du profil entre le startRun et maintenant (écritures
+// directes du pont MCP fils). Appelé UNE FOIS à la fin du run (par gateway.js à la livraison).
+export function consumeMemoryTouched(ctx, session) {
+  const sess = session || {};
+  const sid = typeof sess.id === 'string' ? sess.id : '';
+  if (!sid) return false;
+  let touched = memoryTouched.has(sid);
+  if (touched) memoryTouched.delete(sid);
+  const base = memBaseline.get(sid);
+  memBaseline.delete(sid);
+  if (!touched && base) {
+    const profile = sessionProfileOf(sess);
+    if (profile) {
+      const now = statSnapshot(profileMemFiles(ctx, profile));
+      if (snapshotsDiffer(base, now)) touched = true;
+    }
+  }
+  return touched;
 }
 
 /** Session dédiée au curator d'un profil : retrouvée (champ curator) ou créée (titre « Curator <name>»). */
@@ -282,6 +465,64 @@ function curatorSession(ctx, name) {
 
 export function register(ctx) {
   const { app } = ctx;
+
+  // P4.6 — hook de fin de run (même mécanisme que cron.js : ctx.vibe.onRunFinished) :
+  // compteur de runs terminés par profil (profile_stats, migration v4) + nudge tous les N runs.
+  if (ctx.vibe && typeof ctx.vibe.onRunFinished === 'function') {
+    ctx.vibe.onRunFinished((session) => {
+      try {
+        const sess = session || {};
+        const sid = typeof sess.id === 'string' ? sess.id : '';
+        if (sid && !sessionProfileOf(sess)) memBaseline.delete(sid); // P4.8 — nettoyage baseline (run sans profil)
+        const profile = sessionProfileOf(sess);
+        if (!profile) return; // pas de profil → pas de compteur
+        const db = pendingDb(ctx);
+        if (!db) return; // state.db indisponible → pas de compteur (mode sans base)
+        const mem = memorySettings(ctx);
+        const nudgeInterval = Number.isInteger(mem.nudgeInterval) && mem.nudgeInterval >= 1
+          ? mem.nudgeInterval
+          : NUDGE_INTERVAL_DEFAULT;
+        let runsDone = 0;
+        db.tx((tx) => {
+          tx.prepare(
+            'INSERT INTO profile_stats (profile, runs_done, last_nudge_at) VALUES (?, 1, NULL) ' +
+            'ON CONFLICT(profile) DO UPDATE SET runs_done = runs_done + 1'
+          ).run(profile);
+          const row = tx.prepare('SELECT runs_done FROM profile_stats WHERE profile = ?').get(profile);
+          runsDone = row ? Number(row.runs_done) || 0 : 0;
+        });
+        if (runsDone > 0 && runsDone % nudgeInterval === 0) {
+          void launchCurator(ctx, profile, sess); // EN ARRIÈRE-PLAN (pas d'await dans le hook)
+        }
+      } catch (e) {
+        ctx.logger.warn('P4.6 hook runFinished:', String((e && e.message) || e).slice(0, 150));
+      }
+    });
+    // P4.6 — libération de la garde curator quand le run du curator se termine
+    // (la session curator a profile=null → le hook ci-dessus ne compte pas ses runs : pas de boucle)
+    ctx.vibe.onRunFinished((s) => {
+      try { if (s && s.curator) curatorBusy.delete(String(s.curator)); } catch { /* ignore */ }
+    });
+  }
+
+  // P4.8 — snapshot des fichiers mémoire du profil de la session AU DÉMARRAGE de chaque run :
+  // wrap de ctx.vibe.startRun (tous les lanceurs — web server.js, gateway.js, cron.js — appellent
+  // ctx.vibe.startRun à l'exécution, donc voient le wrap). La comparaison à la fin du run
+  // (consumeMemoryTouched, appelé par gateway.js) détecte les écritures mémoire DIRECTES faites
+  // pendant le run par le pont MCP fils (process séparé : seul le disque est partagé).
+  if (ctx.vibe && typeof ctx.vibe.startRun === 'function') {
+    const origStartRun = ctx.vibe.startRun.bind(ctx.vibe);
+    ctx.vibe.startRun = (session, text, opts = {}) => {
+      try {
+        const sess = session || {};
+        const profile = sessionProfileOf(sess);
+        if (profile && typeof sess.id === 'string' && sess.id) {
+          memBaseline.set(String(sess.id), statSnapshot(profileMemFiles(ctx, profile)));
+        }
+      } catch { /* best-effort : un snapshot manqué ne bloque jamais le run */ }
+      return origStartRun(session, text, opts);
+    };
+  }
 
   // P4.1 — migration au boot : pour chaque profil existant lu depuis <homeDir>/profiles
   // (liste des dossiers ^[A-Za-z0-9_-]{1,64}$ avec profile.toml — profiles.js lu en LECTURE SEULE),

@@ -146,6 +146,30 @@ export function isUnsafeToolGlob(glob) {
 // plafonds anti-abus sur settings.v9 (écriture via store.saveSettings)
 export const V9_SOURCES_MAX = 16; // entrées max par sous-objet
 export const V9_GLOBS_MAX_PER_SOURCE = 32;
+// P4.5/P4.6/P4.8 — v9.memory / v9.skills : nom de modèle (même forme que RE_MODEL de server.js)
+const RE_V9_MODEL = /^[A-Za-z0-9._:/-]{1,64}$/;
+// clé d'une map writeApproval : kind de source (web|gateway|cron|other|none) ou source brute (« gateway:telegram:123 »)
+const RE_V9_APPROVAL_KEY = /^[A-Za-z0-9:_-]{1,160}$/;
+const V9_APPROVAL_MAX = 32; // entrées max dans une map writeApproval
+const V9_NUDGE_INTERVAL_MAX = 100000;
+const V9_REVIEW_MAX_PRICE_MAX = 1000;
+
+// Normalise une valeur writeApproval (P4.5) : booléen (toutes sources) ou { clé: bool }.
+// Retourne undefined si rien de valide (la clé est alors simplement non persistée).
+function sanitizeWriteApproval(v) {
+  if (typeof v === 'boolean') return v;
+  const o = asObj(v);
+  if (!o) return undefined;
+  const m = {};
+  let n = 0;
+  for (const [k, val] of Object.entries(o)) {
+    if (n >= V9_APPROVAL_MAX) break;
+    if (!RE_V9_APPROVAL_KEY.test(k) || typeof val !== 'boolean') continue;
+    m[k] = val;
+    n++;
+  }
+  return Object.keys(m).length > 0 ? m : undefined;
+}
 
 function asObj(v) {
   return v && typeof v === 'object' && !Array.isArray(v) ? v : null;
@@ -310,6 +334,9 @@ export function resolveSessionRunOptions(args = {}) {
  * - platformApprovals : { source: policy } avec source RE_SOURCE et policy whitelistée ;
  * - platformToolsets   : { source: [globs RE_TOOL_GLOB] } ;
  * - injectSoul         : booléen.
+ * - P4.5/P4.6/P4.8 — memory : { writeApproval (bool|{source:bool}), nudgeInterval (int >= 1),
+ *   reviewMaxPrice (nombre >= 0), reviewModel (string), notifications ('on'|'off') } ;
+ *   skills : { writeApproval (bool|{source:bool}) }.
  */
 export function sanitizeV9(v9) {
   if (v9 === null) return null;
@@ -348,5 +375,33 @@ export function sanitizeV9(v9) {
     if (Object.keys(m).length > 0) out.platformToolsets = m;
   }
   if (typeof src.injectSoul === 'boolean') out.injectSoul = src.injectSoul;
+  // P4.5/P4.6/P4.8 — v9.memory : writeApproval (bool ou { source: bool }), nudgeInterval (entier >= 1,
+  // défaut 10, lu par le hook de fin de run), reviewMaxPrice (nombre >= 0, défaut 0.05, passé en
+  // --max-price au curator), reviewModel (modèle du curator, passé en --model), notifications
+  // ('on'|'off', défaut on — notification gateway « 💾 Mémoire mise à jour » en fin de run)
+  const mem = asObj(src.memory);
+  if (mem) {
+    const m = {};
+    const wa = sanitizeWriteApproval(mem.writeApproval);
+    if (wa !== undefined) m.writeApproval = wa;
+    if (Number.isInteger(mem.nudgeInterval) && mem.nudgeInterval >= 1 && mem.nudgeInterval <= V9_NUDGE_INTERVAL_MAX) {
+      m.nudgeInterval = mem.nudgeInterval;
+    }
+    if (typeof mem.reviewMaxPrice === 'number' && Number.isFinite(mem.reviewMaxPrice)
+      && mem.reviewMaxPrice >= 0 && mem.reviewMaxPrice <= V9_REVIEW_MAX_PRICE_MAX) {
+      m.reviewMaxPrice = mem.reviewMaxPrice;
+    }
+    if (typeof mem.reviewModel === 'string' && RE_V9_MODEL.test(mem.reviewModel)) m.reviewModel = mem.reviewModel;
+    if (mem.notifications === 'on' || mem.notifications === 'off') m.notifications = mem.notifications;
+    if (Object.keys(m).length > 0) out.memory = m;
+  }
+  // P4.5 — v9.skills.writeApproval : idem pour vcw_skill_write
+  const sk = asObj(src.skills);
+  if (sk) {
+    const m = {};
+    const wa = sanitizeWriteApproval(sk.writeApproval);
+    if (wa !== undefined) m.writeApproval = wa;
+    if (Object.keys(m).length > 0) out.skills = m;
+  }
   return out;
 }

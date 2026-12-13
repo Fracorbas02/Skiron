@@ -962,6 +962,19 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
         }
         await request('session/set_config_option', { sessionId: acpSessionId, configId: 'max_turns', value: String(config.maxTurns) })
           .catch((e) => logger.warn('set_config_option max_turns:', e.message));
+        // P4.6 — budget EXPLICITE du run (ex. curator de revue mémoire, opts.maxPrice/maxTokens) :
+        // set_config_option best-effort (ignoré si le binaire ne connaît pas la clé — warn, jamais
+        // bloquant ; sinon rien). AUCUN budget par défaut pour les autres runs.
+        const optMaxPrice = Number(opts.maxPrice);
+        if (opts.maxPrice !== undefined && opts.maxPrice !== null && Number.isFinite(optMaxPrice) && optMaxPrice >= 0) {
+          await request('session/set_config_option', { sessionId: acpSessionId, configId: 'max_price', value: String(optMaxPrice) })
+            .catch((e) => logger.warn('set_config_option max_price ignoré:', String(e.message || e).slice(0, 120)));
+        }
+        const optMaxTokens = Number(opts.maxTokens);
+        if (opts.maxTokens !== undefined && opts.maxTokens !== null && Number.isFinite(optMaxTokens) && optMaxTokens > 0) {
+          await request('session/set_config_option', { sessionId: acpSessionId, configId: 'max_tokens', value: String(Math.trunc(optMaxTokens)) })
+            .catch((e) => logger.warn('set_config_option max_tokens ignoré:', String(e.message || e).slice(0, 120)));
+        }
         // §48.5 — toolsets par source : `vibe-acp` n'a pas de flag CLI (vibe-acp --help),
         // on passe par set_config_option 'enabled_tools' en best-effort (ignoré si le
         // binaire ne connaît pas cette clé — loggé en warn, jamais bloquant)
