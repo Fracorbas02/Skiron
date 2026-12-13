@@ -16,8 +16,9 @@ de collaboration de l'équipe.
   Le collègue désigné parle au tour suivant.
 - **Partout ailleurs dans le texte, nomme tes collègues sans `@`** : un `@handle` au milieu
   de ta réponse ne passe pas la parole.
-- Ne passe pas la parole à un collègue qui a **déjà répondu pendant ce run** : un membre ne
-  répond qu'une fois par run à un passage de parole. Ne te passe pas la parole à toi-même.
+- Tu peux rendre la parole à un collègue qui a déjà parlé (aller-retour). Ne te passe pas la
+  parole à toi-même. Le nombre de tours est limité : quand l'échange n'apporte plus rien, conclus
+  avec `**[TERMINÉ]**` plutôt que de relancer.
 - Un message **humain** (l'utilisateur) peut relancer n'importe qui avec `@handle`.
 
 ## Conclure

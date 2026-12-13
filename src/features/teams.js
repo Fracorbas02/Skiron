@@ -294,13 +294,14 @@ function scanMentionHandles(team, text) {
 }
 
 // §2.3 — pousse dans la file de parole les membres à qui une RÉPONSE d'agent passe la parole
-// (handoff de parseMemberReply), en conservant la règle anti-ping §39 : un membre ne répond
-// qu'une fois par run à un passage de parole d'agent (run.spoken) ; les messages humains
-// relancent n'importe qui (route /messages). Un @handle dans le texte libre ne fait RIEN.
+// (handoff de parseMemberReply ; soi-même déjà exclu). Pas de limite « une fois par run » :
+// l'ancienne règle anti-ping §39 servait quand tout @handle du texte déclenchait un tour ; le
+// handoff est désormais explicite (dernières lignes) et borné par maxRounds, et cette règle
+// empêchait tout aller-retour (A → @B → @A ignoré). Un @handle dans le texte libre ne fait RIEN.
 function queueHandoff(run, handoff) {
   const q = run.mentionQueue;
   for (const mi of handoff) {
-    if (Number.isInteger(mi) && mi >= 0 && !q.includes(mi) && !(run.spoken && run.spoken.has(mi))) q.push(mi);
+    if (Number.isInteger(mi) && mi >= 0 && !q.includes(mi)) q.push(mi);
   }
 }
 
@@ -715,15 +716,14 @@ export function register(ctx) {
       team.updatedAt = new Date().toISOString();
       persistTeam(team);
     }
-    let rr = 0; // index round-robin (membre suivant)
-    if (!run.spoken) run.spoken = new Set(); // §39 — membres ayant déjà parlé pendant ce run (anti ping multiple)
+    let rr = 0; // round-robin : membre qui suit celui qui vient de parler
     let consecutiveErrors = 0; // §T2 — erreurs consécutives des membres (tous en erreur → run en error)
     // la condition de boucle RELIT team.maxRounds à chaque itération : un PATCH /api/teams/:id
     // pendant le run s'applique au tour suivant (§2.7)
     for (let turn = 0; turn < team.maxRounds; turn++) {
       if (run.stopRequested) return 'stopped';
-      const i = mentionQueue.length ? mentionQueue.shift() : (rr++ % team.members.length);
-      run.spoken.add(i); // ce membre a pris la parole
+      const i = mentionQueue.length ? mentionQueue.shift() : (rr % team.members.length);
+      rr = i + 1; // sans handoff, la parole passe au membre suivant celui qui vient de parler
       const member = team.members[i];
       const label = memberLabel(member);
       // T3 — dossier de travail courant du membre ; reprise de session possible seulement si
@@ -845,7 +845,7 @@ export function register(ctx) {
 
   function startTeamRun(team, ip) {
     const runId = randomUUID();
-    const run = { stopRequested: false, child: null, mentionQueue: [], spoken: new Set(), lastEntryId: null }; // §15.2 + §39
+    const run = { stopRequested: false, child: null, mentionQueue: [], lastEntryId: null }; // §15.2
     runs.set(runId, run);
     // projet lié : refresh du contexte (AGENTS.md) depuis le disque avant l'orchestration
     if (team.projectId && RE_ID.test(team.projectId)) {
@@ -1101,8 +1101,6 @@ export function register(ctx) {
       if (run) {
         for (const mi of mentionIdxs) {
           if (!run.mentionQueue.includes(mi)) run.mentionQueue.push(mi);
-          // §39 — un message HUMAIN explicite re-donne la parole même si le membre a déjà parlé
-          if (run.spoken) run.spoken.delete(mi);
         }
       }
     } else if (mentions.length) {

@@ -281,6 +281,23 @@ test('T2 §2.3 — handoff `→ @agentB` en dernière ligne → mentions = hando
   await api('DELETE', `/api/teams/${team.id}`);
 });
 
+/* ================= 2b — aller-retour A → @B → @A, puis tour de rôle sans répétition ================= */
+
+test('T2 §2.3 — aller-retour : B rend la parole à A qui a déjà parlé ; sans handoff, le suivant de celui qui a parlé', async () => {
+  writeScenario([
+    { entries: [assistant('à toi\n→ @agentB', 'm1', 's1')], exitCode: 0 },
+    { entries: [assistant('je te la rends\n→ @agentA', 'm2', 's2')], exitCode: 0 },
+    { entries: [assistant('merci, j’ai fini', 'm3', 's1')], exitCode: 0 },
+    { entries: [assistant('ok', 'm4', 's2')], exitCode: 0 },
+  ]);
+  const team = await createTeam({ name: 'Salle V2-2b', task: 't2b', members: vibeMembers(['agentA', 'agentB']), maxRounds: 4 });
+  const done = await runTeam(team.id);
+  const order = memberEntries(done).map((e) => e.memberIndex);
+  // A → B (handoff) → A (handoff retour, A avait déjà parlé) → B (tour de rôle : suivant de A, pas B deux fois)
+  assert.deepEqual(order, [0, 1, 0, 1], JSON.stringify(done.transcript.map((e) => [e.memberIndex, e.text])));
+  await api('DELETE', `/api/teams/${team.id}`);
+});
+
 /* ================= 3 — @B dans le corps → aucune priorité ================= */
 
 test('T2 §2.3 — @handle dans le corps de la réponse → aucune priorité de parole', async () => {

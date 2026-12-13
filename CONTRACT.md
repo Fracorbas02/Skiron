@@ -1360,7 +1360,8 @@ Client HTTP de l'API du serveur (qui pilote le backend vibe CLI) : `VIBECODEWEB_
 
 ### 39.2 Anti ping multiple (mentions)
 
-- `run.spoken` (Set de memberIndex) : un membre ne répond **qu'une fois par run** à une mention
+- *(Remplacé par §50 équipes v2 : `run.spoken` supprimé, l'aller-retour est permis.)*
+  `run.spoken` (Set de memberIndex) : un membre ne répond **qu'une fois par run** à une mention
   d'agent (`queueMentions` exclut `spoken`) ; les **messages humains** remettent explicitement la
   parole (route `/messages` fait `spoken.delete(mi)`). L'étiquette est documentée dans le skill
   embarqué `skills/vcw-team-collab/SKILL.md` (injecté dans chaque prompt d'équipe).
@@ -1814,7 +1815,7 @@ Contrat de départ : `docs/CONTRAT-EQUIPES-2026-12-13.md` (non commité — le d
 
 ### 50.2 Réponse finale et convention de parole (module pur `src/features/team-turn.js`)
 - Réponse finale = dernier message `assistant` après lequel **aucune entrée nouvelle** (id jamais vu) de type `reasoning`/`effect`/outil n'est apparue, ET exit 0/3. Sinon tour **interrompu** : aucun handoff/[TERMINÉ] lu. Le raisonnement n'est **jamais** lu (ni texte ni mentions).
-- Seules les **deux dernières lignes non vides** de la réponse sont lues : `→ @handle[, @handle…]` (handoff, insensible à la casse, handle inconnu/soi-même ignoré) ou `**[TERMINÉ]**` (fin). Un `@handle` ailleurs dans le texte ne fait rien. Handoff prioritaire si la file n'est pas vide. Anti-ping conservé : un membre ne répond qu'une fois par run à un handoff d'agent ; un message humain relance n'importe qui.
+- Seules les **deux dernières lignes non vides** de la réponse sont lues : `→ @handle[, @handle…]` (handoff, insensible à la casse, handle inconnu/soi-même ignoré) ou `**[TERMINÉ]**` (fin). Un `@handle` ailleurs dans le texte ne fait rien. Handoff prioritaire si la file n'est pas vide. Plus de règle « une fois par run » (§39 `run.spoken` supprimé) : un membre qui a déjà parlé peut recevoir la parole (aller-retour A → B → A) ; les boucles sont bornées par `maxRounds` et `[TERMINÉ]`. Sans handoff, la parole passe au membre suivant celui qui vient de parler (pas deux tours d'affilée du même membre).
 - Handles : vibe → `member.agent` ; mistral → slug de `member.name` (NFD, diacritiques retirées, hors `[A-Za-z0-9_-]` → `-`, 1..64 car., repli `agentId`) ; doublons suffixés `-2`, `-3`…
 
 ### 50.3 Prompts, dossier de travail, fenêtre (§2.5/§2.6)

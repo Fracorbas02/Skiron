@@ -215,15 +215,15 @@ test('entryText/entryRole + sessionToMarkdown : transcript user/assistant unique
 /* ---------- v8 §39 + contrat v2 §2.3 : dédup du passage de parole (anti ping multiple) ---------- */
 import { __test as teamTest } from '../src/features/teams.js';
 
-test('teams §39 queueHandoff : un membre déjà parlé (spoken) n’est pas re-queue, dedup file', () => {
-  const run = { mentionQueue: [], spoken: new Set([1]) }; // membre d'index 1 a déjà parlé ce run
+test('teams v2 §2.3 queueHandoff : un membre ayant déjà parlé peut recevoir la parole (aller-retour), dedup file', () => {
+  const run = { mentionQueue: [] };
   // la file n'est alimentée QUE par le handoff de parseMemberReply (§2.3), plus par le texte libre
-  teamTest.queueHandoff(run, [1, 0]); // handoff vers agentB (déjà parlé) puis agentA
-  assert.deepEqual(run.mentionQueue, [0], 'agentB exclu (déjà parlé), agentA ajouté');
+  teamTest.queueHandoff(run, [1, 0]); // handoff vers agentB puis agentA, même s'ils ont déjà parlé
+  assert.deepEqual(run.mentionQueue, [1, 0], 'pas de règle « une fois par run » : l’aller-retour est permis');
   teamTest.queueHandoff(run, [0]);
-  assert.deepEqual(run.mentionQueue, [0], 'dedup : pas de doublon dans la file');
+  assert.deepEqual(run.mentionQueue, [1, 0], 'dedup : pas de doublon dans la file');
   teamTest.queueHandoff(run, [-1, 'x']); // index invalide ignoré (hors [0, members.length[ ))
-  assert.deepEqual(run.mentionQueue, [0], 'index invalide ignoré');
+  assert.deepEqual(run.mentionQueue, [1, 0], 'index invalide ignoré');
 });
 
 test('teams v2 §2.3/§2.4 : parseMemberReply ne lit que les 2 dernières lignes ; handles canoniques insensibles à la casse', () => {
