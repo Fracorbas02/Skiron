@@ -171,6 +171,15 @@ const RE_V9_APPROVAL_KEY = /^[A-Za-z0-9:_-]{1,160}$/;
 const V9_APPROVAL_MAX = 32; // entrées max dans une map writeApproval
 const V9_NUDGE_INTERVAL_MAX = 100000;
 const V9_REVIEW_MAX_PRICE_MAX = 1000;
+// P5.6 — approbations interactives : settings.v9.approvals = { approvers: [...], timeoutSec }.
+// approvers : id d'approbateurs gateway (Telegram/Discord/Slack…) autorisés à décider,
+// forme ^[A-Za-z0-9_.-]{1,64}$, max 50, dédoublonnés ; timeoutSec : entier 30..3600 (défaut 300),
+// délai avant décision automatique « cancelled » d'une demande en attente.
+export const RE_V9_APPROVER = /^[A-Za-z0-9_.-]{1,64}$/;
+export const V9_APPROVERS_MAX = 50;
+export const V9_APPROVALS_TIMEOUT_MIN = 30;
+export const V9_APPROVALS_TIMEOUT_MAX = 3600;
+export const V9_APPROVALS_TIMEOUT_DEFAULT = 300;
 
 // Normalise une valeur writeApproval (P4.5) : booléen (toutes sources) ou { clé: bool }.
 // Retourne undefined si rien de valide (la clé est alors simplement non persistée).
@@ -450,6 +459,8 @@ export function resolveSessionRunOptions(args = {}) {
  *   skills : { writeApproval (bool|{source:bool}) }.
  * - P5.5 — platformBudgets : { web|gateway|cron: { maxPrice?, maxTokens? } } (clés connues
  *   uniquement, valeurs sanitizeBudget) ; budgets : { maxPrice?, maxTokens? } (défaut global).
+ * - P5.6 — approvals : { approvers: [id ^[A-Za-z0-9_.-]{1,64}$ max 50 dédoublonnés],
+ *   timeoutSec: int 30..3600 } (approbateurs gateway + timeout des demandes de permission).
  */
 export function sanitizeV9(v9) {
   if (v9 === null) return null;
@@ -536,6 +547,32 @@ export function sanitizeV9(v9) {
     const wa = sanitizeWriteApproval(sk.writeApproval);
     if (wa !== undefined) m.writeApproval = wa;
     if (Object.keys(m).length > 0) out.skills = m;
+  }
+  // P5.6 — v9.approvals : { approvers: [id…], timeoutSec } — approbateurs gateway autorisés à
+  // décider une demande de permission (en plus du web authentifié, admin) + timeout de
+  // résolution automatique. approvers : strings ^[A-Za-z0-9_.-]{1,64}$, max 50, dédoublonnés
+  // (ordre conservé) ; timeoutSec : entier 30..3600. Toute valeur invalide est rejetée.
+  const ap = asObj(src.approvals);
+  if (ap) {
+    const m = {};
+    if (Array.isArray(ap.approvers)) {
+      const seen = new Set();
+      const list = [];
+      for (const a of ap.approvers) {
+        if (typeof a !== 'string' || !RE_V9_APPROVER.test(a)) continue;
+        if (seen.has(a)) continue; // dédoublonné
+        seen.add(a);
+        list.push(a);
+        if (list.length >= V9_APPROVERS_MAX) break;
+      }
+      if (list.length > 0) m.approvers = list;
+    }
+    if (Number.isInteger(ap.timeoutSec)
+      && ap.timeoutSec >= V9_APPROVALS_TIMEOUT_MIN
+      && ap.timeoutSec <= V9_APPROVALS_TIMEOUT_MAX) {
+      m.timeoutSec = ap.timeoutSec;
+    }
+    if (Object.keys(m).length > 0) out.approvals = m;
   }
   return out;
 }

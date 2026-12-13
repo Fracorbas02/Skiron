@@ -154,7 +154,24 @@ logger.info('runs actifs perdus au redémarrage:', ghostRuns);
 const sse = createSseHub(logger);
 const audit = (ip, action, target, status) => logger.audit(ip, action, target, status);
 const auth = createAuth(config, logger);
-const vibe = createVibeBridge({ config, store, logger, sse, audit });
+// P5.6 — timeout effectif des approbations : lu dans les settings persistées à CHAQUE demande.
+// La persistance (store.saveSettings → sanitizeV9) borne timeoutSec à 30..3600 ; la LECTURE
+// ici est défensive (entier 1..3600, défaut 300) car le fichier settings.json peut être édité
+// à la main — un timeout court est fail-closed (décision 'cancelled' = refus), jamais l'inverse.
+function approvalsTimeoutSec() {
+  try {
+    const v9 = (store.getSettings() && store.getSettings().v9) || {};
+    const ap = v9 && typeof v9 === 'object' && !Array.isArray(v9) ? v9.approvals : null;
+    const t = ap && typeof ap === 'object' ? ap.timeoutSec : undefined;
+    if (Number.isInteger(t) && t >= 1 && t <= 3600) return t;
+  } catch { /* ignore */ }
+  return 300;
+}
+// P5.6 — registre d'approbations installé sur le ctx : passé au pont vibe (createVibeBridge →
+// createAcpBridge) pour résoudre les session/request_permission, et exposé aux features
+// (ctx.approvals, ex. gateway pour les boutons Telegram/Discord/Slack).
+const approvals = createApprovalsRegistry({ sse, audit, logger, timeoutSec: approvalsTimeoutSec });
+const vibe = createVibeBridge({ config, store, logger, sse, audit, approvals });
 // addendum v3 §12.4 — pont agents managés Mistral (runs des sessions kind=mistral + équipes)
 const mistral = createMistralBridge({ config, store, logger, sse, audit });
 const { app, handle } = createApp({ publicDir: config.publicDir, logger, auth }); // S5 : `auth` → barrière AVANT lecture du corps dans httpd.handle()
@@ -207,6 +224,136 @@ function api(method, pattern, handler, opts = {}) {
     }
     return handler(ctx);
   }, { maxBody: opts.maxBody, public: opts.public }); // public exposé au core (S5 : auth avant corps sinon)
+}
+
+// P5.6 — registre d'approbations interactives (contrat vague 5d, audit ligne 336) : map
+// in-memory des demandes de permission ACP en attente de décision humaine (web SSE +
+// boutons gateway via onRequest). API :
+//   request(payload) → Promise<'allow_once'|'cancelled'>  payload = { id?, sessionId, runId,
+//     toolTitle, options, source, room: {platform, chatId}|null } — enregistre la demande,
+//     émet 'permission-request' sur le stream SSE de la session, appelle les handlers
+//     onRequest (gateway), retourne une Promise résolue par decide() ;
+//   decide(id, decision, by) → bool — false si inconnu ou déjà décidé (la route distingue
+//     404 vs 409 via get()) ; émet 'permission-resolved' + résout la Promise ;
+//   onRequest(fn) — fn(approval) à chaque demande ;
+//   emit(event, data, sessionId) — broadcast SSE sur /api/sessions/:id/stream (event: <type>) ;
+//   listPending(sessionId?) → [...] ; get(id) → vue publique ou undefined.
+// Timeout (settings.v9.approvals.timeoutSec, défaut 300 s, lu à chaque demande) → décision
+// automatique 'cancelled' (timer unref). AUDIT SANS CONTENU : jamais toolTitle/options/room,
+// uniquement id/sessionId/decision/by.
+function createApprovalsRegistry({ sse, audit, logger, timeoutSec }) {
+  const pending = new Map(); // id -> demande { id, sessionId, runId, toolTitle, options, source, room, createdAt, timer, decided, decision, by, decidedAt, resolve }
+  // Décisions résolues conservées (plafonnées) : un second decide sur le même id → 409
+  // (et non 404 « inconnu ») tant que la décision reste mémorisée.
+  const decided = new Map(); // id -> vue publique { …, decided: true, decision, by, decidedAt }
+  const DECIDED_MAX = 500;
+  const requestHandlers = [];
+
+  // Vue publique d'une demande (sans les champs internes timer/resolve)
+  function publicView(a) {
+    return {
+      id: a.id,
+      sessionId: a.sessionId,
+      runId: a.runId,
+      toolTitle: a.toolTitle,
+      options: a.options,
+      source: a.source,
+      room: a.room,
+      createdAt: a.createdAt,
+      decided: a.decided,
+      decision: a.decision || null,
+      by: a.by || null,
+      decidedAt: a.decidedAt || null,
+    };
+  }
+
+  function emit(event, data, sessionId) {
+    if (sessionId && ID_RE.test(String(sessionId))) sse.broadcast(String(sessionId), event, data);
+  }
+
+  function decide(id, decision, by) {
+    const a = pending.get(id);
+    if (!a || a.decided) return false;
+    if (decision !== 'allow_once' && decision !== 'cancelled') return false;
+    a.decided = true;
+    a.decision = decision;
+    a.by = typeof by === 'string' && by ? by.replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 64) : 'unknown';
+    a.decidedAt = new Date().toISOString();
+    if (a.timer) { clearTimeout(a.timer); a.timer = null; }
+    pending.delete(id);
+    // décision mémorisée (plafond DECIDED_MAX, eviction FIFO) → re-decide = 409, pas 404
+    decided.set(id, publicView(a));
+    if (decided.size > DECIDED_MAX) decided.delete(decided.keys().next().value);
+    emit('permission-resolved', { id: a.id, sessionId: a.sessionId, decision: a.decision, by: a.by, decidedAt: a.decidedAt }, a.sessionId);
+    a.resolve(decision);
+    return true;
+  }
+
+  function request(payload) {
+    const p = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+    const id = typeof p.id === 'string' && ID_RE.test(p.id) ? p.id : crypto.randomUUID();
+    const sessionId = typeof p.sessionId === 'string' ? p.sessionId.slice(0, 64) : '';
+    const timeout = timeoutSec(); // lu à chaque demande (settings.v9.approvals.timeoutSec)
+    return new Promise((resolve) => {
+      const a = {
+        id,
+        sessionId,
+        runId: typeof p.runId === 'string' ? p.runId.slice(0, 64) : null,
+        toolTitle: typeof p.toolTitle === 'string' ? p.toolTitle.slice(0, 200) : '',
+        options: Array.isArray(p.options) ? p.options.filter((o) => o && typeof o === 'object').slice(0, 16) : [],
+        source: typeof p.source === 'string' ? p.source.slice(0, 160) : 'web',
+        room: p.room && typeof p.room === 'object' && !Array.isArray(p.room)
+          ? {
+            platform: String(p.room.platform || '').replace(/[^a-z0-9-]/gi, '_').slice(0, 20),
+            chatId: String(p.room.chatId || '').slice(0, 128),
+          }
+          : null,
+        createdAt: new Date().toISOString(),
+        timer: null,
+        decided: false,
+        decision: null,
+        by: null,
+        decidedAt: null,
+        resolve,
+      };
+      a.timer = setTimeout(() => {
+        // timeout → décision automatique 'cancelled' (fail-closed : jamais d'auto-approve)
+        audit('-', 'approval.timeout', `${id}/${sessionId}`, 'cancelled'); // ids uniquement
+        logger.info('approbation expirée (timeout ' + timeout + ' s)', id, 'session=' + sessionId);
+        decide(id, 'cancelled', 'timeout');
+      }, timeout * 1000);
+      if (typeof a.timer.unref === 'function') a.timer.unref();
+      pending.set(id, a);
+      audit('-', 'approval.request', `${id}/${sessionId}`, 'pending'); // JAMAIS toolTitle/options/room
+      emit('permission-request', publicView(a), sessionId);
+      for (const fn of requestHandlers) {
+        try { fn(publicView(a)); } catch (e) {
+          logger.warn('onRequest approbation:', String((e && e.message) || e).slice(0, 150));
+        }
+      }
+    });
+  }
+
+  function onRequest(fn) {
+    if (typeof fn === 'function') requestHandlers.push(fn);
+  }
+
+  function listPending(sessionId) {
+    const out = [];
+    for (const a of pending.values()) {
+      if (sessionId && a.sessionId !== sessionId) continue;
+      out.push(publicView(a));
+    }
+    return out;
+  }
+
+  function get(id) {
+    const a = pending.get(id);
+    if (a) return publicView(a);
+    return decided.get(id); // décision résolue (decided: true) ou undefined (inconnu → 404)
+  }
+
+  return { request, decide, onRequest, emit, listPending, get };
 }
 
 function stripEntries(s) {
@@ -1040,6 +1187,42 @@ api('GET', '/api/sessions/:id/stream', ({ res, params }) => {
   sse.add(s.id, res); // prend la réponse en charge (hello + events + heartbeat)
 });
 
+// P5.6 — approbations interactives : liste des demandes en attente d'une session.
+// Les événements 'permission-request' / 'permission-resolved' sont diffusés sur le stream
+// SSE ci-dessus (event: permission-request / permission-resolved).
+api('GET', '/api/sessions/:id/approvals', ({ res, params }) => {
+  const s = getSessionOrError(params, res);
+  if (!s) return;
+  sendJson(res, 200, { approvals: approvals.listPending(s.id) });
+});
+
+// P5.6 — décision d'une approbation (Approuver une fois / Refuser côté web). Web authentifié
+// = approbateur : même si settings.v9.approvals.approvers est non vide (il ne concerne que la
+// gateway), le décideur web est accepté — le web est admin. 404 si id inconnu (ou hors de la
+// session), 409 si déjà décidé, 400 si decision invalide. Audit sans contenu :
+// id/sessionId/decision/by uniquement (jamais toolTitle/options).
+api('POST', '/api/sessions/:id/approvals/:approvalId', ({ res, params, body, ip }) => {
+  const s = getSessionOrError(params, res);
+  if (!s) return;
+  const approvalId = params.approvalId;
+  if (!ID_RE.test(approvalId)) {
+    return httpError(res, 400, 'bad_request', 'approvalId invalide (^[A-Za-z0-9_-]{1,64}$)');
+  }
+  const decision = body && body.decision;
+  if (decision !== 'allow_once' && decision !== 'cancelled') {
+    return httpError(res, 400, 'bad_request', "decision invalide (attendu 'allow_once'|'cancelled')");
+  }
+  const existing = approvals.get(approvalId);
+  if (!existing || existing.sessionId !== s.id) {
+    return httpError(res, 404, 'not_found', 'approbation inconnue');
+  }
+  if (existing.decided || !approvals.decide(approvalId, decision, 'web')) {
+    return httpError(res, 409, 'conflict', 'approbation déjà décidée');
+  }
+  audit(ip, 'approval.decide', `${approvalId}/${s.id}`, `${decision}/web`); // ids + décision uniquement
+  sendJson(res, 200, { ok: true, approval: approvals.get(approvalId) || { id: approvalId, sessionId: s.id, decision, by: 'web' } });
+});
+
 api('GET', '/api/audit', ({ res, query }) => {
   let limit = Number.parseInt(query.limit || '200', 10);
   if (!Number.isInteger(limit) || limit < 1) limit = 200;
@@ -1049,7 +1232,9 @@ api('GET', '/api/audit', ({ res, query }) => {
 
 // ---------- Features (auto-load src/features/*.js, ordre alphabétique) ----------
 // addendum v3 — ctx enrichi : sse (hub §4.1) + mistral (pont §12.4, aussi utilisé par teams.js)
-const ctx = { app, config, store, logger, vibe, auth, sse, mistral };
+// P5.6 — approvals (registre d'approbations) exposé aux features : gateway s'y branche via
+// onRequest pour poster les boutons d'approbation dans la room d'origine de la session.
+const ctx = { app, config, store, logger, vibe, auth, sse, mistral, approvals };
 const loadedFeatures = await loadFeatures(ctx, config.featuresDir, logger);
 if (loadedFeatures.length > 0) logger.info('features chargées :', loadedFeatures.join(', '));
 

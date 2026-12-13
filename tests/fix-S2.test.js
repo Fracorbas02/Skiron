@@ -331,6 +331,18 @@ function makeRunner(port, api2, logFile, { workdir, expectedDefaultPolicy = 'sma
     const deadline = Date.now() + 45000; // timeout généreux (charge) : le run ACP doit se terminer
     let session = null;
     for (;;) {
+      // P5.6 — le serveur booté installe le registre d'approbations : une demande de
+      // permission part en attente interactive (SSE 'permission-request' + GET approvals).
+      // On décide 'cancelled' via la route POST /approvals/:id (web authentifié = approbateur),
+      // exactement comme le ferait l'UI. Les scénarios auto-approve + option cohérente
+      // restent sur le chemin F2 (selected immédiat, aucune demande enregistrée).
+      const l = await api2('GET', `/api/sessions/${sid}/approvals`);
+      if (l.status === 200) {
+        for (const a of (l.json && l.json.approvals) || []) {
+          const d = await api2('POST', `/api/sessions/${sid}/approvals/${a.id}`, { decision: 'cancelled' });
+          assert.ok(d.status === 200 || d.status === 409, `décision acceptée (200) ou déjà décidée (409) : ${d.status} ${d.text}`);
+        }
+      }
       const r = await api2('GET', `/api/sessions/${sid}`);
       assert.equal(r.status, 200, r.text);
       session = r.json.session;

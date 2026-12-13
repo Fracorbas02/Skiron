@@ -399,7 +399,11 @@ export function runContextEnv(session, config, opts = {}) {
   return env;
 }
 
-export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
+// P5.6 — `approvals` (registre d'approbations de server.js, passé via le ctx du pont) :
+// permet de soumettre une demande de permission à un humain (web SSE + gateway) au lieu de
+// refuser immédiatement. Sans `approvals` (pont autonome headless) → comportement F2
+// inchangé (cancelled).
+export function createAcpBridge({ config, store, logger, sse, audit, emit, approvals }) {
   const runs = new Map(); // runId -> run
 
   /* ---------- P2.6 — persistance différée (debounce) du streaming ----------
@@ -749,8 +753,12 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
       return 'smart-approve'; // valeur par défaut sûre
     }
 
-    // Demande de permission de l'agent : selon la politique de la session
-    function handlePermission(msg) {
+    // Demande de permission de l'agent : selon la politique de la session.
+    // P5.6 — si un registre d'approbations est disponible (ctx.approvals, server.js), la
+    // demande est soumise à un humain (web SSE 'permission-request' + boutons gateway) :
+    // la réponse ACP est résolue par decide() → 'allow_once' = selected (TOUJOURS le littéral
+    // optionId:'allow_once') / 'cancelled' = refus + entrée permission_denied (code F2).
+    async function handlePermission(msg) {
       const p = msg.params || {};
       const options = Array.isArray(p.options) ? p.options : [];
       // F2b + S2c — option « allow » acceptée UNIQUEMENT si strictement cohérente :
@@ -775,6 +783,32 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
       if (policy === 'auto-approve' && allow) {
         reply(msg.id, { outcome: { outcome: 'selected', optionId: 'allow_once' } });
         return;
+      }
+      // P5.6 — approbation interactive via le registre (si installé sur le ctx) : la demande
+      // part en SSE ('permission-request') + gateway (onRequest) ; decide() résout la Promise.
+      if (approvals && typeof approvals.request === 'function') {
+        const room = roomOfSession((config && config.dataDir) || '', String(session.id || ''));
+        let decision = 'cancelled';
+        try {
+          decision = await approvals.request({
+            id: crypto.randomUUID(),
+            sessionId: String(session.id || ''),
+            runId,
+            toolTitle: (p.toolCall && typeof p.toolCall.title === 'string') ? p.toolCall.title : '',
+            options,
+            source: runOpts && runOpts.source,
+            room: room ? { platform: room.platform, chatId: room.roomId } : null,
+          });
+        } catch (e) {
+          logger.warn('approbation interactive indisponible:', String((e && e.message) || e).slice(0, 150));
+          decision = 'cancelled'; // fail-closed
+        }
+        if (decision === 'allow_once') {
+          // approuvé par un humain → selected, TOUJOURS le littéral 'allow_once'
+          reply(msg.id, { outcome: { outcome: 'selected', optionId: 'allow_once' } });
+          return;
+        }
+        // 'cancelled' (refus humain ou timeout) → on tombe dans le refus F2 ci-dessous
       }
       reply(msg.id, { outcome: { outcome: 'cancelled' } });
       // F2b — id d'entrée STABLE et UNIQUE par run : « acp-perm-<runId>-<compteur> » (compteur
@@ -938,8 +972,14 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
       }
       if (!msg.method) return;
       if (msg.id !== undefined) {
-        if (msg.method === 'session/request_permission') handlePermission(msg);
-        else send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'method not found', data: { method: msg.method } } });
+        if (msg.method === 'session/request_permission') {
+          // P5.6 — handlePermission est async (await d'une approbation interactive) : toute
+          // erreur inattendue retombe en refus fail-closed ('cancelled')
+          handlePermission(msg).catch((e) => {
+            logger.warn('handlePermission erreur:', String((e && e.message) || e).slice(0, 200));
+            try { reply(msg.id, { outcome: { outcome: 'cancelled' } }); } catch {}
+          });
+        } else send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'method not found', data: { method: msg.method } } });
         return;
       }
       if (msg.method === 'session/update') handleUpdate(msg.params);
