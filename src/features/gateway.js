@@ -2008,7 +2008,16 @@ export function register(ctx) {
           }
           const row = claim.row;
           if (sub === 'reject') {
-            deletePendingRow(db, argId);
+            // F6 (verify-p5c) — la suppression DANS UN TRY : si elle échoue (base indisponible…),
+            // le claim est RELÂCHÉ (status repasse 'pending') au lieu de rester bloqué 'claimed'.
+            try {
+              deletePendingRow(db, argId);
+            } catch (e) {
+              releasePendingClaim(db, argId, by);
+              auditCall(ctx, pf.key, 'memory.pending.reject', `${pf.key}:${roomId}`, `${argId} ${row.kind}/${row.action} failed`); // jamais le contenu
+              await reply(`Refus de ${argId} impossible : ${String((e && e.message) || e).slice(0, 200)} — la ligne reste en attente (/memory pending pour la liste).`);
+              break;
+            }
             auditCall(ctx, pf.key, 'memory.pending.reject', `${pf.key}:${roomId}`, `${argId} ${row.kind}/${row.action}`); // jamais le contenu
             await reply(`Pending ${argId} refusé (${row.kind}/${row.action}) — rien n'a été écrit.`);
             break;
@@ -2752,15 +2761,22 @@ export function register(ctx) {
    * les livre via sendToPlatform (export §48.2 — le gate de livraison S1d est re-vérifié à
    * l'envoi : room non approuvée → AUCUN envoi, message marqué « dropped » + audité).
    * Claim en deux phases pour ne JAMAIS tenir le verrou (sync) pendant un appel réseau :
-   *   1. sous verrou : pending → 'sending' (+ attempts) ;
+   *   1. sous verrou : pending → 'sending' (+ attempts + claimedAt) ;
    *   2. hors verrou : sendToPlatform ;
    *   3. sous verrou : 'sent' | 'dropped' (gate) | 'failed' (5 tentatives) | repasse 'pending'.
+   * F1 (verify-p5c) — réclamation anti-crash : un message resté 'sending' (crash entre 1 et 3)
+   * repasse 'pending' au boot du poller et à chaque tick si claimedAt > 60 s → jamais perdu.
+   * F8 (verify-p5c) — si l'outbox n'existe pas, le poller ne prend PAS le verrou (pas de
+   * fichier .lock créé toutes les 2 s).
    * Audit = ids + room uniquement, JAMAIS le contenu du message. */
   const OUTBOX_FILE = path.join(dataDir(ctx), 'gateway-outbox.json');
   const OUTBOX_LOCK = OUTBOX_FILE + '.lock';
   const OUTBOX_MAX_PENDING = 500;
   const OUTBOX_KEEP_DONE = 100;
   const OUTBOX_MAX_ATTEMPTS = 5;
+  // F1 (verify-p5c) — un claim « sending » orphelin (crash entre la phase 1 et la finalisation)
+  // est réclamé : repasse 'pending' au boot du poller, et à chaque tick s'il date de > 60 s.
+  const OUTBOX_CLAIM_STALE_MS = 60_000;
   function loadOutbox() {
     try {
       const raw = JSON.parse(fs.readFileSync(OUTBOX_FILE, 'utf8'));
@@ -2789,15 +2805,32 @@ export function register(ctx) {
     ob.messages = [...pending.slice(-OUTBOX_MAX_PENDING), ...done.slice(-OUTBOX_KEEP_DONE)];
   }
   let outboxTicking = false;
-  async function pollOutbox() {
+  async function pollOutbox(atBoot = false) {
     if (outboxTicking) return;
     outboxTicking = true;
     try {
-      // phase 1 (sous verrou) : claim des messages pending
+      // F8 (verify-p5c) — si l'outbox n'existe pas, ne PAS prendre le verrou cross-process :
+      // aucun fichier <outbox>.lock n'est créé toutes les 2 s pour un simple test d'existence.
+      if (!fs.existsSync(OUTBOX_FILE)) return;
+      // phase 1 (sous verrou) : réclamation des claims orphelins PUIS claim des messages pending
       const todo = withLockSync(OUTBOX_LOCK, () => {
         const ob = loadOutbox();
         const picked = [];
         let changed = false;
+        // F1 (verify-p5c) — réclamation : un message encore 'sending' est un claim resté entre
+        // la phase 1 et la finalisation (crash du process). Au boot du poller (atBoot : aucun
+        // autre poller ne tourne, le claim est forcément orphelin) et à chaque tick si le claim
+        // date de plus de OUTBOX_CLAIM_STALE_MS, il repasse 'pending' → re-livré, jamais perdu.
+        const now = Date.now();
+        for (const m of ob.messages) {
+          if (m.status !== 'sending') continue;
+          const claimedAt = Date.parse(typeof m.claimedAt === 'string' ? m.claimedAt : '');
+          if (atBoot || Number.isNaN(claimedAt) || now - claimedAt > OUTBOX_CLAIM_STALE_MS) {
+            m.status = 'pending';
+            delete m.claimedAt;
+            changed = true;
+          }
+        }
         for (const m of ob.messages) {
           if (m.status !== 'pending') continue;
           if (typeof m.platform !== 'string' || typeof m.chatId !== 'string' || typeof m.text !== 'string' || !m.text.trim() || !m.text.slice(0, MAX_SEND_TEXT).trim()) {
@@ -2807,6 +2840,7 @@ export function register(ctx) {
             continue;
           }
           m.status = 'sending';
+          m.claimedAt = new Date().toISOString(); // F1 — horodatage du claim (réclamation si bloqué)
           m.attempts = (Number.isInteger(m.attempts) ? m.attempts : 0) + 1;
           changed = true;
           picked.push({ id: m.id, platform: m.platform, chatId: String(m.chatId), text: m.text.slice(0, MAX_SEND_TEXT) });
@@ -2821,7 +2855,7 @@ export function register(ctx) {
           withLockSync(OUTBOX_LOCK, () => {
             const ob = loadOutbox();
             const e = ob.messages.find((x) => x.id === m.id);
-            if (e && e.status === 'sending') { e.status = 'dropped'; e.error = 'platform-inconnue'; pruneOutbox(ob); saveOutbox(ob); }
+            if (e && e.status === 'sending') { e.status = 'dropped'; e.error = 'platform-inconnue'; delete e.claimedAt; pruneOutbox(ob); saveOutbox(ob); }
           });
           auditCall(ctx, m.platform, 'gateway.outbox.dropped', `${m.platform}:${m.chatId}`, `id:${m.id} platform-inconnue`); // jamais de contenu
           continue;
@@ -2833,7 +2867,7 @@ export function register(ctx) {
         withLockSync(OUTBOX_LOCK, () => {
           const ob = loadOutbox();
           const e = ob.messages.find((x) => x.id === m.id);
-          if (!e || e.status !== 'sending') return; // déjà finalisé entre-temps
+          if (!e || e.status !== 'sending') return; // déjà finalisé entre-temps (ou réclamé, F1)
           if (ok) {
             e.status = 'sent';
           } else {
@@ -2842,6 +2876,7 @@ export function register(ctx) {
             else if ((Number.isInteger(e.attempts) ? e.attempts : 0) >= OUTBOX_MAX_ATTEMPTS) { e.status = 'failed'; e.error = 'send-failed'; }
             else { e.status = 'pending'; } // retenté au prochain tick
           }
+          delete e.claimedAt; // F1 — claim finalisé : plus d'horodatage de claim
           pruneOutbox(ob);
           saveOutbox(ob);
         });
@@ -2855,7 +2890,7 @@ export function register(ctx) {
   }
   const outboxTimer = setInterval(() => { pollOutbox().catch(() => {}); }, 2000);
   if (typeof outboxTimer.unref === 'function') outboxTimer.unref();
-  pollOutbox().catch(() => {}); // traitement immédiat au boot (messages déposés serveur arrêté)
+  pollOutbox(true).catch(() => {}); // traitement immédiat au boot (atBoot=true : réclamation F1 de TOUT claim 'sending' orphelin, messages déposés serveur arrêté)
 
   // p3c — contrat inter-agents (restore de backup, agent p3c-backup) : recharge EN MÉMOIRE
   // store.data depuis data/gateway.json et pairing.data depuis data/pairing.json, SANS persist()

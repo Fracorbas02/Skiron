@@ -35,7 +35,10 @@
  *                                       inconnu — id validé RE_SNAP_ID, jamais de traversée),
  *                                       snapshot pre-restore d'abord, puis applique (fichiers +
  *                                       reload stores via ctx.gatewayReloadFromDisk + sessions
- *                                       upsertées depuis state.db du snapshot via le store)
+ *                                       upsertées depuis state.db du snapshot via le store ;
+ *                                       gateway-outbox.json EXCLU de l'application — l'outbox
+ *                                       live reste autoritaire, aucun message déjà 'sent' ne
+ *                                       repasse 'pending' → aucun double envoi)
  *   Déclencheurs automatiques : avant chaque migration de schéma (hook onBeforeMigrate de
  *   src/core/db.js câblé par server.js), avant chaque restore (pre-restore), au boot si la version
  *   de l'app a changé (app-upgrade). Rotation : 5 derniers snapshots gardés.
@@ -355,7 +358,11 @@ function readManifest(file) {
   } catch { return null; }
 }
 
-// Rotation : garde les SNAPSHOT_KEEP plus récents, supprime les autres, JAMAIS keepId.
+// Rotation : garde les SNAPSHOT_KEEP plus récents dossiers AVEC manifest (snapshots COMPLETS),
+// supprime les autres, JAMAIS keepId (snapshot en cours d'écriture).
+// F4 (verify-p5c) — les dossiers « fantômes » (sans manifest lisible : snapshot interrompu avant
+// l'écriture du manifest) ne comptent PAS dans la rotation : ils ne consomment aucune des
+// SNAPSHOT_KEEP places et sont nettoyés comme les snapshots complets trop anciens.
 function rotateSnapshots(ctx, keepId) {
   const root = path.join(dataDir(ctx), SNAPSHOT_DIR);
   let names = [];
@@ -365,10 +372,12 @@ function rotateSnapshots(ctx, keepId) {
       .map((e) => e.name);
   } catch { return 0; }
   names.sort(); // ts ISO → ordre chrono
-  const excess = names.slice(0, Math.max(0, names.length - SNAPSHOT_KEEP));
+  const valid = names.filter((n) => readManifest(path.join(root, n, 'manifest.json')));
+  const keep = new Set(valid.slice(-SNAPSHOT_KEEP)); // F4 — seulement les SNAPSHOT_KEEP plus récents AVEC manifest
+  if (keepId) keep.add(keepId); // jamais le snapshot en cours d'écriture (même sans manifest encore)
   let removed = 0;
-  for (const n of excess) {
-    if (n === keepId) continue; // jamais le snapshot en cours d'écriture
+  for (const n of names) {
+    if (keep.has(n)) continue;
     try { fs.rmSync(path.join(root, n), { recursive: true, force: true }); removed++; } catch { /* ignore */ }
   }
   return removed;
@@ -506,8 +515,12 @@ export function listSnapshots(ctx) {
   });
 }
 
-// P5.1 — manifest du snapshot le plus récent (null si aucun). Utilisé au boot par server.js
-// pour détecter un changement de version de l'app (déclencheur app-upgrade).
+// P5.1 — manifest du snapshot le plus récent VALIDE (null si aucun). Utilisé au boot par
+// server.js pour détecter un changement de version de l'app (déclencheur app-upgrade).
+// F3 (verify-p5c) — on parcourt les dossiers du plus récent au plus ancien et on retourne le
+// PREMIER manifest lisible : un dossier « fantôme » (snapshot interrompu avant l'écriture du
+// manifest, dossier le plus récent sans manifest) ne masque plus les snapshots valides plus
+// anciens (sinon app-upgrade indétectable, et pire : un fantôme renvoyait null).
 export function latestSnapshotManifest(ctx) {
   const root = path.join(dataDir(ctx), SNAPSHOT_DIR);
   let names = [];
@@ -516,9 +529,12 @@ export function latestSnapshotManifest(ctx) {
       .filter((e) => e.isDirectory() && RE_SNAP_ID.test(e.name))
       .map((e) => e.name);
   } catch { return null; }
-  if (!names.length) return null;
-  names.sort();
-  return readManifest(path.join(root, names[names.length - 1], 'manifest.json'));
+  names.sort().reverse(); // plus récent d'abord (ts ISO)
+  for (const n of names) {
+    const m = readManifest(path.join(root, n, 'manifest.json'));
+    if (m) return m; // premier manifest lisible en partant du plus récent
+  }
+  return null; // aucun snapshot avec manifest (que des fantômes ou rien)
 }
 
 // P5.1 — vérifie l'intégrité sha256 d'un snapshot : retourne le 1er chemin invalide, sinon null.
@@ -542,6 +558,18 @@ function verifySnapshotIntegrity(snapDir, manifest) {
 // projects depuis les fichiers écrits), puis sessions+entries upsertées depuis state.db du
 // snapshot via le store. state.db lui-même n'est JAMAIS écrasé (base live ouverte en WAL) :
 // les sessions passent par le store (insertSession en UNE tx, ou saveSession meta + upsertEntry).
+// F5 (verify-p5c) — sémantique de applySnapshot :
+//   - teams/projects/settings/gateway/pairing/profils… = REMPLACEMENT (les fichiers du snapshot
+//     écrasent les fichiers live, puis les stores en mémoire sont rechargés depuis le disque) ;
+//   - sessions + entries = MERGE (upsert via le store depuis state.db du snapshot : une session
+//     existante en live garde ses entries courantes, seules les entries du snapshot sont
+//     upsertées par id) ;
+//   - state.db, manifest.json, sessions.json, cron-executions.json = JAMAIS écrits (state.db
+//     live source unique, cron_executions dans state.db) ;
+//   - gateway-outbox.json = JAMAIS écrit non plus (F2, verify-p5c) : l'outbox LIVE est
+//     autoritaire — un message déjà 'sent' en live ne doit JAMAIS repasser 'pending' (sinon
+//     double envoi au prochain tick du poller). La copie présente dans le snapshot ne sert
+//     qu'à la forensics ; les statuts live sont donc conservés tels quels pour tous les ids.
 function applySnapshot(ctx, snapDir, manifest) {
   const dir = dataDir(ctx);
   const restored = { dataFiles: 0, profileFiles: 0, sessions: 0, entries: 0, gatewayReloaded: false, pairingReloaded: false };
@@ -549,7 +577,9 @@ function applySnapshot(ctx, snapDir, manifest) {
   for (const rel of Object.keys(files)) {
     // P5.2 — cron_executions vit dans state.db (jamais restauré fichier par fichier : la table
     // n'est pas touchée par le restore d'un snapshot, state.db live n'est jamais écrasé)
-    if (rel === 'state.db' || rel === 'manifest.json' || rel === 'sessions.json' || rel === 'cron-executions.json') continue;
+    // F2 (verify-p5c) — gateway-outbox.json exclu : l'outbox live (statuts 'sent' compris) est
+    // conservé, aucun message déjà livré n'est renvoyé (anti double envoi).
+    if (rel === 'state.db' || rel === 'manifest.json' || rel === 'sessions.json' || rel === 'cron-executions.json' || rel === 'gateway-outbox.json') continue;
     const src = path.join(snapDir, rel);
     // destination : profiles/… → homeDir, sinon dataDir ; segments validés (safeJoin : pas de « .. »)
     const root = rel.startsWith('profiles/') ? ctx.config.homeDir : dir;

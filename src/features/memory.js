@@ -751,7 +751,14 @@ export function register(ctx) {
     }
     const row = claim.row;
     if (action === 'reject') {
-      deletePendingRow(db, id);
+      // F6 (verify-p5c) — suppression DANS UN TRY : si elle échoue, le claim est RELÂCHÉ
+      // (status repasse 'pending', ligne conservée) et l'erreur repart en 500 propre.
+      try {
+        deletePendingRow(db, id);
+      } catch (e) {
+        releasePendingClaim(db, id, by);
+        throw new HttpError(500, 'internal', `suppression du pending impossible: ${String((e && e.message) || e).slice(0, 160)}`);
+      }
       auditCall(ctx, ip, 'memory.pending.reject', `${name}/${id}`, `${row.kind}/${row.action}`); // jamais le contenu
       sendJson(res, 200, { id, status: 'rejected' });
       return;
@@ -767,7 +774,14 @@ export function register(ctx) {
       if (e && Number.isInteger(e.status)) throw e; // HttpError (404/422…) → propagée telle quelle
       throw new HttpError(422, 'apply_failed', String((e && e.message) || e).slice(0, 300));
     }
-    deletePendingRow(db, id);
+    // F6 (verify-p5c) — idem : si la suppression de la ligne échoue APRES une écriture réussie,
+    // le claim est relâché (la ligne repasse 'pending', un reject manuel reste possible).
+    try {
+      deletePendingRow(db, id);
+    } catch (e) {
+      releasePendingClaim(db, id, by);
+      throw new HttpError(500, 'internal', `suppression du pending impossible après application: ${String((e && e.message) || e).slice(0, 160)}`);
+    }
     auditCall(ctx, ip, 'memory.pending.approve', `${name}/${id}`, `${row.kind}/${row.action}`); // jamais le contenu
     sendJson(res, 200, { id, status: 'approved', kind: applied.kind, action: applied.action, detail: applied.detail });
   }));
