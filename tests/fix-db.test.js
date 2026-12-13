@@ -356,11 +356,11 @@ test('P2.2b — PRAGMA dans le bon ordre + vérification : busy_timeout avant jo
 test('P2.2b — migration v2 : entry_id NOT NULL (rebuild, rowids préservés, NULL→UUID, FTS rebuild) + base « du futur » throw', () => {
   const dir = tmpDir();
   try {
-    // (a) base fraîche : schéma v5, entry_id NOT NULL, user_version = MIGRATIONS.length
-    // (p4c — v3 ajoute memory_pending, P4.5 ; p4d — v4 ajoute profile_stats, P4.6 ; p5b — v5 ajoute cron_executions, P5.2)
+    // (a) base fraîche : schéma v6, entry_id NOT NULL, user_version = MIGRATIONS.length
+    // (p4c — v3 ajoute memory_pending, P4.5 ; p4d — v4 ajoute profile_stats, P4.6 ; p5b — v5 ajoute cron_executions, P5.2 ; v6 ajoute notes)
     const s = openStateDb(path.join(dir, 'data'));
-    assert.equal(MIGRATIONS.length, 5, 'v1 (schéma) + v2 (entry_id NOT NULL) + v3 (memory_pending P4.5) + v4 (profile_stats P4.6) + v5 (cron_executions P5.2)');
-    assert.equal(s.userVersion, 5);
+    assert.equal(MIGRATIONS.length, 6, 'v1 (schéma) + v2 (entry_id NOT NULL) + v3 (memory_pending P4.5) + v4 (profile_stats P4.6) + v5 (cron_executions P5.2) + v6 (notes)');
+    assert.equal(s.userVersion, 6);
     const col = s.db.prepare('PRAGMA table_info(entries)').all().find((c) => c.name === 'entry_id');
     assert.equal(col.notnull, 1, 'entry_id NOT NULL');
     insertSession(s, 's1');
@@ -378,7 +378,7 @@ test('P2.2b — migration v2 : entry_id NOT NULL (rebuild, rowids préservés, N
     raw.exec(`INSERT INTO entries(session_id, seq, entry_id, text, ts, data) VALUES ('s1', 2, NULL, 'sans id un', 2, '{}')`);
     raw.exec(`INSERT INTO entries(session_id, seq, entry_id, text, ts, data) VALUES ('s1', 3, NULL, 'sans id deux', 3, '{}')`);
     assert.equal(Number(raw.prepare('PRAGMA user_version').get().user_version), 1);
-    assert.equal(migrate(raw), 5, 'v2 (entry_id NOT NULL) + v3 (memory_pending) + v4 (profile_stats) + v5 (cron_executions P5.2) appliquées');
+    assert.equal(migrate(raw), 6, 'v2 (entry_id NOT NULL) + v3 (memory_pending) + v4 (profile_stats) + v5 (cron_executions P5.2) + v6 (notes) appliquées');
     const rows = raw.prepare('SELECT rowid, seq, entry_id, text FROM entries ORDER BY seq').all();
     assert.deepEqual(rows.map((r) => r.seq), [1, 2, 3]);
     assert.deepEqual(rows.map((r) => r.rowid), [1, 2, 3], 'rowids préservés (content_rowid de entries_fts)');

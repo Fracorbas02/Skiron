@@ -334,6 +334,45 @@ export const MIGRATIONS = [
     }
     return { legacyFile: file, corrupt: false, migratedRows: list.length };
   },
+
+  // v6 — notes de l'agent : mémoire d'archive ILLIMITÉE et recherchable, par profil (src/core/notes.js,
+  // outils MCP vcw_notes_*). Contrairement à MEMORY.md/USER.md (petits, injectés au début de chaque
+  // session), les notes ne sont lues que quand l'agent les cherche : pas de plafond global, seulement
+  // une borne de sécurité par note. FTS5 trigram (insensible casse/accents) sur titre + corps + tags.
+  function v6(db) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS notes (
+        id TEXT PRIMARY KEY,
+        profile TEXT NOT NULL,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        tags TEXT NOT NULL DEFAULT '',
+        source_session_id TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS notes_profile_updated ON notes(profile, updated_at);
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
+        title,
+        body,
+        tags,
+        content='notes',
+        content_rowid='rowid',
+        tokenize='trigram remove_diacritics 1'
+      );
+      CREATE TRIGGER IF NOT EXISTS notes_ai AFTER INSERT ON notes BEGIN
+        INSERT INTO notes_fts(rowid, title, body, tags) VALUES (new.rowid, new.title, new.body, new.tags);
+      END;
+      CREATE TRIGGER IF NOT EXISTS notes_ad AFTER DELETE ON notes BEGIN
+        INSERT INTO notes_fts(notes_fts, rowid, title, body, tags) VALUES ('delete', old.rowid, old.title, old.body, old.tags);
+      END;
+      CREATE TRIGGER IF NOT EXISTS notes_au AFTER UPDATE ON notes BEGIN
+        INSERT INTO notes_fts(notes_fts, rowid, title, body, tags) VALUES ('delete', old.rowid, old.title, old.body, old.tags);
+        INSERT INTO notes_fts(rowid, title, body, tags) VALUES (new.rowid, new.title, new.body, new.tags);
+      END;
+    `);
+  },
 ];
 
 // P5.2 — renomme un fichier JSON legacy APRÈS le COMMIT de la migration qui l'a importé

@@ -427,7 +427,7 @@ test('MCP: tools/list expose vcw_memory_read / vcw_soul_read / vcw_memory_write(
   assert.ok(!wr.inputSchema.required.includes('kind'), 'kind reste optionnel (rétrocompatible)');
   const rd = list.find((t) => t.name === 'vcw_memory_read');
   assert.ok(rd.inputSchema.properties.kind && rd.inputSchema.properties.kind.enum.includes('soul'));
-  assert.deepEqual(rd.inputSchema.required, ['profile']);
+  assert.deepEqual(rd.inputSchema.required, [], 'profile facultatif (défaut : profil du run)');
 });
 
 test('MCP: vcw_memory_read / vcw_soul_read / vcw_memory_write sur chaque kind + validations', async () => {

@@ -648,7 +648,7 @@ test('P4.5 T7 — migration v2→v5 : user_version 5 + table memory_pending (CRU
 
   const h = openStateDb(dir); // applique les migrations v3 + v4 + v5 dans une tx
   try {
-    assert.equal(h.userVersion, 5, 'user_version monté à 5');
+    assert.equal(h.userVersion, MIGRATIONS.length, 'user_version monté à la dernière version');
     const tbl = h.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='memory_pending'").get();
     assert.ok(tbl && tbl.name === 'memory_pending', 'table memory_pending créée');
     // CRUD via les helpers prepare/tx réutilisés
@@ -675,7 +675,7 @@ test('P4.5 T7 — migration v2→v5 : user_version 5 + table memory_pending (CRU
   t.after(() => { try { fs.rmSync(dir2, { recursive: true, force: true }); } catch { /* ignore */ } });
   const h2 = openStateDb(dir2);
   try {
-    assert.equal(h2.userVersion, 5, 'base neuve : user_version 5 directement');
+    assert.equal(h2.userVersion, MIGRATIONS.length, 'base neuve : dernière version directement');
     assert.ok(h2.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='memory_pending'").get());
   } finally {
     h2.close();

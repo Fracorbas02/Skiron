@@ -235,7 +235,7 @@ test('P4.2 unit: addEntry — plafond VIBECODEWEB_MEMORY_MAX_CHARS=50 → add re
   assert.ok(r);
   assert.throws(
     () => addEntry(ctx, 'p4a', 'memory', '§ test\n' + 'x'.repeat(100)),
-    (e) => e.status === 413 && e.code === 'too_large' && /plafond memory dépassé/.test(e.message) && /m[êe]me tour/i.test(e.message) && /compaction automatique/.test(e.message)
+    (e) => e.status === 413 && e.code === 'too_large' && /plafond memory dépassé/.test(e.message) && /il reste \d+ car\./.test(e.message) && /remove/.test(e.message) && /compaction automatique/.test(e.message)
   );
   // rien écrit au-delà du plafond
   const doc = readDoc(ctx, 'p4a', 'memory');
@@ -546,9 +546,9 @@ test('P4.2 MCP: tools/list expose vcw_memory (add|patch|remove) + vcw_memory_wri
   assert.deepEqual(mem.inputSchema.properties.action.enum, ['add', 'patch', 'remove']);
   assert.deepEqual(mem.inputSchema.properties.kind.enum, ['memory', 'user', 'soul']);
   for (const p of ['text', 'find', 'replace', 'contains']) assert.ok(mem.inputSchema.properties[p], `param ${p} présent`);
-  assert.deepEqual(mem.inputSchema.required, ['profile']);
+  assert.deepEqual(mem.inputSchema.required, [], 'profile facultatif (défaut : profil du run)');
   const wr = tools.find((x) => x.name === 'vcw_memory_write');
-  assert.match(wr.description, /ALIAS/i, 'vcw_memory_write documenté comme alias de add');
+  assert.match(wr.description, /compatibilit/i, 'vcw_memory_write documenté comme ancien nom (alias) de add');
 });
 
 test('P4.2 MCP: vcw_memory add/patch/remove via le vrai pont (VCW_RUN_PROFILE=p4a) + alias vcw_memory_write + scoping + anti-injection', async (t) => {
@@ -611,7 +611,7 @@ test('P4.2 MCP: vcw_memory add/patch/remove via le vrai pont (VCW_RUN_PROFILE=p4
   const r15 = callR(responses, 15);
   assert.equal(r15.isError, true);
   assert.match(r15.text, /plafond memory dépassé/, 'plafond VIBECODEWEB_MEMORY_MAX_CHARS=300 → refus 413 explicite');
-  assert.match(r15.text, /m[êe]me tour/i);
+  assert.match(r15.text, /il reste \d+ car\./);
   const r16 = callR(responses, 16);
   assert.equal(r16.isError, true);
   assert.match(r16.text, /action invalide/);

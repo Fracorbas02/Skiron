@@ -61,6 +61,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite'; // F13(a) — snapshot state.db via VACUUM INTO (2e connexion, busy_timeout)
 import { HttpError, RE_ID, wrap, auditCall, sendJson, dataDir, vibeHome } from './mcp.js';
 import { checkWorkdir } from '../core/paths.js';
+import { exportAllNotes, normalizeExportedNote, upsertNoteFromExport, noteFromRow } from '../core/notes.js'; // notes de l'agent (state.db v6)
 
 const FORMAT = 'vibecodeweb-backup';
 const BUNDLE_VERSION = 1;
@@ -74,6 +75,7 @@ const MAX = {
   cronJobs: 500,
   skills: 200,
   agents: 100,
+  notes: 100_000,
 };
 // M9 — même masque que publicTool (src/features/tools.js) : /authorization|api[-_]?key|token|
 // secret|password|credential/i (+ cookie/auth de tools.js) → valeur remplacée par MASKED
@@ -246,6 +248,10 @@ function buildBundle(ctx) {
       if (!m || m.id == null) return m;
       return (typeof store.getSession === 'function' ? store.getSession(m.id) : null) || m;
     });
+  }
+  // Notes de l'agent (table notes de state.db, migration v6) : toutes les notes de tous les profils.
+  if (store && store.db && typeof store.db.prepare === 'function') {
+    try { data.notes = exportAllNotes(store.db); } catch { /* base sans table notes : rien à exporter */ }
   }
   // M9 — jamais de secret (headers d'outils) dans l'export
   if (data.tools !== undefined) data.tools = maskToolsSecrets(data.tools);
@@ -654,6 +660,16 @@ function applySnapshot(ctx, snapDir, manifest) {
         restored.sessions++;
         restored.entries += entries.length;
       }
+      // notes de l'agent (table notes, migration v6) : upsert par id ; un snapshot plus ancien que
+      // la v6 n'a pas de table notes → rien à restaurer. Une note invalide est ignorée (comptée).
+      const hasNotes = con.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'notes'").get();
+      if (hasNotes && ctx.store.db) {
+        restored.notes = 0;
+        restored.notesSkipped = 0;
+        for (const r of con.prepare('SELECT * FROM notes ORDER BY created_at, id').all()) {
+          try { upsertNoteFromExport(ctx.store.db, noteFromRow(r)); restored.notes++; } catch { restored.notesSkipped++; }
+        }
+      }
     } finally {
       try { con.close(); } catch { /* ignore */ }
     }
@@ -819,6 +835,18 @@ function validateBundle(b, ctx) {
       }
       out.data[key] = arr;
     }
+    if (b.data.notes !== undefined) {
+      // notes de l'agent : revalidées une à une AVANT toute écriture (mêmes contrôles qu'à la
+      // création : profil, id, titre, corps, tags, pas de secret ni de caractère invisible)
+      if (!Array.isArray(b.data.notes)) throw new HttpError(400, 'bad_request', 'data.notes doit être un tableau');
+      if (b.data.notes.length > MAX.notes) throw new HttpError(400, 'bad_request', "trop d'éléments dans data.notes");
+      b.data.notes.forEach((n, i) => {
+        try { normalizeExportedNote(n); } catch (e) {
+          throw new HttpError(400, 'bad_request', `data.notes[${i}] : ${String((e && e.message) || e).slice(0, 160)}`);
+        }
+      });
+      out.data.notes = b.data.notes;
+    }
     for (const key of ['settings', 'tools', 'cron', 'kanban', 'gateway', 'pairing']) { // P2.10b — pairing.json (audit B8) est un fichier data comme les autres
       if (b.data[key] === undefined) continue;
       if (typeof b.data[key] !== 'object' || !b.data[key] || Array.isArray(b.data[key])) {
@@ -869,7 +897,7 @@ export function register(ctx) {
   ctx.app.get('/api/backup/export', wrap(ctx, 'GET', '/api/backup/export', async (c) => {
     const bundle = buildBundle(ctx);
     const sessions = bundle.data.sessions ? (Array.isArray(bundle.data.sessions) ? bundle.data.sessions : bundle.data.sessions.sessions || []).length : 0;
-    auditCall(ctx, c.ip, 'backup.export', '-', `sessions:${sessions},profiles:${bundle.profiles.length},skills:${bundle.skills.length}`);
+    auditCall(ctx, c.ip, 'backup.export', '-', `sessions:${sessions},notes:${(bundle.data.notes || []).length},profiles:${bundle.profiles.length},skills:${bundle.skills.length}`);
     const date = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
     c.res.writeHead(200, {
       'Content-Type': 'application/json; charset=utf-8',
@@ -949,6 +977,15 @@ export function register(ctx) {
           ctx.store.insertSession(s); // mode db : UNE tx (meta + entries) ; mode JSON : persist sessions.json
         }
         restored.sessions++;
+      }
+    }
+    // notes de l'agent : upsert par id dans state.db (les notes absentes du bundle sont gardées,
+    // même règle que les sessions)
+    if (v.data.notes && ctx.store && ctx.store.db) {
+      restored.notes = 0;
+      for (const n of v.data.notes) {
+        upsertNoteFromExport(ctx.store.db, n);
+        restored.notes++;
       }
     }
     // F13(b) — RECHARGEMENT EN MÉMOIRE des stores JSON du store principal depuis les fichiers

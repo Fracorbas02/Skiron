@@ -340,18 +340,19 @@ test('F11 — memoryPrefix : snapshot plafonné proprement, blocs [MEMORY]/[USER
   });
   const p = r.memoryPrefix;
   assert.ok(p.length <= MEMORY_SNAPSHOT_MAX_CHARS, `plafond respecté (${p.length} <= ${MEMORY_SNAPSHOT_MAX_CHARS})`);
-  assert.ok(p.startsWith('\n\n[MEMORY]\n'), 'début du bloc [MEMORY]');
-  assert.ok(p.includes('\n[/MEMORY]\n\n[USER]\n'), 'bloc [MEMORY] correctement FERMÉ avant [USER]');
+  assert.ok(p.startsWith('\n\n[MÉMOIRE PERSISTANTE]\n'), 'en-tête du bloc mémoire');
+  assert.ok(p.includes('\n[MEMORY]\n'), 'début du bloc [MEMORY]');
+  assert.ok(p.includes('\n[/MEMORY]\n[USER]\n'), 'bloc [MEMORY] correctement FERMÉ avant [USER]');
   assert.ok(p.endsWith('\n[/USER]\n'), 'bloc [USER] fermé en fin de préfixe');
   const memInner = p.split('[MEMORY]\n')[1].split('\n[/MEMORY]')[0];
   assert.ok(/^M+$/.test(memInner) && memInner.length < 100_000, 'contenu interne du bloc tronqué (pas la balise)');
   // un seul bloc (memory seule, énorme) → fermé aussi
   const r2 = resolveRunOptions({ session: {}, settings: {}, config: {}, soul: '', memorySnapshot: { memory: 'M'.repeat(100_000), user: '', at: 'x' } });
   assert.ok(r2.memoryPrefix.length <= MEMORY_SNAPSHOT_MAX_CHARS);
-  assert.ok(r2.memoryPrefix.startsWith('\n\n[MEMORY]\n') && r2.memoryPrefix.endsWith('\n[/MEMORY]\n'), 'bloc [MEMORY] fermé même seul');
+  assert.ok(r2.memoryPrefix.includes('\n[/MEMORY]\n[USER]\n(vide)\n[/USER]\n') && r2.memoryPrefix.endsWith('\n[/USER]\n'), 'bloc [MEMORY] fermé même énorme, [USER] « (vide) »');
   // petit snapshot → forme exacte inchangée (pas de troncature)
   const r3 = resolveRunOptions({ session: {}, settings: {}, config: {}, soul: '', memorySnapshot: { memory: '§ a\ncorps', user: '§ u\nprofil', at: 'x' } });
-  assert.equal(r3.memoryPrefix, '\n\n[MEMORY]\n§ a\ncorps\n[/MEMORY]\n\n[USER]\n§ u\nprofil\n[/USER]\n');
+  assert.ok(r3.memoryPrefix.endsWith('\n[MEMORY]\n§ a\ncorps\n[/MEMORY]\n[USER]\n§ u\nprofil\n[/USER]\n'), 'petit snapshot : contenu intact');
   // chemin réel : VIBECODEWEB_MEMORY_MAX_CHARS=100000 + gros MEMORY.md → readDoc → snapshot → bloc fermé
   setEnv(t, 'VIBECODEWEB_MEMORY_MAX_CHARS', '100000');
   const { ctx } = unitCtx(t);
@@ -364,7 +365,7 @@ test('F11 — memoryPrefix : snapshot plafonné proprement, blocs [MEMORY]/[USER
   const r4 = resolveRunOptions({ session: {}, settings: {}, config: {}, soul: '', memorySnapshot: snap });
   assert.ok(r4.memoryPrefix.length <= MEMORY_SNAPSHOT_MAX_CHARS, 'préfixe plafonné à 32 000');
   assert.ok(r4.memoryPrefix.includes('\n[/MEMORY]'), 'gros MEMORY.md → bloc [MEMORY]…[/MEMORY] correctement FERMÉ');
-  assert.ok(r4.memoryPrefix.endsWith('[/MEMORY]\n'), 'balise fermante présente en fin de préfixe');
+  assert.ok(r4.memoryPrefix.endsWith('[/USER]\n'), 'balise fermante présente en fin de préfixe');
 });
 
 /* ==================== F9 — vibe.js : --max-price/--max-tokens avec détection de feature ==================== */

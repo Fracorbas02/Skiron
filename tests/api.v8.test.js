@@ -1502,7 +1502,9 @@ test('gateway : /profile — voir, invalide, introuvable, activer (session agent
 
   // un message normal repart bien sur la session au profil choisi
   t = await send('salut profil');
-  assert.match(t, /pong\(salut profil/); // v9.2 : le prompt contient aussi le hint de profil
+  // 1er message de la session au profil : le prompt commence par le bloc mémoire du profil choisi
+  // (le faux vibe ne renvoie que les 60 premiers caractères du prompt)
+  assert.match(t, /pong\(\n\n\[MÉMOIRE PERSISTANTE — profil « testprof »\]/);
 
   t = await send('/profile none');
   assert.match(t, /défaut rétabli/);
@@ -1882,7 +1884,8 @@ test('team §39 : message avec PJ + @mention → PJ écrite 0600 dans le workdir
 
 test('tools install : purge du cache descripteurs MCP « vibecodeweb-tools » (les nouveaux outils vcw_* seront découverts)', async () => {
   // faux cache de descripteurs vibe (clé = fingerprint config, TTL 24 h) : 1 entrée notre serveur + 1 leurre
-  const cacheDir = path.join(vibeHomeDir, 'logs', 'mcp-descriptors', 'unified', 'v2');
+  // emplacement réel du cache de vibe : <HOME>/.vibe/logs/mcp-descriptors (vibeHome() = parent de .vibe)
+  const cacheDir = path.join(vibeHomeDir, '.vibe', 'logs', 'mcp-descriptors', 'unified', 'v2');
   fs.mkdirSync(cacheDir, { recursive: true });
   const mine = path.join(cacheDir, 'aaaa.json');
   const other = path.join(cacheDir, 'bbbb.json');

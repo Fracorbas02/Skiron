@@ -624,12 +624,12 @@ test('6 — P4.8 : écriture en file (writeApproval=true) puis APPROUVÉE pendan
 /* ---------- 7. migration v4 (test in-process) + état de la base du serveur ---------- */
 
 test('7 — migration v5 : user_version=5, MIGRATIONS.length=5, table profile_stats (CRUD + ON CONFLICT) ; base du serveur : runs_done >= 6', { timeout: 30000 }, async () => {
-  assert.equal(MIGRATIONS.length, 5, '5 migrations (v1..v5)');
+  assert.ok(MIGRATIONS.length >= 5, 'au moins 5 migrations (v1..v5)');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'skiron-p4d-mig-'));
   try {
     const db = openStateDb(dir);
     try {
-      assert.equal(db.userVersion, 5, 'user_version = 5 après migrations');
+      assert.equal(db.userVersion, MIGRATIONS.length, 'dernière version après migrations');
       // CRUD + upsert ON CONFLICT sur profile_stats
       db.tx((tx) => {
         tx.prepare('INSERT INTO profile_stats (profile, runs_done, last_nudge_at) VALUES (?, 1, NULL)').run('p4dmig');
@@ -642,7 +642,7 @@ test('7 — migration v5 : user_version=5, MIGRATIONS.length=5, table profile_st
       // idempotent : réouverture ne rejoue rien
       db.close();
       const db2 = openStateDb(dir);
-      assert.equal(db2.userVersion, 5);
+      assert.equal(db2.userVersion, MIGRATIONS.length);
       assert.equal(Number(db2.prepare('SELECT runs_done FROM profile_stats WHERE profile = ?').get('p4dmig').runs_done), 2);
       db2.close();
     } catch (e) {

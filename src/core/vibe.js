@@ -18,7 +18,7 @@ import { assertWorkdir, RE_ID } from './paths.js';
 import { saveSessionMeta } from './store.js'; // P2.2c — saves meta-only (aucun resync d'entries ; store.js n'importe pas vibe, aucun cycle)
 import { createAcpBridge, applySkillsPrefix, runContextEnv } from './vibe-acp.js'; // §16.1.3 — skills préchargées + F6 : contexte du run (env VCW_RUN_*) posé au spawn (helper partagé, aucun cycle : vibe-acp n'importe pas vibe)
 import { resolveSessionRunOptions, resolveRunBudget } from './runopts.js'; // addendum v9 §48.5 (B5) — options de run façon Hermes (module pur) ; P5.5 — resolveRunBudget (budget effectif du run)
-import { readDoc } from './memory.js'; // P4.4 — lecture seule de MEMORY.md/USER.md d'un profil (aucun cycle : memory.js n'importe que paths.js)
+import { readDoc, maxCharsForKind } from './memory.js'; // P4.4 — lecture seule de MEMORY.md/USER.md d'un profil (aucun cycle : memory.js n'importe que paths.js)
 import { readProfileSoul } from '../features/profiles.js'; // §48.5 — SOUL du profil de l'agent (lecture seule ; aucun cycle : profiles.js n'importe que mcp.js → core/config.js)
 
 const STDERR_MAX = 64 * 1024;
@@ -79,13 +79,20 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
       const u = readDoc({ config }, profile, 'user');
       if (typeof u === 'string') user = u;
     } catch { /* idem */ }
-    sess.memorySnapshot = { memory, user, at: new Date().toISOString() };
+    // plafonds du moment, pour afficher la place utilisée dans le bloc mémoire (buildMemoryBlock)
+    let limits;
+    try { limits = { memory: maxCharsForKind('memory'), user: maxCharsForKind('user') }; } catch { limits = undefined; }
+    sess.memorySnapshot = { memory, user, at: new Date().toISOString(), ...(limits ? { limits } : {}) };
     sess.updatedAt = new Date().toISOString();
     try { saveSessionMeta(store, sess); } catch { /* persisté au prochain save meta du run de toute façon */ }
   }
   function runOptsFor(session, opts = {}) {
     ensureMemorySnapshot(session); // P4.4 — capture une fois au 1er run, puis snapshot gelé
-    const runOpts = resolveSessionRunOptions({ config, store, session, gateway: opts.gateway, readSoul });
+    const runOpts = resolveSessionRunOptions({
+      config, store, session, gateway: opts.gateway, readSoul,
+      // source brute du run (VCW_RUN_SOURCE) : sert au mode d'écriture annoncé dans le bloc mémoire
+      runSource: runContextEnv(session, config, opts).VCW_RUN_SOURCE,
+    });
     // P5.5 — budget EFFECTIF du run, résolu ici : explicite/job (opts.maxPrice/maxTokens, ex.
     // job cron ou curator P4.6) > platformBudgets[kind de source] (settings.v9) > budgets
     // global (settings.v9.budgets) > rien. 0 = « pas de budget » → champ non résolu (null),
@@ -232,17 +239,17 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
   function buildArgs(session, text, runId, workdirReal, runOpts, flags, opts = {}) {
     const firstRun = !session.vibeSessionId;
     let prompt = text;
-    // §48.5 — injection du SOUL au premier message du run (session neuve) uniquement
+    // P4.4 — bloc mémoire (consignes + snapshot gelé [MEMORY]/[USER]) : injecté au PREMIER
+    // message de la session uniquement, comme le SOUL — avec --resume, vibe garde ce message
+    // dans son historique (le réinjecter ajoutait une copie par tour). Quel que soit le workdir
+    // (web, gateway, cron) : l'injection passe par le préfixe du prompt, pas par AGENTS.md.
+    if (firstRun && runOpts.memoryPrefix) prompt = runOpts.memoryPrefix + prompt;
+    // §48.5 — injection du SOUL au premier message du run (session neuve) uniquement, AVANT le
+    // bloc mémoire : ordre final = [SOUL] (identité) → mémoire → message
     if (firstRun && runOpts.promptPrefix) prompt = runOpts.promptPrefix + prompt;
-    // P4.4 — bloc [MEMORY]/[USER] du snapshot gelé : injecté à CHAQUE run de la session
-    // (snapshot réutilisé tel quel, jamais relu) — quel que soit le workdir (web, gateway,
-    // cron), puisque l'injection passe par le préfixe du prompt et non par AGENTS.md
-    if (runOpts.memoryPrefix) prompt = runOpts.memoryPrefix + prompt;
     // §16.1.3 — premier run d'une session (!vibeSessionId) : préfixe le prompt des skills
     // préchargées (contenu jamais loggué : elideArgs ne loggue que la longueur du -p)
     prompt = applySkillsPrefix(session, config, prompt, firstRun, logger);
-    // v9.2 — hint de profil (1er run uniquement, comme le SOUL)
-    if (firstRun && runOpts.profileHint) prompt += runOpts.profileHint;
     // v9 vision — images jointes : déposées dans le workdir par server.js ; le CLI headless
     // n'a pas de bloc image, on les mentionne pour que l'agent les lise via read_file
     if (Array.isArray(opts.images) && opts.images.length) {
@@ -313,7 +320,7 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
       'policy=' + runOpts.approvalPolicy,
       'toolsets=' + runOpts.toolGlobs.length,
       'soul=' + (runOpts.promptPrefix ? runOpts.promptPrefix.length + ' car.' : 'non'),
-      'memory=' + (runOpts.memoryPrefix ? runOpts.memoryPrefix.length + ' car.' : 'non'),
+      'memory=' + (runOpts.memoryPrefix && !session.vibeSessionId ? runOpts.memoryPrefix.length + ' car.' : 'non'),
       'budget=' + (runOpts.budget && (runOpts.budget.maxPrice > 0 || runOpts.budget.maxTokens > 0) ? 'oui' : 'non') // P5.5 — montants jamais loggués ici
     ); // jamais de contenu (SOUL, mémoire, prompt, globs) loggué — le spawn loggue le -p élidé
     const runId = crypto.randomUUID();

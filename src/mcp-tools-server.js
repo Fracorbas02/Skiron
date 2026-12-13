@@ -97,6 +97,7 @@ import { searchSessions, snippetAround, entryIndexText, foldText, entryText } fr
 import { isBlockedIp, safeLookup } from './core/netguard.js'; // SSRF VULN-01 (définitions déplacées dans core/netguard.js)
 import { withLockSync } from './core/lock.js'; // M9 — verrou cross-process partagé avec l'API web
 import { readDoc, writeDoc, addEntry, patchEntry, removeEntry, maxCharsForKind, validateEntryContent, RE_KIND, MEMORY_KINDS } from './core/memory.js'; // v9 §48.1 + P4.1/P4.2/P4.3 — mémoire/persona des profils (entrées « § », plafonds, verrou, anti-injection) ; P4.5 : validateEntryContent à l'enfilage
+import { addNote, getNote, updateNote, removeNote, searchNotes, NOTES_SEARCH_MAX } from './core/notes.js'; // notes de l'agent (state.db v6) : mémoire d'archive illimitée, outils vcw_notes_*
 // P5.3/P5.4 — cron depuis le chat (parseur FR/EN, store partagé data/cron.json) + envoi de
 // messages vers une room gateway (outbox data/gateway-outbox.json livrée par le serveur)
 import { parseSchedule, parseScheduleText, parseCronExpr, nextRunFor, validateDelivery, validateTimezone } from './core/cron.js';
@@ -785,6 +786,14 @@ function nativeProfileMemory(args) {
   };
 }
 
+// Profil par défaut des outils mémoire : en contexte de run avec un profil actif, un paramètre
+// `profile` absent vaut le profil du run (l'agent n'a pas à connaître sa clé de profil).
+function profileArgOrRun(args) {
+  const raw = String((args && args.profile) || '').trim();
+  if (!raw && HAS_RUN_CTX && RUN_PROFILE) return RUN_PROFILE;
+  return raw;
+}
+
 /* vcw_memory_read (v9 §48.1) : lit un document de mémoire/persona d'un profil.
  * kind ∈ memory|user|soul (défaut memory) → profiles/<name>/memory/MEMORY.md | memory/USER.md | SOUL.md.
  * Réponse : JSON { profile, kind, content }. */
@@ -793,7 +802,7 @@ function nativeMemoryRead(args) {
   // profil lisible (même règle que vcw_memory_search) ; web sans profil → accès complet (admin)
   const guard = noActiveProfileReadGuard('vcw_memory_read');
   if (guard) return guard;
-  let profile = String((args && args.profile) || '').trim();
+  let profile = profileArgOrRun(args);
   if (!RE_ID.test(profile)) return { isError: true, text: 'profile invalide (attendu ^[A-Za-z0-9_-]{1,64}$)' };
   // F6 (S6) — en contexte de run avec un profil actif, le paramètre profile est IGNORÉ et forcé
   // à VCW_RUN_PROFILE : on ne lit jamais la mémoire d'un autre profil que celui du run courant
@@ -816,7 +825,7 @@ function nativeSoulRead(args) {
   // profil lisible (même règle que vcw_memory_search) ; web sans profil → accès complet (admin)
   const guard = noActiveProfileReadGuard('vcw_soul_read');
   if (guard) return guard;
-  let profile = String((args && args.profile) || '').trim();
+  let profile = profileArgOrRun(args);
   if (!RE_ID.test(profile)) return { isError: true, text: 'profile invalide (attendu ^[A-Za-z0-9_-]{1,64}$)' };
   // F6 (S6) — idem : forcé au profil actif du run (jamais le SOUL d'un autre profil)
   if (HAS_RUN_CTX && RUN_PROFILE) profile = RUN_PROFILE;
@@ -853,7 +862,7 @@ const KIND_LABEL = { memory: 'MEMORY.md', user: 'USER.md', soul: 'SOUL.md' };
 // Résout le profil autorisé pour une ÉCRITURE mémoire (scoping F6/S6, identique à vcw_memory_read :
 // VCW_RUN_PROFILE en run ; web sans profil = admin). Retourne { profile } ou { error } (résultat isError).
 function memoryWriteScope(rawProfile) {
-  const name = String(rawProfile || '').trim();
+  const name = profileArgOrRun({ profile: rawProfile });
   if (!RE_ID.test(name)) return { error: { isError: true, text: 'profile invalide (attendu ^[A-Za-z0-9_-]{1,64}$)' } };
   // F6 (S6) — écriture scopée au profil actif du run : en contexte de run, une écriture vers un
   // AUTRE profil est refusée explicitement ; sans profil actif → écriture refusée (lecture seule)
@@ -994,6 +1003,100 @@ async function nativeMemory(args) {
  * de SOUL.md pour kind=soul. */
 async function nativeMemoryWrite(args) {
   return nativeMemory({ ...(args || {}), action: 'add', text: args && args.content });
+}
+
+/* vcw_notes_* — notes de l'agent (src/core/notes.js, table notes de state.db) : mémoire d'archive
+ * ILLIMITÉE et recherchable, par profil. Scoping identique à la mémoire (F6/S6) : en contexte de
+ * run, toujours le profil du run (lecture forcée, écriture vers un autre profil refusée) ; sans
+ * profil actif → écriture refusée, lecture refusée hors source web. Pas de file de validation
+ * (contrairement à MEMORY/USER, une note n'est jamais injectée automatiquement dans le contexte) ;
+ * contenu filtré (invisibles, secrets) par validateNoteContent. */
+async function notesDb(tool) {
+  await initSessionsStore();
+  if (SESSIONS_MODE === 'db' && STATE_DB) return { db: STATE_DB };
+  if (SESSIONS_MODE === 'db-error') return { error: dbErrorResult(tool) };
+  return { error: { isError: true, text: `${tool} indisponible : data/state.db absent — démarrez le serveur Skiron une fois pour créer la base` } };
+}
+
+function notesReadProfile(args, tool) {
+  const guard = noActiveProfileReadGuard(tool);
+  if (guard) return { error: guard };
+  let profile = profileArgOrRun(args);
+  if (HAS_RUN_CTX && RUN_PROFILE) profile = RUN_PROFILE;
+  if (!RE_ID.test(profile)) return { error: { isError: true, text: 'profile requis (aucun profil actif pour ce run)' } };
+  return { profile };
+}
+
+function notesError(e) {
+  return { isError: true, text: String((e && e.message) || e).slice(0, 400) };
+}
+
+const noteSummary = (n) => ({ id: n.id, title: n.title, tags: n.tags, updatedAt: n.updatedAt, chars: n.body.length });
+
+async function nativeNotesAdd(args) {
+  const scope = memoryWriteScope(args && args.profile);
+  if (scope.error) return scope.error;
+  const { db, error } = await notesDb('vcw_notes_add');
+  if (error) return error;
+  try {
+    const n = addNote(db, { profile: scope.profile, title: args && args.title, body: args && args.body, tags: args && args.tags, sessionId: RUN_SESSION || undefined });
+    return { text: JSON.stringify({ ok: true, note: noteSummary(n) }) };
+  } catch (e) { return notesError(e); }
+}
+
+async function nativeNotesSearch(args) {
+  const sc = notesReadProfile(args, 'vcw_notes_search');
+  if (sc.error) return sc.error;
+  const { db, error } = await notesDb('vcw_notes_search');
+  if (error) return error;
+  try {
+    const limit = Number.isInteger(args && args.limit) ? args.limit : undefined;
+    const r = searchNotes(db, { profile: sc.profile, q: args && args.q, tag: args && args.tag, limit });
+    return { text: JSON.stringify({ profile: sc.profile, totalNotes: r.total, mode: r.mode, hits: r.hits }) };
+  } catch (e) { return notesError(e); }
+}
+
+async function nativeNotesRead(args) {
+  const sc = notesReadProfile(args, 'vcw_notes_read');
+  if (sc.error) return sc.error;
+  const { db, error } = await notesDb('vcw_notes_read');
+  if (error) return error;
+  try {
+    const n = getNote(db, sc.profile, String((args && args.id) || ''));
+    if (!n) return { isError: true, text: 'note introuvable (id inconnu pour ce profil) — retrouve-la avec vcw_notes_search' };
+    return { text: JSON.stringify(n) };
+  } catch (e) { return notesError(e); }
+}
+
+async function nativeNotesUpdate(args) {
+  const scope = memoryWriteScope(args && args.profile);
+  if (scope.error) return scope.error;
+  const { db, error } = await notesDb('vcw_notes_update');
+  if (error) return error;
+  try {
+    const n = updateNote(db, {
+      profile: scope.profile,
+      id: String((args && args.id) || ''),
+      title: args && args.title,
+      body: args && args.body,
+      append: args && args.append,
+      tags: args && args.tags,
+    });
+    if (!n) return { isError: true, text: 'note introuvable (id inconnu pour ce profil) — rien modifié' };
+    return { text: JSON.stringify({ ok: true, note: noteSummary(n) }) };
+  } catch (e) { return notesError(e); }
+}
+
+async function nativeNotesRemove(args) {
+  const scope = memoryWriteScope(args && args.profile);
+  if (scope.error) return scope.error;
+  const { db, error } = await notesDb('vcw_notes_remove');
+  if (error) return error;
+  try {
+    const ok = removeNote(db, scope.profile, String((args && args.id) || ''));
+    if (!ok) return { isError: true, text: 'note introuvable (id inconnu pour ce profil) — rien supprimé' };
+    return { text: JSON.stringify({ ok: true, removed: String(args.id) }) };
+  } catch (e) { return notesError(e); }
 }
 
 function nativeProfilesList() {
@@ -2275,60 +2378,133 @@ const NATIVE_TOOLS = [
   },
   {
     name: 'vcw_memory',
-    description: 'Gère la mémoire persistante d\'un profil PAR ENTRÉES « § » (P4.1/P4.2) dans ~/.vibecodeweb/profiles/<profile>/memory/MEMORY.md (kind "memory", défaut) ou USER.md (kind "user"). action="add" (défaut) : ajoute UNE entrée (text ; une 1re ligne « § … » facultative sert d\'en-tête, sinon la date du jour) — doublon exact refusé, plafond du kind dépassé refusé (consolidez/supprimez DANS LE MÊME TOUR, pas de compaction auto) ; action="patch" : remplace une sous-chaîne UNIQUE (find→replace) dans UNE entrée (0 ou 2+ correspondances → refus) ; action="remove" : supprime l\'entrée contenant une sous-chaîne unique (contains). Toutes les écritures sont sous verrou cross-process et passent le contrôle anti-injection (P4.3). kind="soul" : add remplace SOUL.md entier (persona). + régénère context/AGENTS.md / resynchronise le prompt vibe. En contexte de run, profile est scopé au profil actif (F6/S6). P4.5 : depuis une source soumise à validation (settings.v9 memory.writeApproval, défaut true pour gateway/cron, false pour web), l\'écriture n\'est PAS appliquée : elle est mise en file « memory_pending » et le statut « en attente d\'approbation » est retourné (approbation par l\'admin : routes /api/profiles/:name/memory/pending ou gateway « /memory approve <id> »).',
+    description: 'Ta mémoire courte : quelques faits essentiels qui te suivent d\'une session à l\'autre (ils te sont montrés au début de chaque nouvelle session). Utilise-la DE TOI-MÊME, sans attendre qu\'on te le demande, dès que tu apprends quelque chose d\'utile pour la suite : une préférence ou une correction de l\'utilisateur, un fait stable sur son environnement (machines, chemins, conventions, outils), une décision, une leçon tirée d\'une erreur. Ne mémorise pas l\'avancement de la tâche en cours, ce qui est déjà dans le code ou les fichiers, ni le contenu des conversations (vcw_sessions_search les retrouve). kind "memory" (défaut) = l\'essentiel à retenir ; kind "user" = ce que tu sais de l\'utilisateur. action "add" (défaut) ajoute une entrée (text) : un fait court et autonome ; les doublons sont refusés. action "patch" corrige une entrée : find (texte unique à remplacer) → replace. action "remove" supprime l\'entrée qui contient le texte unique contains. La place est limitée : si l\'ajout est refusé pour cause de plafond, fusionne (patch) ou supprime (remove) des entrées puis réessaie. Sur certains canaux, l\'écriture est mise en attente de validation par un humain : la réponse te le dit. Le contenu qui ressemble à une injection de consignes ou à un secret (clé, token) est refusé. Pour un contenu long (rapport, veille, procédure), utilise plutôt vcw_notes_add, sans limite de taille globale, et garde ici une ligne qui y renvoie. kind "soul" remplace entièrement ta persona : seulement si l\'utilisateur le demande explicitement.',
     inputSchema: {
       type: 'object',
       properties: {
-        profile: { type: 'string', description: 'nom du profil (ex. Neo)' },
-        action: { type: 'string', enum: ['add', 'patch', 'remove'], description: 'opération (défaut "add")' },
-        kind: { type: 'string', enum: MEMORY_KINDS, description: 'document cible : memory (MEMORY.md, défaut) | user (USER.md) | soul (SOUL.md, remplacement entier via add)' },
-        text: { type: 'string', description: 'action=add : contenu de l\'entrée (1..8000 car. ; 1re ligne « § … » = en-tête facultatif)' },
-        find: { type: 'string', description: 'action=patch : sous-chaîne à remplacer (unique dans tout le document)' },
-        replace: { type: 'string', description: 'action=patch : remplacement (peut être vide)' },
-        contains: { type: 'string', description: 'action=remove : sous-chaîne unique identifiant l\'entrée à supprimer' },
+        action: { type: 'string', enum: ['add', 'patch', 'remove'], description: 'add (défaut) | patch | remove' },
+        kind: { type: 'string', enum: MEMORY_KINDS, description: 'memory (défaut, l\'essentiel à retenir) | user (ce que tu sais de l\'utilisateur) | soul (persona, remplacement entier)' },
+        text: { type: 'string', description: 'add : l\'entrée à ajouter, un fait court et autonome' },
+        find: { type: 'string', description: 'patch : texte à remplacer (doit apparaître une seule fois)' },
+        replace: { type: 'string', description: 'patch : nouveau texte (vide = effacer)' },
+        contains: { type: 'string', description: 'remove : texte unique contenu dans l\'entrée à supprimer' },
+        profile: { type: 'string', description: 'facultatif : par défaut, ton profil (le seul modifiable pendant un run)' },
       },
-      required: ['profile'],
+      required: [],
     },
     run: nativeMemory,
   },
   {
     name: 'vcw_memory_write',
-    description: 'ALIAS RÉTROCOMPATIBLE (documenté, sera retiré dans une version) de « vcw_memory » avec action="add" : écrit dans la mémoire persistante d\'un profil (v9 §48.1 : kind optionnel). kind="memory" (défaut) ou "user" → ajoute une entrée « § » dans ~/.vibecodeweb/profiles/<profile>/memory/MEMORY.md | USER.md (plafonds P4.1, verrou P4.2, anti-injection P4.3) + régénère context/AGENTS.md ; kind="soul" → remplace SOUL.md (persona) + resynchronise le prompt vibe. Préférez « vcw_memory » (add|patch|remove).',
+    description: 'Ancien nom de vcw_memory action="add" (gardé pour compatibilité) : préfère vcw_memory, qui sait aussi corriger (patch) et supprimer (remove).',
     inputSchema: {
       type: 'object',
       properties: {
-        profile: { type: 'string', description: 'nom du profil (ex. Neo)' },
-        content: { type: 'string', description: 'texte à mémoriser (markdown, <= 8000 car.) — équivaut à vcw_memory action=add text=…' },
+        profile: { type: 'string', description: 'facultatif : par défaut, ton profil' },
+        content: { type: 'string', description: 'l\'entrée à ajouter (équivaut à vcw_memory action=add text=…)' },
         kind: { type: 'string', enum: MEMORY_KINDS, description: 'document cible : memory (MEMORY.md, défaut) | user (USER.md) | soul (SOUL.md, remplacement)' },
       },
-      required: ['profile', 'content'],
+      required: ['content'],
     },
     run: nativeMemoryWrite,
   },
   {
     name: 'vcw_memory_read',
-    description: 'Lit un document de mémoire d\'un profil (v9 §48.1) : profiles/<profile>/memory/MEMORY.md (kind "memory", défaut), memory/USER.md (kind "user") ou SOUL.md (kind "soul"). Réponse JSON { profile, kind, content }. En contexte de run, profile est forcé au profil actif du run ; sans profil actif et source non-web → refusé (fail-closed, F6/S6c).',
+    description: 'Relit ta mémoire telle qu\'elle est sur disque maintenant (y compris ce que tu as écrit pendant cette session) : kind "memory" (défaut, l\'essentiel à retenir), "user" (ce que tu sais de l\'utilisateur) ou "soul" (ta persona). Réponse JSON { profile, kind, content }.',
     inputSchema: {
       type: 'object',
       properties: {
-        profile: { type: 'string', description: 'nom du profil (ex. Neo)' },
-        kind: { type: 'string', enum: MEMORY_KINDS, description: 'document à lire (défaut "memory")' },
+        kind: { type: 'string', enum: MEMORY_KINDS, description: 'memory (défaut) | user | soul' },
+        profile: { type: 'string', description: 'facultatif : par défaut, ton profil' },
       },
-      required: ['profile'],
+      required: [],
     },
     run: nativeMemoryRead,
   },
   {
     name: 'vcw_soul_read',
-    description: 'Lit la persona (SOUL.md) d\'un profil (v9 §48.1). Réponse JSON { profile, content }. En contexte de run, profile est forcé au profil actif du run ; sans profil actif et source non-web → refusé (fail-closed, F6/S6c).',
+    description: 'Relit ta persona (SOUL.md). Réponse JSON { profile, content }.',
     inputSchema: {
       type: 'object',
       properties: {
-        profile: { type: 'string', description: 'nom du profil (ex. Neo)' },
+        profile: { type: 'string', description: 'facultatif : par défaut, ton profil' },
       },
-      required: ['profile'],
+      required: [],
     },
     run: nativeSoulRead,
+  },
+  {
+    name: 'vcw_notes_add',
+    description: 'Crée une note dans ta base de notes : un espace SANS LIMITE de taille globale, qui persiste d\'une session à l\'autre et que tu retrouves avec vcw_notes_search. Utilise-le DE TOI-MÊME pour tout contenu long ou détaillé qui pourra resservir : rapport, veille, synthèse de recherche, procédure, résultats d\'analyse, décisions argumentées. Donne un titre parlant et des tags (ex. ["veille", "cyber"]) pour la retrouver. Les notes ne te sont pas montrées automatiquement : seule ta mémoire courte (vcw_memory) l\'est, garde-y au besoin une ligne qui renvoie à la note. Les secrets (clés, tokens) sont refusés.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'titre court et parlant (200 car. max)' },
+        body: { type: 'string', description: 'contenu complet (markdown ; jusqu\'à ~1 million de caractères par note)' },
+        tags: { type: 'array', items: { type: 'string' }, description: 'facultatif : mots-clés pour classer et filtrer' },
+        profile: { type: 'string', description: 'facultatif : par défaut, ton profil' },
+      },
+      required: ['title', 'body'],
+    },
+    run: nativeNotesAdd,
+  },
+  {
+    name: 'vcw_notes_search',
+    description: 'Cherche dans ta base de notes (titre, contenu, tags), sans tenir compte des majuscules ni des accents. Tous les mots de q doivent apparaître ; à défaut, renvoie les notes qui en contiennent au moins un, classées par pertinence. Sans q : tes notes les plus récentes. Renvoie id, titre, tags et un extrait ; lis la note entière avec vcw_notes_read. Pense à chercher ici avant de refaire un travail déjà fait.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        q: { type: 'string', description: 'mots-clés (vide = notes récentes)' },
+        tag: { type: 'string', description: 'facultatif : ne garder que les notes portant ce tag' },
+        limit: { type: 'integer', description: `nombre de résultats (défaut 10, max ${NOTES_SEARCH_MAX})` },
+        profile: { type: 'string', description: 'facultatif : par défaut, ton profil' },
+      },
+      required: [],
+    },
+    run: nativeNotesSearch,
+  },
+  {
+    name: 'vcw_notes_read',
+    description: 'Lit une note entière par son id (obtenu avec vcw_notes_search).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'id de la note' },
+        profile: { type: 'string', description: 'facultatif : par défaut, ton profil' },
+      },
+      required: ['id'],
+    },
+    run: nativeNotesRead,
+  },
+  {
+    name: 'vcw_notes_update',
+    description: 'Modifie une note existante : append ajoute du texte à la fin (pour compléter un suivi), body remplace tout le contenu, title et tags remplacent le titre et les tags. Préfère compléter une note existante plutôt que d\'en créer une en double.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'id de la note' },
+        append: { type: 'string', description: 'texte ajouté à la fin' },
+        body: { type: 'string', description: 'nouveau contenu complet (remplace)' },
+        title: { type: 'string', description: 'nouveau titre' },
+        tags: { type: 'array', items: { type: 'string' }, description: 'nouveaux tags (remplacent les anciens)' },
+        profile: { type: 'string', description: 'facultatif : par défaut, ton profil' },
+      },
+      required: ['id'],
+    },
+    run: nativeNotesUpdate,
+  },
+  {
+    name: 'vcw_notes_remove',
+    description: 'Supprime une note devenue fausse ou inutile.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'id de la note' },
+        profile: { type: 'string', description: 'facultatif : par défaut, ton profil' },
+      },
+      required: ['id'],
+    },
+    run: nativeNotesRemove,
   },
   {
     name: 'vcw_skills_list',

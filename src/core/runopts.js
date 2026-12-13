@@ -3,8 +3,7 @@
 // des outils natifs du pont MCP depuis src/mcp-tools-server.js — le graphe d'imports de
 // mcp-tools-server.js n'atteint ni runopts.js ni store.js) → testable à l'unité :
 //   - resolveRunOptions({ session, settings, config, soul, memorySnapshot?, logger? })
-//       → { source, approvalPolicy, toolGlobs:[], promptPrefix, memoryPrefix, profileHint,
-//           toolsetFailClosed }
+//       → { source, approvalPolicy, toolGlobs:[], promptPrefix, memoryPrefix, toolsetFailClosed }
 //       (`logger` est optionnel et purement injecté — le module reste sans I/O : quand un
 //        toolset est défini pour la source mais que TOUS ses globs sont invalides, on retombe
 //        en FAIL-CLOSED sur NATIVE_READONLY_TOOLS et on loggue l'événement via logger.warn)
@@ -45,17 +44,15 @@
 //                     ? ("\n\n[SOUL]\n" + soul + "\n[/SOUL]\n").slice(0, 8000) : ''
 //                     → injecté sur le PREMIER message du run uniquement (même pattern que
 //                       applySkillsPrefix : 1er run de la session, !session.vibeSessionId).
-//   memoryPrefix    = bloc P4.4 construit depuis `memorySnapshot` ({ memory, user, at } — snapshot
-//                     GELÉ capturé une fois au premier run et stocké sur la session par les ponts
-//                     vibe.js / vibe-acp.js via readDoc) :
-//                     "[MEMORY]\n…\n[/MEMORY]" + "[USER]\n…\n[/USER]" (plafonné à
-//                     MEMORY_SNAPSHOT_MAX_CHARS — F11 : troncature PROPRE, chaque bloc reste
-//                     correctement fermé [/TAG] même si le contenu dépasse le plafond : on coupe
-//                     le contenu INTERNE du bloc, jamais la balise fermante), '' si aucune des
-//                     deux mémoires n'est non vide.
-//                     → injecté dans le préfixe du prompt à CHAQUE run de la session (le snapshot
-//                       gelé est réutilisé, JAMAIS relu depuis le disque) : la mémoire écrite en
-//                       cours de session n'apparaît que dans la session suivante.
+//   memoryPrefix    = bloc mémoire P4.4 (buildMemoryBlock) : en-tête qui explique à l'agent ce
+//                     qu'est sa mémoire, la place utilisée, comment et QUAND la mettre à jour
+//                     (vcw_memory), selon le mode d'écriture réel du canal (direct / validation
+//                     humaine / lecture seule), puis les blocs [MEMORY]…[/MEMORY] et
+//                     [USER]…[/USER] du snapshot GELÉ (« (vide) » si vide). Produit dès que la
+//                     session a un profil ; '' sinon (et sans snapshot). Plafonné à
+//                     MEMORY_SNAPSHOT_MAX_CHARS, balises toujours fermées (F11).
+//                     → injecté au PREMIER message de la session uniquement (comme le SOUL) :
+//                       avec --resume, vibe garde ce message dans son historique.
 //
 // Sécurité : validation stricte partout (whitelists, regex), aucune confiance dans les
 // settings lus sur disque (ils peuvent être édités à la main ou restaurés d'un backup) :
@@ -127,6 +124,8 @@ export const NATIVE_READONLY_TOOLS = [
   'vcw_kanban_read',
   'vcw_profiles_list',
   'vcw_cron_list',
+  'vcw_notes_search', // notes de l'agent (lecture)
+  'vcw_notes_read',
 ];
 // préfixe sous lequel vibe voit les outils du pont MCP dans --enabled-tools :
 // 'mcp__<SERVER_NAME>__<outil>' avec SERVER_NAME = 'vibecodeweb-tools'
@@ -200,6 +199,136 @@ function sanitizeWriteApproval(v) {
 
 function asObj(v) {
   return v && typeof v === 'object' && !Array.isArray(v) ? v : null;
+}
+
+/* ================= Bloc mémoire du 1er message (P4.4, version « auto-explicative ») =================
+ * Le bloc injecté au PREMIER message d'une session (jamais aux suivants : avec --resume, vibe garde
+ * déjà ce message dans l'historique ; le réinjecter à chaque tour accumulait une copie par message)
+ * dit à l'agent :
+ *   - que c'est SA mémoire longue, figée au début de la session, et combien de place il reste ;
+ *   - comment la modifier (vcw_memory add|patch|remove, kind memory|user) et QUAND le faire de
+ *     lui-même, sans qu'on le lui demande (quoi retenir / quoi ne pas retenir) ;
+ *   - le mode d'écriture réel du canal : direct, soumis à validation humaine (P4.5), ou lecture
+ *     seule (toolset de la source sans vcw_memory).
+ * Il est présent même quand la mémoire est vide (sinon un profil neuf ne commence jamais à
+ * mémoriser). Les consignes de fond sont AUSSI dans la description de l'outil vcw_memory
+ * (src/mcp-tools-server.js), envoyée au modèle à chaque appel : elles survivent à une compaction
+ * de l'historique, contrairement à ce bloc. */
+const MCP_PREFIX_FOR_MEMORY = 'mcp__vibecodeweb-tools__';
+
+// Même règle que writeApprovalFor (src/mcp-tools-server.js, qui reste l'autorité à l'écriture) :
+// booléen global, sinon map { clé: bool } testée sur le kind de source puis la source brute
+// (VCW_RUN_SOURCE) ; défaut : web → écriture directe, toute autre source → validation.
+// Dupliquée ici car runopts.js ne peut pas importer la logique du pont sans cycle d'imports.
+export function memoryWriteApproval(v9, sourceKind, rawSource) {
+  const mem = asObj(asObj(v9) && v9.memory);
+  const map = mem ? mem.writeApproval : undefined;
+  if (typeof map === 'boolean') return map;
+  const o = asObj(map);
+  if (o) {
+    for (const key of [String(sourceKind || ''), String(rawSource || '')]) {
+      if (key && typeof o[key] === 'boolean') return o[key];
+    }
+  }
+  const k = String(sourceKind || 'none');
+  return !(k === 'web' || k === 'none');
+}
+
+// Kind de source d'une session, aligné sur runSourceKind du pont : gateway > cron > source connue
+// > 'other' ; pas de source = 'web'.
+export function memorySourceKind(session) {
+  const sess = asObj(session) || {};
+  if (sess.gateway) return 'gateway';
+  if (sess.cronJobId) return 'cron';
+  const s = typeof sess.source === 'string' ? sess.source : '';
+  if (!s) return 'web';
+  if (s === 'web' || s === 'gateway' || s === 'cron') return s;
+  return 'other';
+}
+
+// L'outil vcw_memory est-il activable avec ce toolset ? (toolGlobs vide = aucun --enabled-tools
+// = tous les outils actifs). En pratique isUnsafeToolGlob filtre tout glob qui matche un outil
+// d'écriture : une source avec toolset est donc toujours en lecture seule.
+function toolEnabled(toolGlobs, name) {
+  if (!Array.isArray(toolGlobs) || toolGlobs.length === 0) return true;
+  return toolGlobs.some((g) => {
+    let re;
+    try { re = globToRegExp(g); } catch { return false; }
+    return re.test(name) || re.test(MCP_PREFIX_FOR_MEMORY + name);
+  });
+}
+const memoryToolEnabled = (toolGlobs) => toolEnabled(toolGlobs, 'vcw_memory');
+
+const fmtInt = (n) => String(Math.max(0, Math.floor(n))).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+
+function memoryUsage(label, content, limit) {
+  const used = content.length;
+  return typeof limit === 'number' && Number.isFinite(limit) && limit > 0
+    ? `${label} ${fmtInt(used)}/${fmtInt(limit)} car.`
+    : `${label} ${fmtInt(used)} car.`;
+}
+
+/**
+ * Construit le bloc mémoire du 1er message. Pure.
+ * @param {object} a
+ * @param {string} [a.profile]   nom du profil ('' si inconnu)
+ * @param {object} a.snapshot    { memory, user, at, limits?: { memory, user } }
+ * @param {'direct'|'approval'|'readonly'} a.writeMode
+ * @returns {string} bloc ('\n\n' en tête, '\n' en fin), plafonné à MEMORY_SNAPSHOT_MAX_CHARS ;
+ *   chaque bloc [MEMORY]/[USER] reste correctement fermé (on tronque le CONTENU, jamais la balise).
+ */
+export function buildMemoryBlock({ profile, snapshot, writeMode, notesSearch = true }) {
+  const snap = asObj(snapshot) || {};
+  const mem = typeof snap.memory === 'string' ? snap.memory : '';
+  const usr = typeof snap.user === 'string' ? snap.user : '';
+  const limits = asObj(snap.limits) || {};
+  const who = profile && RE_ID.test(profile) ? ` — profil « ${profile} »` : '';
+
+  const lines = [
+    `[MÉMOIRE PERSISTANTE${who}]`,
+    'Voici ta mémoire courte (les faits essentiels), qui persiste d\'une session à l\'autre, dans son état au début de cette session ' +
+      `(${memoryUsage('MEMORY', mem, limits.memory)} · ${memoryUsage('USER', usr, limits.user)}). ` +
+      'Elle est figée : ce que tu y changes sera visible à la prochaine session.',
+  ];
+  if (writeMode === 'readonly') {
+    lines.push('Sur ce canal, ta mémoire est en lecture seule : tu ne peux pas la modifier.');
+  } else {
+    lines.push(
+      'Tiens-la à jour TOI-MÊME, sans attendre qu\'on te le demande, avec l\'outil vcw_memory ' +
+        '(action add | patch | remove ; kind "memory" pour l\'essentiel à retenir, "user" pour ce que tu sais de l\'utilisateur).'
+    );
+    if (writeMode === 'approval') {
+      lines.push('Sur ce canal, tes écritures sont mises en attente et appliquées après validation par un humain.');
+    }
+    lines.push(
+      'À retenir : préférences et corrections de l\'utilisateur, faits stables sur son environnement ' +
+        '(machines, chemins, conventions, outils), décisions prises, leçons tirées d\'une erreur.',
+      'À ne pas retenir : l\'avancement de la tâche en cours, ce qui se retrouve dans le code ou les fichiers, ' +
+        'le contenu des conversations (retrouvable avec vcw_sessions_search).',
+      'Une entrée = un fait court et autonome. Plafond atteint : fusionne (patch) ou supprime (remove) avant d\'ajouter.',
+      'Pour un contenu long ou détaillé (rapport, veille, procédure, résultats d\'analyse), utilise tes notes : ' +
+        'vcw_notes_add (sans limite de taille globale, recherchable avec vcw_notes_search) ; garde seulement ' +
+        'dans cette mémoire l\'essentiel et, si utile, une ligne qui renvoie à la note.'
+    );
+  }
+  // notes (vcw_notes_*) : en écriture, les notes ne passent pas par la file de validation (elles ne
+  // sont jamais injectées automatiquement) ; en lecture seule, on ne cite la recherche que si le
+  // toolset du canal l'autorise.
+  if (writeMode !== 'readonly') {
+    lines.push('Avant de refaire un travail, cherche s\'il existe déjà dans tes notes (vcw_notes_search).');
+  } else if (notesSearch) {
+    lines.push('Tu peux chercher dans tes notes avec vcw_notes_search et les lire avec vcw_notes_read.');
+  }
+  const header = '\n\n' + lines.join('\n') + '\n';
+
+  // contenu des deux blocs, tronqué proprement pour tenir dans le plafond global
+  const blocs = [['MEMORY', mem.trim() ? mem : '(vide)'], ['USER', usr.trim() ? usr : '(vide)']];
+  const overhead = (tag) => `[${tag}]\n`.length + `\n[/${tag}]`.length;
+  const fixed = header.length + '\n'.length * (blocs.length - 1) + '\n'.length
+    + blocs.reduce((n, b) => n + overhead(b[0]), 0);
+  const perBloc = Math.max(0, Math.floor((MEMORY_SNAPSHOT_MAX_CHARS - fixed) / blocs.length));
+  const parts = blocs.map(([tag, content]) => `[${tag}]\n${Array.from(content).slice(0, perBloc).join('')}\n[/${tag}]`);
+  return header + parts.join('\n') + '\n';
 }
 
 /* ================= P5.5 — budgets par source et par job (audit ligne 335) =================
@@ -291,10 +420,10 @@ export function resolveRunBudget(args = {}) {
  *                                        sur la session par resolveSessionRunOptions
  * @param {object}  [args.logger] logger optionnel (méthode warn) — fail-closed toolset uniquement
  * @returns {{ source:string, approvalPolicy:string, toolGlobs:string[], promptPrefix:string,
- *             memoryPrefix:string, profileHint:string, toolsetFailClosed:boolean }}
+ *             memoryPrefix:string, toolsetFailClosed:boolean }}
  */
 export function resolveRunOptions(args = {}) {
-  const { session, settings, config, soul, memorySnapshot, logger } = args || {}; // null safe
+  const { session, settings, config, soul, memorySnapshot, runSource, logger } = args || {}; // null safe
   const sess = asObj(session) || {};
   const st = asObj(settings) || {};
   const cfg = asObj(config) || {};
@@ -366,45 +495,24 @@ export function resolveRunOptions(args = {}) {
     promptPrefix = ('\n\n[SOUL]\n' + s + '\n[/SOUL]\n').slice(0, SOUL_MAX_CHARS);
   }
 
-  // P4.4 — memoryPrefix : bloc [MEMORY]/[USER] construit depuis le snapshot gelé
-  // (memorySnapshot = { memory, user, at }, capturé UNE FOIS au premier run par les ponts
-  // vibe.js / vibe-acp.js via readDoc et stocké sur la session) ; plafonné à
-  // MEMORY_SNAPSHOT_MAX_CHARS. La mémoire écrite en cours de session n'apparaît que dans
-  // la session suivante : le snapshot est réutilisé tel quel, JAMAIS relu depuis le disque.
+  // P4.4 — memoryPrefix : bloc mémoire « auto-explicatif » (buildMemoryBlock) construit depuis le
+  // snapshot gelé (memorySnapshot = { memory, user, at, limits? }, capturé UNE FOIS au premier run
+  // par les ponts vibe.js / vibe-acp.js et stocké sur la session). Produit dès que la session a un
+  // profil (même mémoire vide) ou qu'un snapshot est fourni. Les ponts ne l'injectent qu'au
+  // PREMIER message de la session (comme le SOUL). Il remplace l'ancien « profileHint ».
   let memoryPrefix = '';
   const snap = asObj(memorySnapshot);
-  if (snap) {
-    const mem = typeof snap.memory === 'string' ? snap.memory : '';
-    const usr = typeof snap.user === 'string' ? snap.user : '';
-    const blocs = [];
-    if (mem.trim()) blocs.push(['MEMORY', mem]);
-    if (usr.trim()) blocs.push(['USER', usr]);
-    if (blocs.length) {
-      // F11 — troncature PROPRE à MEMORY_SNAPSHOT_MAX_CHARS : chaque bloc [TAG]…[/TAG] reste
-      // CORRECTEMENT FERMÉ même si le contenu dépasse le plafond global (on coupe le CONTENU
-      // INTERNE du bloc, jamais la balise fermante ; coupe au point de code via Array.from,
-      // jamais au milieu d'une paire UTF-16). Par construction le préfixe fait au plus
-      // MEMORY_SNAPSHOT_MAX_CHARS car. (perBloc = floor((plafond - overhead) / nbBlocs)).
-      const lead = '\n\n'.length;
-      const sep = '\n\n'.length;
-      const trail = '\n'.length;
-      const overhead = (tag) => `[${tag}]\n`.length + `\n[/${tag}]`.length;
-      const fixed = lead + trail + sep * (blocs.length - 1) + blocs.reduce((n, b) => n + overhead(b[0]), 0);
-      const perBloc = Math.max(0, Math.floor((MEMORY_SNAPSHOT_MAX_CHARS - fixed) / blocs.length));
-      const parts = blocs.map(([tag, content]) => `[${tag}]\n${Array.from(content).slice(0, perBloc).join('')}\n[/${tag}]`);
-      memoryPrefix = '\n\n' + parts.join('\n\n') + '\n';
-    }
+  const rawProfile = typeof sess.profile === 'string' && sess.profile ? sess.profile
+    : typeof sess.agent === 'string' ? sess.agent : '';
+  const profile = RE_ID.test(rawProfile) ? rawProfile : '';
+  if (profile || snap) {
+    const writeMode = !memoryToolEnabled(toolGlobs)
+      ? 'readonly'
+      : memoryWriteApproval(v9, memorySourceKind(sess), runSource) ? 'approval' : 'direct';
+    memoryPrefix = buildMemoryBlock({ profile, snapshot: snap || {}, writeMode, notesSearch: toolEnabled(toolGlobs, 'vcw_notes_search') });
   }
 
-  // v9.2 — hint de profil : l'agent connaît sa clé de profil sans appeler vcw_profiles_list
-  // (injecté au premier run uniquement, comme le SOUL)
-  let profileHint = '';
-  const agent = typeof sess.agent === 'string' ? sess.agent : '';
-  if (agent && RE_ID.test(agent)) {
-    profileHint = `\n\n[Profil Skiron : « ${agent} » — pour vcw_memory_read / vcw_memory_write / vcw_soul_read / vcw_profile_memory, passe profile="${agent}".]`;
-  }
-
-  return { source, approvalPolicy, toolGlobs, promptPrefix, memoryPrefix, profileHint, toolsetFailClosed };
+  return { source, approvalPolicy, toolGlobs, promptPrefix, memoryPrefix, toolsetFailClosed };
 }
 
 /**
@@ -420,7 +528,7 @@ export function resolveRunOptions(args = {}) {
  * Toujours pure (readSoul/logger injectés) : aucun import, aucune I/O directe.
  */
 export function resolveSessionRunOptions(args = {}) {
-  const { config, store, settings, session, gateway, readSoul, memorySnapshot, logger } = args || {}; // null safe
+  const { config, store, settings, session, gateway, readSoul, memorySnapshot, runSource, logger } = args || {}; // null safe
   const st = settings !== undefined ? settings : (store && typeof store.getSettings === 'function' ? store.getSettings() : {});
   const sess = asObj(session) || {};
 
@@ -444,7 +552,7 @@ export function resolveSessionRunOptions(args = {}) {
   // memorySnapshot explicite en argument prime (utile pour les tests unitaires)
   const snap = memorySnapshot !== undefined ? memorySnapshot : eff.memorySnapshot;
 
-  return resolveRunOptions({ session: eff, settings: st, config, soul, memorySnapshot: snap, logger });
+  return resolveRunOptions({ session: eff, settings: st, config, soul, memorySnapshot: snap, runSource, logger });
 }
 
 /**

@@ -13,3 +13,7 @@ node_modules/
 
 # --- Logs ---
 *.log
+
+# rapports d'audit / de branche : documents de travail, non versionnés
+docs/AUDIT-*.md
+docs/RAPPORT-*.md

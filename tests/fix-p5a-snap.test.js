@@ -516,3 +516,39 @@ test('db.js — onBeforeMigrate : appelé avant chaque migration d\'une base pr�
   assert.equal(h2.userVersion, MIGRATIONS.length, 'openStateDb(dataDir) sans opts migre normalement');
   h2.close();
 });
+
+/* ============ Notes de l'agent (state.db v6) : export / restore de bundle / restore de snapshot ============ */
+test('notes — export de bundle, restore de snapshot (note supprimée revenue), restore de bundle (upsert, invalide → 400)', async (t) => {
+  const { addNote, removeNote, getNote } = await import('../src/core/notes.js');
+  const h = await setup(t);
+  // l'agent écrit via le pont MCP dans le même state.db (WAL multi-process) : on fait pareil
+  const side = openStateDb(h.data());
+  t.after(() => { try { side.close(); } catch { /* ignore */ } });
+  const n = addNote(side, { profile: 'neo', title: 'Rapport de veille', body: 'Contenu détaillé du rapport.', tags: ['veille'] });
+
+  const exp = await h.api('GET', '/api/backup/export');
+  assert.equal(exp.status, 200, exp.text);
+  assert.ok(Array.isArray(exp.json.data.notes), 'data.notes exporté');
+  assert.deepEqual(exp.json.data.notes.map((x) => x.id), [n.id]);
+
+  const snap = await h.api('POST', '/api/snapshots', { reason: 'avant-suppr-note' });
+  assert.equal(snap.status, 201, snap.text);
+  assert.equal(removeNote(side, 'neo', n.id), true);
+  const rs = await h.api('POST', `/api/snapshots/${snap.json.snapshot.id}/restore`);
+  assert.equal(rs.status, 200, rs.text);
+  assert.equal(getNote(side, 'neo', n.id).body, 'Contenu détaillé du rapport.', 'note revenue du snapshot');
+  assert.equal(rs.json.restored.notes, 1, rs.text);
+
+  const bundle = exp.json;
+  bundle.data.notes[0].body = 'Version restaurée depuis le bundle.';
+  const rb = await h.api('POST', '/api/backup/restore', bundle);
+  assert.equal(rb.status, 200, rb.text);
+  assert.equal(rb.json.restored.notes, 1);
+  assert.equal(getNote(side, 'neo', n.id).body, 'Version restaurée depuis le bundle.');
+
+  bundle.data.notes[0].body = 'fuite ghp_abcdefghijklmnopqrstuvwx';
+  const bad = await h.api('POST', '/api/backup/restore', bundle);
+  assert.equal(bad.status, 400, bad.text);
+  assert.match(bad.text, /data\.notes\[0\]/);
+  assert.equal(getNote(side, 'neo', n.id).body, 'Version restaurée depuis le bundle.', 'rien écrit sur bundle invalide');
+});

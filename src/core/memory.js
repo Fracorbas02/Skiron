@@ -315,12 +315,14 @@ const RE_SOUL_TAG = /\[\/?soul\]/i;
 const RE_FAKE_SYSTEM_HEADER = /(^|\n)[ \t]*system[ \t]*:|\[system\]/i;
 // Secrets : clés API usuelles (sk-…, AIza…, ghp_/gho_/ghu_/ghs_/ghr_…, github_pat_…, xoxb-… Slack),
 // « Bearer <token> », blocs PEM « -----BEGIN … PRIVATE KEY----- ».
+// « Bearer » exige au moins 16 caractères de token : une note comme « rate-limit Bearer 20/60s/IP »
+// n'est pas un secret (faux positif qui bloquait la migration d'une mémoire réelle).
 // F7 (relecteur verify-p4) — chaque préfixe est ANCRÉ sur une boundary : début de chaîne OU
 // caractère NON [A-Za-z0-9] juste avant le préfixe. Ainsi « disk-20260101 » ou
 // « task-abcdef12 » ne matchent plus « sk-… » (le caractère avant « sk- » y est alphanumérique),
 // tandis qu'un vrai secret en début de chaîne ou après un séparateur est toujours détecté.
 const RE_SECRET =
-  /(?:^|[^A-Za-z0-9])(?:sk-[A-Za-z0-9][A-Za-z0-9_-]{7,}|AIza[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{8,}|Bearer\s+[A-Za-z0-9._~+/=-]{8,}|-----BEGIN[ A-Z0-9]*PRIVATE KEY-----)/i;
+  /(?:^|[^A-Za-z0-9])(?:sk-[A-Za-z0-9][A-Za-z0-9_-]{7,}|AIza[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{8,}|Bearer\s+[A-Za-z0-9._~+/=-]{16,}|-----BEGIN[ A-Z0-9]*PRIVATE KEY-----)/i;
 
 /**
  * Contrôle anti-injection (P4.3) — appelé par TOUTE écriture (addEntry/patchEntry, writeDoc/PUT,
@@ -349,6 +351,30 @@ export function validateEntryContent(text) {
   }
   if (RE_SECRET.test(text)) {
     throw duck(400, 'bad_request', 'contenu refusé (P4.3) : secret détecté (clé API type sk-…/AIza…/ghp_…/xoxb-…, « Bearer … », bloc PEM « -----BEGIN … PRIVATE KEY----- »)');
+  }
+  return true;
+}
+
+/**
+ * Contrôle du contenu d'une NOTE (src/core/notes.js) — plus léger que validateEntryContent :
+ *   - refuse les caractères Unicode invisibles/format (Cf, dont bidi) ;
+ *   - refuse tout ce qui ressemble à un secret (clé API, « Bearer … », PEM) : rien de tel ne doit
+ *     être stocké durablement ni ressortir dans un résultat de recherche.
+ * Les motifs d'« injection » (« ignore previous instructions »…), les balises [SOUL] et
+ * « system: » ne sont PAS refusés : une note n'est jamais injectée automatiquement dans le
+ * contexte (elle n'est lue que sur recherche explicite, comme un résultat web_fetch), et une note
+ * légitime peut en parler (veille sécurité sur l'injection de prompt, extrait de config YAML…).
+ * @returns {true}
+ */
+export function validateNoteContent(text) {
+  if (typeof text !== 'string') {
+    throw duck(400, 'bad_request', 'contenu invalide (chaîne requise)');
+  }
+  if (RE_INVISIBLE.test(text)) {
+    throw duck(400, 'bad_request', 'contenu refusé : caractère Unicode invisible/format détecté (U+200B-200F, U+202A-202E, U+2060-2064, U+FEFF…)');
+  }
+  if (RE_SECRET.test(text)) {
+    throw duck(400, 'bad_request', 'contenu refusé : secret détecté (clé API type sk-…/AIza…/ghp_…/xoxb-…, « Bearer … », bloc PEM) — ne stocke jamais de secret, décris-le sans sa valeur');
   }
   return true;
 }
@@ -490,7 +516,10 @@ export function addEntry(ctx, profile, kind, text) {
       throw duck(
         413,
         'too_large',
-        `plafond ${kind} dépassé : le document ferait ${next.length} car. > ${maxChars} max (VIBECODEWEB_${kind === 'memory' ? 'MEMORY' : 'USER'}_MAX_CHARS) — consolidez ou supprimez une entrée DANS LE MÊME TOUR (vcw_memory patch/remove), aucune compaction automatique`
+        `plafond ${kind} dépassé : ${rel} fait ${current.length}/${maxChars} car. (il reste ${Math.max(0, maxChars - current.length)} car.) ` +
+          `et le document ferait ${next.length} car. avec cette entrée — rien écrit. Raccourcis l'entrée, ou libère de la place ` +
+          `(vcw_memory action "remove" avec contains, ou "patch" pour fusionner/raccourcir une entrée), puis réessaie. ` +
+          `Aucune compaction automatique (plafond : VIBECODEWEB_${kind === 'memory' ? 'MEMORY' : 'USER'}_MAX_CHARS).`
       );
     }
     if (next.length > MAX_DOC_CHARS) {
@@ -596,7 +625,15 @@ export function removeEntry(ctx, profile, kind, opts) {
     let next;
     if (isEntryDoc(current) || current.trim() === '') {
       const entries = parseEntries(current);
-      const matching = entries.filter((e) => entryText(e).includes(contains));
+      let matching = entries.filter((e) => entryText(e).includes(contains));
+      // repli tolérant : aucune correspondance exacte → même recherche sans tenir compte de la
+      // casse ni des espaces multiples (« entrée de test » trouve « Entrée de test ») ; reste
+      // soumis à l'unicité (0 ou 2+ → refus)
+      if (matching.length === 0) {
+        const norm = (x) => String(x).toLocaleLowerCase('fr').replace(/\s+/g, ' ');
+        const needle = norm(contains);
+        matching = entries.filter((e) => norm(entryText(e)).includes(needle));
+      }
       if (matching.length === 0) {
         throw duck(400, 'bad_request', `remove : aucune entrée ne contient « ${contains.slice(0, 60)} » dans ${rel} du profil « ${profile} » — rien écrit`);
       }

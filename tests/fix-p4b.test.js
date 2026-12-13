@@ -327,7 +327,7 @@ test('P4.4 — injection quel que soit le workdir : session importée (workdir �
 
 /* ---------- T3 — snapshot gelé : écriture mémoire entre deux runs ---------- */
 
-test('P4.4 — snapshot gelé : PUT memory entre deux runs → le 2e run (--resume) n’injecte PAS le nouveau contenu', async () => {
+test('P4.4 — snapshot gelé : PUT memory entre deux runs → le 2e run (--resume) ne réinjecte AUCUN bloc mémoire', async () => {
   // écriture mémoire EN COURS de session (route PUT memory/:kind — continue de fonctionner)
   const w = await api('PUT', `/api/profiles/${PROF}/memory/memory`, { content: `${MEM2} — écrit entre deux runs` });
   assert.equal(w.status, 200, w.text);
@@ -343,7 +343,8 @@ test('P4.4 — snapshot gelé : PUT memory entre deux runs → le 2e run (--resu
   const p = promptOf(rec);
   assert.ok(rec.argv.includes('--resume'), '2e run : --resume présent (vibeSessionId posé)');
   assert.ok(!p.includes(MEM2), 'SNAPSHOT GELÉ : le nouveau contenu (MEM2) n’est PAS injecté au 2e run');
-  assert.ok(p.includes(MEM1), 'le snapshot gelé (MEM1) est réutilisé tel quel au 2e run');
+  assert.ok(!p.includes(MEM1) && !p.includes('[MEMORY]') && !p.includes('MÉMOIRE PERSISTANTE'),
+    '2e run : aucun bloc mémoire (déjà dans l’historique de la session reprise avec --resume)');
 
   // le snapshot sur la session n'a PAS été relu depuis le disque
   const det = await api('GET', `/api/sessions/${sidWeb}`);

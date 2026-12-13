@@ -161,10 +161,10 @@ test('P2.2c-1d — base v1 (schéma v1 posé, user_version=1) : openStateDb appl
     try {
       const a = openStateDb(dataDir); // applique v2 + v3 + v4 + v5 (p4c/p4d/p5b)
       assert.equal(a.userVersion, MIGRATIONS.length);
-      assert.deepEqual(counts, [0, 1, 1, 1, 1], 'v1 déjà en place (pas rejouée), v2, v3, v4 et v5 appliquées une fois');
+      assert.deepEqual(counts, [0, 1, 1, 1, 1, 1], 'v1 déjà en place (pas rejouée), v2 à v6 appliquées une fois');
       const b = openStateDb(dataDir); // 2e ouverture : rien à rejouer
       assert.equal(b.userVersion, MIGRATIONS.length);
-      assert.deepEqual(counts, [0, 1, 1, 1, 1], '2e ouverture skippe sans erreur');
+      assert.deepEqual(counts, [0, 1, 1, 1, 1, 1], '2e ouverture skippe sans erreur');
       a.close();
       b.close();
     } finally {

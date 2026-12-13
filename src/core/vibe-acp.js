@@ -21,7 +21,7 @@ import { assertWorkdir, RE_ID } from './paths.js';
 import { saveSessionMeta } from './store.js'; // P2.2c — saves meta-only (aucun resync d'entries ; store.js n'importe pas vibe-acp, aucun cycle)
 import { parseToml } from '../features/mcp.js'; // parseur TOML du kit (même import que vibeconfig.js, aucun cycle)
 import { resolveSessionRunOptions, resolveRunBudget, APPROVAL_POLICIES } from './runopts.js'; // addendum v9 §48.5 (B5) — options de run façon Hermes (module pur) ; APPROVAL_POLICIES = whitelist des policies connues (F2b) ; P5.5 — resolveRunBudget (budget effectif du run)
-import { readDoc } from './memory.js'; // P4.4 — lecture seule de MEMORY.md/USER.md d'un profil (aucun cycle : memory.js n'importe que paths.js)
+import { readDoc, maxCharsForKind } from './memory.js'; // P4.4 — lecture seule de MEMORY.md/USER.md d'un profil (aucun cycle : memory.js n'importe que paths.js)
 import { readProfileSoul } from '../features/profiles.js'; // §48.5 — SOUL du profil de l'agent (lecture seule ; aucun cycle : profiles.js n'importe que mcp.js → core/config.js)
 
 const STDERR_MAX = 64 * 1024;
@@ -522,13 +522,20 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit, appro
       const u = readDoc({ config }, profile, 'user');
       if (typeof u === 'string') user = u;
     } catch { /* idem */ }
-    sess.memorySnapshot = { memory, user, at: new Date().toISOString() };
+    // plafonds du moment, pour afficher la place utilisée dans le bloc mémoire (buildMemoryBlock)
+    let limits;
+    try { limits = { memory: maxCharsForKind('memory'), user: maxCharsForKind('user') }; } catch { limits = undefined; }
+    sess.memorySnapshot = { memory, user, at: new Date().toISOString(), ...(limits ? { limits } : {}) };
     sess.updatedAt = new Date().toISOString();
     try { saveSessionMeta(store, sess); } catch { /* persisté au prochain flush meta de toute façon */ }
   }
   function runOptsFor(session, opts = {}) {
     ensureMemorySnapshot(session); // P4.4 — capture une fois au 1er run, puis snapshot gelé
-    const runOpts = resolveSessionRunOptions({ config, store, session, gateway: opts.gateway, readSoul });
+    const runOpts = resolveSessionRunOptions({
+      config, store, session, gateway: opts.gateway, readSoul,
+      // source brute du run (VCW_RUN_SOURCE) : sert au mode d'écriture annoncé dans le bloc mémoire
+      runSource: runContextEnv(session, config, opts).VCW_RUN_SOURCE,
+    });
     // P5.5 — budget EFFECTIF du run, résolu ici : explicite/job (opts.maxPrice/maxTokens, ex.
     // job cron ou curator P4.6) > platformBudgets[kind de source] (settings.v9) > budgets
     // global (settings.v9.budgets) > rien. 0 = « pas de budget » → champ non résolu (null).
@@ -1092,18 +1099,17 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit, appro
 
         // §16.1.3 + §48.5 — au premier session/prompt d'une session neuve, préfixe le prompt
         // du bloc skills ET du bloc SOUL (injecté au premier message du run uniquement)
-        const textWithSoul = (firstRun && runOpts.promptPrefix) ? runOpts.promptPrefix + text : text;
-        // P4.4 — bloc [MEMORY]/[USER] du snapshot gelé : injecté à CHAQUE run de la session
-        // (snapshot réutilisé tel quel, jamais relu) — quel que soit le workdir (web, gateway,
-        // cron), puisque l'injection passe par le préfixe du prompt et non par AGENTS.md
-        const textWithMemory = runOpts.memoryPrefix ? runOpts.memoryPrefix + textWithSoul : textWithSoul;
+        // ordre final = [SOUL] (identité) → bloc mémoire → message
+        const textWithMem0 = (firstRun && runOpts.memoryPrefix) ? runOpts.memoryPrefix + text : text;
+        // P4.4 — bloc mémoire (consignes + snapshot gelé [MEMORY]/[USER]) : injecté au PREMIER
+        // message de la session uniquement, comme le SOUL (la session ACP rechargée garde ce
+        // message dans son historique ; le réinjecter ajoutait une copie par tour)
+        const textWithMemory = (firstRun && runOpts.promptPrefix) ? runOpts.promptPrefix + textWithMem0 : textWithMem0;
         // v9 vision — mentionne les images dans le texte + blocs image ACP (vibe-acp les projette)
         const imgMention = (Array.isArray(opts.images) && opts.images.length)
           ? '\n\n[Images jointes : ' + opts.images.map((i) => i.name).join(', ') + ']'
           : '';
-        // v9.2 — hint de profil au 1er run (comme le SOUL) : l'agent connaît sa clé de profil
-        const hint = (firstRun && runOpts.profileHint) ? runOpts.profileHint : '';
-        const promptText = applySkillsPrefix(session, config, textWithMemory + imgMention + hint, firstRun, logger);
+        const promptText = applySkillsPrefix(session, config, textWithMemory + imgMention, firstRun, logger);
         const res = await request('session/prompt', { sessionId: acpSessionId, prompt: buildPromptBlocks(promptText, opts.images) });
         // fermeture propre : libère la session dans le catalogue (évite « Session is already open » au run suivant)
         try { await request('session/close', { sessionId: acpSessionId }); } catch {}

@@ -84,8 +84,8 @@ test('P5.2 unit — migration v5 in-tx : schéma + index, import de cron-executi
     }), { mode: 0o600 });
 
     const v = migrate(raw, { dataDir });
-    assert.equal(v, 5, 'user_version 5 atteinte');
-    assert.equal(MIGRATIONS.length, 5);
+    assert.equal(v, MIGRATIONS.length, 'user_version courante atteinte (v5 puis suivantes)');
+    assert.ok(MIGRATIONS.length >= 5);
     // schéma exact + index job_id
     const cols = raw.prepare('PRAGMA table_info(cron_executions)').all().map((c) => c.name);
     assert.deepEqual(cols, ['id', 'job_id', 'session_id', 'status', 'result_summary', 'error', 'started_at', 'ended_at', 'duration_ms', 'claimed_by']);
@@ -114,7 +114,7 @@ test('P5.2 unit — migration v5 in-tx : schéma + index, import de cron-executi
     // dont 1 invalide — seules les 3 valides ont été importées en table)
     assert.equal(JSON.parse(fs.readFileSync(path.join(dataDir, mig[0]), 'utf8')).executions.length, 4);
     // idempotence : rejouer ne change rien, ne recrée pas de fichier
-    assert.equal(migrate(raw, { dataDir }), 5);
+    assert.equal(migrate(raw, { dataDir }), MIGRATIONS.length);
     assert.equal(raw.prepare('SELECT COUNT(*) AS c FROM cron_executions').get().c, 3);
     assert.ok(!fs.existsSync(path.join(dataDir, 'cron-executions.json')));
     // base du futur → throw explicite (jamais de migration descendante)
@@ -132,7 +132,7 @@ test('P5.2 unit — openStateDb base fraîche → v5 + table ; sans cron-executi
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'skiron-p5b-fresh-'));
   try {
     const s = openStateDb(path.join(dir, 'data1'));
-    assert.equal(s.userVersion, 5, 'base neuve migrée jusqu\'à v5');
+    assert.equal(s.userVersion, MIGRATIONS.length, 'base neuve migrée jusqu\'à la dernière version');
     assert.ok(s.db.prepare("SELECT name FROM sqlite_master WHERE name='cron_executions'").get(), 'table créée');
     assert.ok(!fs.existsSync(path.join(dir, 'data1', 'cron-executions.json')), 'aucun cron-executions.json créé');
     s.close();
@@ -142,7 +142,7 @@ test('P5.2 unit — openStateDb base fraîche → v5 + table ; sans cron-executi
     fs.mkdirSync(dataDir, { recursive: true });
     fs.writeFileSync(path.join(dataDir, 'cron-executions.json'), '{ pas du json', { mode: 0o600 });
     const s2 = openStateDb(dataDir);
-    assert.equal(s2.userVersion, 5);
+    assert.equal(s2.userVersion, MIGRATIONS.length);
     assert.equal(s2.db.prepare('SELECT COUNT(*) AS c FROM cron_executions').get().c, 0, 'rien d\'importé (corrompu)');
     assert.ok(!fs.existsSync(path.join(dataDir, 'cron-executions.json')));
     const cor = fs.readdirSync(dataDir).filter((f) => f.startsWith('cron-executions.json.corrupt-'));
@@ -550,7 +550,7 @@ test('P5.2 intégration — boot réel sur data/ avec cron-executions.json : mig
     assert.equal(mig.length, 1, 'fichier .migrated-<ts> présent');
     const db = openTestDb(base);
     try {
-      assert.equal(db.userVersion, 5);
+      assert.equal(db.userVersion, MIGRATIONS.length);
       const rows = db.prepare('SELECT * FROM cron_executions ORDER BY started_at').all();
       assert.equal(rows.length, 2, 'lignes reprises depuis le JSON');
       assert.equal(rows[0].id, 'run-mig-1');

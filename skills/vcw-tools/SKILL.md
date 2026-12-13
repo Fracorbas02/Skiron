@@ -32,18 +32,46 @@ Sans toolset pour la source, rien n'est filtré : tous les outils (`vcw_*` et `v
 
 ## Mémoire persistante (façon Hermes) — à utiliser SANS qu'on te le demande
 
-- `vcw_memory_write {profile, content, kind?}` — **écris toi-même** dans ta mémoire toute info
-  importante : décision prise, préférence de l'utilisateur, config, procédure, URL, bug trouvé.
-  `kind?` optionnel (défaut `memory`) : `memory` → append dans `memory/MEMORY.md`, `user` → append
-  dans `memory/USER.md`, `soul` → remplace `SOUL.md` (persona). C'est ce qui donne un suivi
-  continu du travail entre sessions.
-- `vcw_memory_read {profile, kind?}` — lit un document de mémoire d'un profil : `kind` =
-  `memory` (défaut, MEMORY.md) | `user` (USER.md) | `soul` (SOUL.md).
-- `vcw_soul_read {profile}` — lit la persona (SOUL.md) d'un profil.
-- `vcw_memory_search {q}` — recherche plein texte dans la mémoire de **tous** les profils.
-- `vcw_profile_memory {name}` — lit la mémoire complète d'un profil (MEMORY.md + USER.md + SESSIONS.md).
+Au début de chaque session, Skiron te montre ta mémoire (bloc « MÉMOIRE PERSISTANTE ») et la
+place qu'il reste. Ce bloc est figé : ce que tu écris pendant la session apparaîtra à la suivante.
+
+- `vcw_memory {action, kind?, text | find+replace | contains}` — **tiens ta mémoire à jour toi-même** :
+  - `action: "add"` (défaut) + `text` : ajoute un fait court et autonome (doublons refusés) ;
+  - `action: "patch"` + `find` (texte unique) + `replace` : corrige une entrée ;
+  - `action: "remove"` + `contains` (texte unique) : supprime une entrée ;
+  - `kind` : `memory` (défaut, l'essentiel à retenir) | `user` (ce que tu sais de l'utilisateur) | `soul`
+    (remplace ta persona : seulement si l'utilisateur le demande).
+  - À retenir : préférences et corrections de l'utilisateur, faits stables sur son environnement
+    (machines, chemins, conventions, outils), décisions, leçons tirées d'une erreur.
+  - À ne pas retenir : l'avancement de la tâche en cours, ce qui est dans le code ou les fichiers,
+    le contenu des conversations (`vcw_sessions_search` les retrouve).
+  - Plafond atteint : fusionne (`patch`) ou supprime (`remove`) avant d'ajouter.
+  - Sur certains canaux (messagerie, cron), l'écriture attend la validation d'un humain.
+- `vcw_memory_read {kind?}` — relit ta mémoire telle qu'elle est sur disque maintenant.
+- `vcw_soul_read` — relit ta persona (SOUL.md).
+- `vcw_memory_search {q}` — recherche plein texte dans la mémoire des profils.
+- `vcw_profile_memory {name}` — lit la mémoire complète d'un profil.
 - `vcw_profiles_list` — liste les profils existants.
-- Skiron indexe aussi automatiquement chaque session terminée dans `memory/SESSIONS.md`.
+- `vcw_sessions_search {q}` — retrouve le contenu des conversations passées (recherche plein texte).
+- `vcw_memory_write {content, kind?}` — ancien nom de `vcw_memory` action `add`, gardé pour compatibilité.
+
+### Notes — ta base illimitée et recherchable
+
+La mémoire ci-dessus est volontairement courte (elle t'est montrée à chaque session). Pour tout
+contenu long ou détaillé qui pourra resservir (rapport, veille, synthèse de recherche, procédure,
+résultats d'analyse), utilise tes **notes**, stockées en base, sans limite de taille globale :
+
+- `vcw_notes_add {title, body, tags?}` — crée une note (titre parlant + tags pour la retrouver) ;
+- `vcw_notes_search {q?, tag?, limit?}` — cherche (insensible aux majuscules et aux accents) ;
+  sans `q`, renvoie les notes récentes ;
+- `vcw_notes_read {id}` — lit une note entière ;
+- `vcw_notes_update {id, append? | body?, title?, tags?}` — complète (`append`) ou réécrit une note ;
+- `vcw_notes_remove {id}` — supprime une note.
+
+Les notes ne te sont pas montrées automatiquement : cherche-les (`vcw_notes_search`) avant de
+refaire un travail, et garde dans ta mémoire courte une ligne qui renvoie aux notes importantes.
+
+Le paramètre `profile` est facultatif : par défaut, c'est ton profil (le seul modifiable pendant un run).
 
 ## Self-improvement (façon Hermes) — skills écrites par l'agent lui-même
 
@@ -89,7 +117,7 @@ Sans toolset pour la source, rien n'est filtré : tous les outils (`vcw_*` et `v
 ## Règle d'or
 
 Quand un échange contient une info qui doit **survivre à la session**, écris-la toi-même avec
-`vcw_memory_write`. Ne compte pas sur l'utilisateur pour te le demander.
+`vcw_memory`. Ne compte pas sur l'utilisateur pour te le demander.
 
 ## Si les outils vcw_* « manquent » dans ta session (cache MCP périmé)
 

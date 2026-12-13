@@ -102,6 +102,27 @@ export function sanitizedChildEnv() {
   return e;
 }
 
+// Résout un binaire donné par son nom nu (« vibe », « vibe-acp ») en chemin ABSOLU, au démarrage,
+// avec le PATH du process serveur (celui de l'opérateur). Nécessaire depuis l'épinglage du PATH des
+// fils (S7e, CHILD_PATH_DEFAULT) : spawn() cherche un nom nu dans le PATH de l'env du FILS, qui ne
+// contient plus ~/.local/bin (installation standard de vibe via « uv tool ») → « spawn vibe ENOENT ».
+// Un chemin contenant « / » est rendu tel quel (absolutisé) ; introuvable → nom nu inchangé (le spawn
+// échouera avec ENOENT, signalé au boot). Le PATH des fils, lui, reste épinglé.
+export function resolveExecutable(bin, searchPath) {
+  const b = String(bin || '');
+  if (!b) return b;
+  if (b.includes('/')) return path.resolve(b);
+  for (const dir of String(searchPath || '').split(path.delimiter)) {
+    if (!dir || !path.isAbsolute(dir)) continue; // jamais d'entrée relative (« . ») dans la recherche
+    const cand = path.join(dir, b);
+    try {
+      fs.accessSync(cand, fs.constants.X_OK);
+      if (fs.statSync(cand).isFile()) return cand;
+    } catch { /* absent / non exécutable : dossier suivant */ }
+  }
+  return b;
+}
+
 function realpathSafe(p) {
   try {
     return fs.realpathSync(p);
@@ -228,6 +249,16 @@ export function loadConfig(env = process.env) {
   try { fs.chmodSync(dataDirRaw, 0o700); } catch { /* resserrage impossible : on continue */ }
   const dataDir = fs.realpathSync(dataDirRaw);
 
+  // binaires vibe résolus en chemin absolu avec le PATH du serveur (le PATH des fils est épinglé)
+  const vibeBin = resolveExecutable(env.VIBECODEWEB_VIBE_BIN || 'vibe', env.PATH);
+  const acpBin = resolveExecutable(env.VIBECODEWEB_VIBE_ACP_BIN || 'vibe-acp', env.PATH);
+  if (!vibeBin.includes('/')) {
+    console.warn(
+      `[config] binaire « ${vibeBin} » introuvable dans le PATH du serveur : les runs échoueront ` +
+        '(spawn ENOENT). Installez vibe ou indiquez son chemin absolu dans VIBECODEWEB_VIBE_BIN.'
+    );
+  }
+
   // Modèle par défaut (addendum §11.1) : env > active_model de la config vibe > repli
   const vibeConfigPath = defaultVibeConfigPath(env);
   const vibeCfg = readVibeConfig(vibeConfigPath);
@@ -262,8 +293,8 @@ export function loadConfig(env = process.env) {
     homeDir,
     dataDir,
     runsDir: path.join(dataDir, 'runs'),
-    vibeBin: env.VIBECODEWEB_VIBE_BIN || 'vibe',
-    acpBin: env.VIBECODEWEB_VIBE_ACP_BIN || 'vibe-acp',
+    vibeBin,
+    acpBin,
     vibeMode: vibeModeRaw,
     vibeConfigPath,
     models: vibeCfg.models,
