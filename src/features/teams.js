@@ -4,51 +4,51 @@
  * Équipes multi-agents (remplace bots.js supprimé) persistées dans data/teams.json
  * via ctx.store (listTeams/getTeam/saveTeam/deleteTeam) :
  *   - GET    /api/teams           → { teams:[Team] }
- *   - POST   /api/teams           → body { name, task, members:[…], maxRounds?, deliverable?, projectId? }
+ *   - POST   /api/teams           → body { name, task, members:[…], maxRounds?, memberMaxTurns?, deliverable?, projectId? }
  *                                   (projectId optionnel : salle liée à un projet ; défaut = hors projet) → 201 { team }
  *   - GET    /api/teams/:id       → { team }
+ *   - PATCH  /api/teams/:id       → body { maxRounds?, memberMaxTurns? } (au moins un champ) → 200 { team }
+ *                                   (autorisé pendant un run : s'applique au tour suivant, §2.7)
  *   - DELETE /api/teams/:id       → { ok:true } (stoppe un run actif)
  *   - POST   /api/teams/:id/run   → 202 { runId } (409 si déjà running)
  *   - POST   /api/teams/:id/stop  → { ok:true } (flag + SIGTERM du process courant)
  *   - GET    /api/teams/:id/stream → SSE : hello {teamId},
- *                                   team-entry {ts,memberIndex,label,text,mentions?:string[]},
+ *                                   team-entry {ts,memberIndex,label,text,mentions?:string[],interrupted?,partial?,error?},
  *                                   team-member-start {runId,memberIndex,label} (juste avant l'appel),
- *                                   team-member-end   {runId,memberIndex,label,ok} (juste après, même en cas d'erreur),
+ *                                   team-member-end   {runId,memberIndex,label,ok,interrupted} (juste après, même en cas d'erreur),
  *                                   team-member-entry {runId,memberIndex,label,entry} (addendum v7 §16.3 :
  *                                     chaque entrée NDJSON parsée du membre, diffusée en live pour la
  *                                     « réflexion en continu » côté frontend),
  *                                   status {runId,state:"running"|"done"|"stopped"|"error"} + heartbeat 25 s
  *
- * Team = { id, name, task, members:[{kind:'vibe',agent,model?,approvalPolicy?,vibeSessionId?}
+ * Team = { id, name, task, members:[{kind:'vibe',agent,model?,approvalPolicy?,vibeSessionId?,lastSeen?,workdir?}
  *                               | {kind:'mistral',agentId,name}],
- *           maxRounds, status:'idle'|'running'|'done'|'stopped'|'error',
- *           transcript:[{ts,memberIndex,label,text,mentions?:string[]}],
- *           pendingMentions?: string[],   // handles @ des derniers messages humains (init de la file au prochain run)
+ *           maxRounds, memberMaxTurns?, status:'idle'|'running'|'done'|'stopped'|'error',
+ *           transcript:[{ts,memberIndex,label,text,mentions?:string[],handoff?,interrupted?,partial?,error?,runId?,entryId?}],
+ *           pendingMentions?: string[],   // handles canoniques @ des derniers messages humains (init de la file au prochain run)
  *           activeRunId, createdAt, updatedAt }
  *
- * Orchestration (addendum v6 §15.2 — conversation vivante) : boucle de tours, chaque parole d'un
- *   membre = 1 tour, maxRounds = nb max de tours AU TOTAL. File mentionQueue (memberIndex) :
- *   si non vide → le premier membre de la file parle ; sinon round-robin (membre suivant).
- *   Après chaque entrée ajoutée au transcript (agent ou humain via POST /:id/messages), on scanne
- *   son texte (@handle, regex /@([A-Za-z0-9_-]{1,64})/g) et on pousse les memberIndex correspondants
- *   dans la file (dedup, ordre d'apparition). POST /:id/messages stocke aussi les handles dans
- *   team.pendingMentions (persisté) pour initialiser la file au prochain run.
- *   Chaque membre reçoit :
- *   prompt = "Tâche commune : <task>\n\nTranscript :\n<label: texte…>\n\nMembres du projet :
- *             @neo (neo), … Pour adresser la parole à un membre, écris @handle dans ta réponse…\n\n
- *             Tu es <label>, membre de l'équipe. Contribue à la tâche. Si la tâche est terminée,
- *             termine ta réponse par [TERMINÉ]."
- *   + addendum v7 §16.3 : le contenu de <repo>/skills/vcw-team-collab/SKILL.md (lu à chaque run,
- *   tronqué à 10 000 car.) est injecté dans buildPrompt (section « Collaboration d'équipe »).
- *   - membre vibe    → spawn `vibe --workdir <homeDir>/agents/<a> --agent <a> [-p prompt]
- *                       [--resume sid] --output streaming --max-turns 5
+ * Orchestration (addendum v6 §15.2 + contrat équipes v2 §2) : boucle de tours, chaque parole d'un
+ *   membre = 1 tour, maxRounds = nb max de tours AU TOTAL (REL U à chaque itération : un PATCH
+ *   pendant le run s'applique au tour suivant). File mentionQueue (memberIndex) : si non vide →
+ *   le premier membre de la file parle ; sinon round-robin (membre suivant). La file n'est
+ *   alimentée QUE par le handoff d'une réponse d'agent (parseMemberReply, §2.3 : seules les
+ *   deux dernières lignes non vides comptent — ligne `→ @handle` ; un @handle dans le texte
+ *   libre ne fait rien). POST /:id/messages stocke les handles canoniques des messages humains
+ *   dans team.pendingMentions (persisté) pour initialiser la file au prochain run.
+ *   Réponse d'un membre vibe (§2.2, createReplyTracker de team-turn.js) : dernier message
+ *   assistant après lequel aucune entrée NOUVELLE de type reasoning/effect/outil n'est apparue,
+ *   ET exit 0/3. Sinon tour interrompu : texte de remplacement fixe + interrupted + partial,
+ *   aucun handoff/[TERMINÉ] lu. Erreur d'un membre : entrée error:true, le run continue ;
+ *   tous les membres en erreur consécutivement → run en error (plus de throw).
+ *   - membre vibe    → spawn `vibe --workdir <wd> --agent <a> [-p prompt]
+ *                       [--resume sid] --output streaming --max-turns <team.memberMaxTurns ?? 25>
  *                       --approval-policy <p> [--model m]`
  *                     (vibeSessionId du membre persisté dans team.members[i])
- *                     — addendum v4 §13.3 : workdir du membre = <homeDir>/agents/<agent>
- *                     (créé auto, realpath) pour un contexte isolé par profil d'agent.
  *   - membre mistral → POST {base}/v1/agents/completions non-stream {agent_id, messages:[{role:'system',content:prompt}]}
- * La réponse (dernier message assistant) est ajoutée au transcript, diffusée en SSE team-entry,
- * et la team est persistée à chaque étape. [TERMINÉ] dans une réponse ou maxRounds atteint → done.
+ * La réponse finale est ajoutée au transcript (mentions = handoff), diffusée en SSE team-entry,
+ * et la team est persistée à chaque étape. [TERMINÉ] en dernière ligne (et file vide) ou
+ * maxRounds atteint → done.
  *
  * Sécurité : validations (name ^[A-Za-z0-9_ .-]{1,80}$, task ≤ 4000 car., 1..8 membres,
  * maxRounds 1..20 défaut 6, agent vibe existant dans ~/.vibe/agents, agentId mistral ^ag_…$),
@@ -74,6 +74,15 @@ import {
 import { RE_AGENT_ID } from './mistral.js';
 import { sanitizedChildEnv } from '../core/config.js';
 import { runContextEnv } from '../core/vibe-acp.js'; // F6 (S6b) — contexte de run posé au spawn du membre (aucun cycle : vibe-acp.js n'importe ni teams ni features.js)
+// Contrat équipes v2 (T1, module pur) : suivi de la réponse finale (§2.2), passage de parole
+// et fin (§2.3), handles canoniques (§2.4), fenêtre de transcript (§2.6), prompts (§2.5)
+import {
+  createReplyTracker,
+  parseMemberReply,
+  memberHandles,
+  DEFAULT_MEMBER_MAX_TURNS,
+  MAX_MEMBER_MAX_TURNS,
+} from './team-turn.js';
 
 /* ================= Constantes ================= */
 
@@ -85,11 +94,12 @@ const MAX_MEMBERS = 8;
 const MIN_ROUNDS = 1;
 const MAX_ROUNDS = 20;
 const DEFAULT_MAX_ROUNDS = 6;
-const MEMBER_MAX_TURNS = 5; // §12.5 — --max-turns 5 par membre
+// §2.1 — --max-turns par membre : team.memberMaxTurns (entier 1..MAX_MEMBER_MAX_TURNS),
+// défaut DEFAULT_MEMBER_MAX_TURNS (25) lu à chaque appel de membre (un PATCH pendant le run
+// s'applique au tour suivant)
 const APPROVAL_POLICIES = ['ask', 'accept-edits', 'smart-approve', 'auto-approve'];
 const KILL_GRACE_MS = 5000;
 const STDERR_MAX = 64 * 1024;
-const TERM_MARKER = '[TERMINÉ]';
 
 /* ================= Accès dossiers ================= */
 
@@ -171,6 +181,15 @@ export function validateTeamPayload(ctx, body) {
     }
     maxRounds = body.maxRounds;
   }
+  // §2.1/§2.7 — memberMaxTurns optionnel (entier 1..100, défaut non écrit = lu à 25) :
+  // --max-turns passé à chaque membre vibe
+  let memberMaxTurns;
+  if (body.memberMaxTurns !== undefined && body.memberMaxTurns !== null) {
+    if (!Number.isInteger(body.memberMaxTurns) || body.memberMaxTurns < 1 || body.memberMaxTurns > MAX_MEMBER_MAX_TURNS) {
+      throw new HttpError(400, 'bad_request', `memberMaxTurns invalide (entier 1..${MAX_MEMBER_MAX_TURNS}, défaut ${DEFAULT_MEMBER_MAX_TURNS})`);
+    }
+    memberMaxTurns = body.memberMaxTurns;
+  }
   // deliverable optionnel (UI « Projets » : le résultat attendu du projet)
   let deliverable;
   if (body.deliverable !== undefined && body.deliverable !== null) {
@@ -197,6 +216,7 @@ export function validateTeamPayload(ctx, body) {
     task: body.task,
     members,
     maxRounds,
+    ...(memberMaxTurns !== undefined ? { memberMaxTurns } : {}),
     ...(deliverable ? { deliverable } : {}),
     ...(projectId ? { projectId, projectName } : {}),
   };
@@ -206,13 +226,20 @@ function memberLabel(member) {
   return member.kind === 'mistral' ? member.name || member.agentId : member.agent;
 }
 
-/* ================= Mentions @handle (addendum v6 §15.2) ================= */
+/* ================= Mentions @handle (addendum v6 §15.2, contrat v2 §2.4) ================= */
 
 const RE_MENTION = /@([A-Za-z0-9_-]{1,64})/g;
 
-// handle d'un membre : vibe → member.agent ; mistral → member.name || member.agentId
-function memberHandle(member) {
-  return member.kind === 'vibe' ? member.agent : (member.name || member.agentId);
+// handles canoniques des membres, alignés sur les indices (§2.4 : vibe → agent ; mistral →
+// slug du name ; doublons suffixés -2, -3…)
+function teamHandles(team) {
+  return memberHandles(team.members || []);
+}
+
+// index du membre d'un handle, correspondance INSENSIBLE À LA CASSE (§2.3) ; -1 si inconnu
+function handleIndex(handles, handle) {
+  const k = String(handle || '').toLowerCase();
+  return handles.findIndex((h) => String(h).toLowerCase() === k);
 }
 
 // handles trouvés dans un texte, dans l'ordre d'apparition, dédupliqués
@@ -225,23 +252,37 @@ function scanHandles(text) {
   return out;
 }
 
-// memberIndex des membres dont le handle apparaît dans le texte (dedup, ordre d'apparition)
+// memberIndex des membres dont le handle apparaît dans le texte (dedup, ordre d'apparition,
+// insensible à la casse ; handle inconnu ignoré)
 function scanMentionIndexes(team, text) {
+  const handles = teamHandles(team);
   const out = [];
   for (const h of scanHandles(text)) {
-    const i = team.members.findIndex((mem) => memberHandle(mem) === h);
+    const i = handleIndex(handles, h);
     if (i >= 0 && !out.includes(i)) out.push(i);
   }
   return out;
 }
 
-// §39 — pousse dans la file de parole les membres mentionnés par une RÉPONSE d'agent,
-// en excluant ceux qui ont déjà parlé pendant ce run (anti ping multiple : un membre ne répond
-// qu'une fois par run à une mention d'agent ; les messages humains bypassent via la route /messages)
-function queueMentions(run, team, text) {
+// handles CANONIQUES des membres trouvés dans un texte (stockés dans les entrées / pendingMentions)
+function scanMentionHandles(team, text) {
+  const handles = teamHandles(team);
+  const out = [];
+  for (const h of scanHandles(text)) {
+    const i = handleIndex(handles, h);
+    if (i >= 0 && !out.includes(handles[i])) out.push(handles[i]);
+  }
+  return out;
+}
+
+// §2.3 — pousse dans la file de parole les membres à qui une RÉPONSE d'agent passe la parole
+// (handoff de parseMemberReply), en conservant la règle anti-ping §39 : un membre ne répond
+// qu'une fois par run à un passage de parole d'agent (run.spoken) ; les messages humains
+// relancent n'importe qui (route /messages). Un @handle dans le texte libre ne fait RIEN.
+function queueHandoff(run, handoff) {
   const q = run.mentionQueue;
-  for (const mi of scanMentionIndexes(team, text)) {
-    if (!q.includes(mi) && !(run.spoken && run.spoken.has(mi))) q.push(mi);
+  for (const mi of handoff) {
+    if (Number.isInteger(mi) && mi >= 0 && !q.includes(mi) && !(run.spoken && run.spoken.has(mi))) q.push(mi);
   }
 }
 
@@ -298,19 +339,6 @@ function createTeamHub(logger) {
 
 /* ================= Extraction texte des entrées vibe ================= */
 
-function entryText(entry) {
-  if (!entry) return '';
-  if (typeof entry.text === 'string') return entry.text;
-  if (typeof entry.content === 'string') return entry.content;
-  if (Array.isArray(entry.content)) {
-    return entry.content
-      .filter((c) => c && c.type === 'text' && typeof c.text === 'string')
-      .map((c) => c.text)
-      .join('');
-  }
-  return '';
-}
-
 // Pour le log : le prompt n'est jamais loggé, seule sa longueur (§1)
 function elidePrompt(args) {
   return args.map((a, i) => (args[i - 1] === '-p' ? `<texte:${a.length} car.>` : a));
@@ -357,8 +385,9 @@ export function buildPrompt(team, label, roster) {
     ? `\n## Collaboration d'équipe (skill vcw-team-collab)\n\n${skillRaw}\n`
     : '';
   // addendum v6 §15.2 : liste des handles des membres pour le mécanisme de mentions @handle
+  const handles = teamHandles(team);
   const membersLine = (team.members || [])
-    .map((m) => `@${memberHandle(m)} (${memberLabel(m)})`)
+    .map((m, i) => `@${handles[i]} (${memberLabel(m)})`)
     .join(', ');
   // roster : chaque membre connaît les autres (handle + rôle/descrip­tion du profil)
   const rosterBlock = typeof roster === 'string' && roster.trim()
@@ -428,7 +457,11 @@ export function register(ctx) {
   }
   stopRunFn = stopRun;
 
-  /* ---------- Membre vibe : spawn CLI ---------- */
+  /* ---------- Membre vibe : spawn CLI ----------
+   * Renvoie { text, entryId, interrupted, partial } (§2.2) : la réponse finale = dernier message
+   * assistant après lequel aucune entrée NOUVELLE de type reasoning/effect/outil n'est apparue,
+   * ET le process sort code 0 ou 3. Sinon le tour est interrompu : text='' (l'appelant construit
+   * le texte de remplacement fixe), partial = dernière narration tronquée à 2 000 car. */
   function runVibeMember(team, member, prompt, run, runId, memberIndex) {
     return new Promise((resolve, reject) => {
       const outDir = path.join(config.runsDir, `team-${team.id}-${runId}-m${memberIndex}`);
@@ -446,12 +479,16 @@ export function register(ctx) {
       try {
         memberWorkdir = fs.realpathSync(memberWorkdirRaw);
       } catch { /* ignore */ }
+      // §2.1 — --max-turns relu à chaque appel (team.memberMaxTurns ou défaut 25)
+      const maxTurns = Number.isInteger(team.memberMaxTurns) && team.memberMaxTurns >= 1
+        ? team.memberMaxTurns
+        : DEFAULT_MEMBER_MAX_TURNS;
       const args = [
         '--workdir', memberWorkdir,
         '--agent', member.agent,
         '-p', prompt,
         '--output', 'streaming',
-        '--max-turns', String(MEMBER_MAX_TURNS),
+        '--max-turns', String(maxTurns),
         '--approval-policy', member.approvalPolicy || config.defaultApproval,
       ];
       if (member.model && !member.vibeSessionId) args.push('--model', member.model);
@@ -477,9 +514,11 @@ export function register(ctx) {
 
       let pending = '';
       let stderrBuf = '';
-      let lastAssistant = '';
-      let lastAssistantId = null; // §39 — id de la dernière entrée assistant (anti-doublon live/final côté UI)
       let lastSessionId = member.vibeSessionId || null;
+      // §2.2 — suivi des entrées streaming : chaque entrée NDJSON parsée est poussée dans le
+      // tracker (réémissions du même id gérées) ET diffusée en live (team-member-entry,
+      // addendum v7 §16.3 — « réflexion en continu » côté frontend)
+      const tracker = createReplyTracker();
 
       const handleLine = (line) => {
         let entry;
@@ -488,9 +527,8 @@ export function register(ctx) {
         } catch {
           return;
         }
-        // addendum v7 §16.3 — réflexion en continu : chaque entrée NDJSON parsée du membre
-        // est diffusée en live (en PLUS du lastAssistant conservé ci-dessous)
         if (entry && typeof entry === 'object') {
+          tracker.push(entry);
           hub.broadcast(team.id, 'team-member-entry', {
             runId,
             memberIndex,
@@ -499,11 +537,6 @@ export function register(ctx) {
           });
         }
         if (entry && entry.sessionId) lastSessionId = String(entry.sessionId);
-        if (entry && entry.type === 'message' && entry.role === 'assistant') {
-          const t = entryText(entry);
-          if (t) lastAssistant = t; // dernier message assistant
-          if (entry.id != null) lastAssistantId = String(entry.id); // §39
-        }
       };
 
       child.stdout.on('data', (chunk) => {
@@ -536,9 +569,11 @@ export function register(ctx) {
       child.on('close', (code) => {
         clearTimeout(timer);
         if (pending.trim()) handleLine(pending.trim());
-        run.lastEntryId = lastAssistantId; // §39 — repris par orchestrate pour l'entrée finale
+        const res = tracker.result();
+        run.lastEntryId = res.entryId; // §39 — repris par orchestrate (entrée finale + détection reprise échouée)
         if (run.stopRequested) {
-          resolve(lastAssistant); // stop : on garde la réponse partielle
+          // stop : on garde le résultat du tracker (interrompu si coupé en cours de génération)
+          resolve({ text: res.final ? res.text : '', entryId: res.entryId, interrupted: !res.final, partial: res.partial });
           return;
         }
         if (code !== 0 && code !== 3) {
@@ -546,7 +581,9 @@ export function register(ctx) {
           return;
         }
         if (lastSessionId) member.vibeSessionId = lastSessionId; // persisté dans la team
-        resolve(lastAssistant);
+        // tour final seulement si exit 0/3 ET aucune entrée nouvelle reasoning/effect/outil
+        // après le dernier message assistant (§2.2)
+        resolve({ text: res.final ? res.text : '', entryId: res.entryId, interrupted: !res.final, partial: res.partial });
       });
     });
   }
@@ -568,10 +605,10 @@ export function register(ctx) {
    * transcript, on scanne ses @handle et on pousse les memberIndex dans la file (dedup, ordre
    * d'apparition). team.pendingMentions (handles des messages humains, persisté) initialise
    * la file au démarrage du run. */
-  // Roster du groupe : @handle — description du profil de chaque membre vibe
+  // Roster du groupe : handle + description du profil de chaque membre vibe
   function buildRoster(team) {
-    return (team.members || []).map((m) => {
-      const handle = memberHandle(m);
+    const handles = teamHandles(team);
+    return (team.members || []).map((m, i) => {
       let desc = '';
       if (m.kind === 'vibe' && RE_ID.test(m.agent)) {
         try {
@@ -582,17 +619,19 @@ export function register(ctx) {
           }
         } catch { /* pas de profil → pas de description */ }
       }
-      return `- @${handle} — ${desc || memberLabel(m)}`;
-    }).join('\n');
+      return { label: memberLabel(m), description: desc || memberLabel(m), handle: handles[i] };
+    });
   }
 
   async function orchestrate(team, runId, run, ip) {
     const mentionQueue = run.mentionQueue;
     const roster = buildRoster(team);
-    // init de la file depuis team.pendingMentions (messages humains reçus hors run)
+    // init de la file depuis team.pendingMentions (handles canoniques des derniers messages
+    // humains reçus hors run ; comparaison insensible à la casse §2.3)
     if (Array.isArray(team.pendingMentions) && team.pendingMentions.length) {
+      const handles = teamHandles(team);
       for (const h of team.pendingMentions) {
-        const i = team.members.findIndex((mem) => memberHandle(mem) === h);
+        const i = handleIndex(handles, h);
         if (i >= 0 && !mentionQueue.includes(i)) mentionQueue.push(i);
       }
       team.pendingMentions = [];
@@ -601,6 +640,9 @@ export function register(ctx) {
     }
     let rr = 0; // index round-robin (membre suivant)
     if (!run.spoken) run.spoken = new Set(); // §39 — membres ayant déjà parlé pendant ce run (anti ping multiple)
+    let consecutiveErrors = 0; // §T2 — erreurs consécutives des membres (tous en erreur → run en error)
+    // la condition de boucle RELIT team.maxRounds à chaque itération : un PATCH /api/teams/:id
+    // pendant le run s'applique au tour suivant (§2.7)
     for (let turn = 0; turn < team.maxRounds; turn++) {
       if (run.stopRequested) return 'stopped';
       const i = mentionQueue.length ? mentionQueue.shift() : (rr++ % team.members.length);
@@ -608,44 +650,90 @@ export function register(ctx) {
       const member = team.members[i];
       const label = memberLabel(member);
       const prompt = buildPrompt(team, label, roster);
+      run.lastEntryId = null; // remis à zéro à chaque appel (détection de reprise échouée, T3)
       hub.broadcast(team.id, 'team-member-start', { runId, memberIndex: i, label, turn: turn + 1, maxRounds: team.maxRounds });
-      let text;
-      let ok = true;
+      let outcome;
       try {
         if (member.kind === 'vibe') {
-          text = await runVibeMember(team, member, prompt, run, runId, i);
+          outcome = await runVibeMember(team, member, prompt, run, runId, i);
         } else {
-          text = await runMistralMember(member, prompt);
+          outcome = { text: await runMistralMember(member, prompt), entryId: null, interrupted: false, partial: '' };
         }
       } catch (err) {
-        ok = false;
-        hub.broadcast(team.id, 'team-member-end', { runId, memberIndex: i, label, ok }); // émis même en cas d'erreur
-        throw err;
+        outcome = { error: err };
       }
-      hub.broadcast(team.id, 'team-member-end', { runId, memberIndex: i, label, ok });
+      // §2.1 — erreur d'un membre : PAS de throw, une entrée error:true est ajoutée, diffusée,
+      // et le run continue au tour suivant
+      if (outcome.error) {
+        consecutiveErrors++;
+        const msg = String((outcome.error && outcome.error.message) || outcome.error).slice(0, 200);
+        const entry = {
+          ts: new Date().toISOString(),
+          memberIndex: i,
+          label,
+          text: `[${label} : erreur — ${msg}]`,
+          runId,
+          error: true,
+        };
+        team.transcript.push(entry);
+        team.updatedAt = new Date().toISOString();
+        member.lastSeen = team.transcript.length; // §2.5 — même en erreur
+        persistTeam(team);
+        hub.broadcast(team.id, 'team-entry', entry);
+        hub.broadcast(team.id, 'team-member-end', { runId, memberIndex: i, label, ok: false, interrupted: false });
+        auditCall(ctx, ip, 'team.entry', `${team.id}/${runId}#${i}`, `error:${msg.length}`);
+        // tous les membres ont échoué consécutivement → le run se termine en error
+        if (consecutiveErrors >= team.members.length) return 'error';
+        continue;
+      }
+      consecutiveErrors = 0;
+      const interrupted = Boolean(outcome.interrupted);
+      hub.broadcast(team.id, 'team-member-end', { runId, memberIndex: i, label, ok: true, interrupted });
       if (run.stopRequested) return 'stopped';
-      const mentions = scanHandles(text); // handles trouvés dans la réponse → champ mentions
-      // §39 — l'entrée finale porte runId + entryId : l'UI remplace ainsi la bulle live (streamée
-      // via team-member-entry) par le rendu final, au lieu d'afficher la réponse deux fois
-      const entry = {
-        ts: new Date().toISOString(),
-        memberIndex: i,
-        label,
-        text,
-        runId,
-        ...(run.lastEntryId ? { entryId: run.lastEntryId } : {}),
-        ...(mentions.length ? { mentions } : {}),
-      };
+      const maxTurns = Number.isInteger(team.memberMaxTurns) && team.memberMaxTurns >= 1
+        ? team.memberMaxTurns
+        : DEFAULT_MEMBER_MAX_TURNS;
+      let entry;
+      let done = false;
+      if (interrupted) {
+        // §2.2 — tour interrompu : texte de remplacement fixe, champs interrupted + partial ;
+        // AUCUN handoff ni [TERMINÉ] n'est lu dans un tour interrompu
+        entry = {
+          ts: new Date().toISOString(),
+          memberIndex: i,
+          label,
+          text: `[${label} a été interrompu avant de conclure (limite de ${maxTurns} étapes atteinte ou run arrêté)]`,
+          runId,
+          ...(outcome.entryId ? { entryId: outcome.entryId } : {}),
+          interrupted: true,
+          ...(outcome.partial ? { partial: outcome.partial } : {}),
+        };
+      } else {
+        // §2.3 — seules les deux dernières lignes non vides de la réponse finale sont lues
+        const { handoff, handoffHandles, done: d } = parseMemberReply(outcome.text, team.members, i);
+        done = d;
+        queueHandoff(run, handoff); // la file de parole n'est alimentée QUE par le handoff
+        // §39 + §2.1 — l'entrée finale porte runId + entryId (l'UI remplace la bulle live
+        // streamée via team-member-entry par le rendu final) ; mentions vaut exactement handoff
+        entry = {
+          ts: new Date().toISOString(),
+          memberIndex: i,
+          label,
+          text: outcome.text,
+          runId,
+          ...(outcome.entryId ? { entryId: outcome.entryId } : {}),
+          ...(handoffHandles.length ? { mentions: handoffHandles } : {}),
+        };
+      }
       team.transcript.push(entry);
       team.updatedAt = new Date().toISOString();
+      member.lastSeen = team.transcript.length; // §2.5 — après chaque tour, même interrompu
       persistTeam(team); // persist à chaque étape
       hub.broadcast(team.id, 'team-entry', entry);
-      // la réponse mentionne peut-être un membre → il parlera en priorité au prochain tour
-      queueMentions(run, team, text);
-      auditCall(ctx, ip, 'team.entry', `${team.id}/${runId}#${i}`, `len:${text.length}`);
-      // [TERMINÉ] → done, MAIS si la réponse mentionne un membre (@handle), celui-ci a
-      // la parole au prochain tour : on ne s'arrête pas tant que la file de mentions est non vide
-      if (text.includes(TERM_MARKER) && !mentionQueue.length) return 'done';
+      auditCall(ctx, ip, 'team.entry', `${team.id}/${runId}#${i}`, `len:${entry.text.length}`);
+      // §2.3 — [TERMINÉ] en dernière ligne → done, MAIS si un membre a reçu la parole
+      // (handoff), il parle au prochain tour : on ne s'arrête pas tant que la file est non vide
+      if (done && !mentionQueue.length) return 'done';
     }
     return 'done'; // maxRounds atteint
   }
@@ -719,6 +807,7 @@ export function register(ctx) {
       ...(v.projectId ? { projectId: v.projectId, projectName: v.projectName, projectContext } : {}),
       members: v.members,
       maxRounds: v.maxRounds,
+      ...(v.memberMaxTurns !== undefined ? { memberMaxTurns: v.memberMaxTurns } : {}), // §2.1 — défaut non écrit
       status: 'idle',
       transcript: [],
       pendingMentions: [], // §15.2 : handles @ des messages humains en attente (init de la file au prochain run)
@@ -735,6 +824,39 @@ export function register(ctx) {
   app.get('/api/teams/:id', wrap(ctx, 'GET', '/api/teams/:id', async (c) => {
     const team = getTeamOrError(c.params, c.res);
     sendJson(c.res, 200, { team });
+  }));
+
+  // PATCH /api/teams/:id (§2.7) — corps { maxRounds?, memberMaxTurns? } (au moins un champ) →
+  // 200 { team } ; 400 si invalide ; 404 si équipe inconnue. AUTORISÉ pendant un run : la boucle
+  // d'orchestration relit team.maxRounds à chaque itération et --max-turns est relu à chaque
+  // appel de membre → la nouvelle valeur s'applique au tour suivant.
+  app.patch('/api/teams/:id', wrap(ctx, 'PATCH', '/api/teams/:id', async (c) => {
+    const { res, params, body, ip } = c;
+    const team = getTeamOrError(params, res);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw new HttpError(400, 'bad_request', 'corps JSON objet requis');
+    }
+    const hasRounds = body.maxRounds !== undefined && body.maxRounds !== null;
+    const hasTurns = body.memberMaxTurns !== undefined && body.memberMaxTurns !== null;
+    if (!hasRounds && !hasTurns) {
+      throw new HttpError(400, 'bad_request', 'au moins un champ requis (maxRounds, memberMaxTurns)');
+    }
+    if (hasRounds) {
+      if (!Number.isInteger(body.maxRounds) || body.maxRounds < MIN_ROUNDS || body.maxRounds > MAX_ROUNDS) {
+        throw new HttpError(400, 'bad_request', `maxRounds invalide (entier ${MIN_ROUNDS}..${MAX_ROUNDS})`);
+      }
+      team.maxRounds = body.maxRounds;
+    }
+    if (hasTurns) {
+      if (!Number.isInteger(body.memberMaxTurns) || body.memberMaxTurns < 1 || body.memberMaxTurns > MAX_MEMBER_MAX_TURNS) {
+        throw new HttpError(400, 'bad_request', `memberMaxTurns invalide (entier 1..${MAX_MEMBER_MAX_TURNS})`);
+      }
+      team.memberMaxTurns = body.memberMaxTurns;
+    }
+    team.updatedAt = new Date().toISOString();
+    persistTeam(team);
+    auditCall(ctx, ip, 'team.update', team.id, `maxRounds:${team.maxRounds} memberMaxTurns:${team.memberMaxTurns ?? DEFAULT_MEMBER_MAX_TURNS}`);
+    sendJson(res, 200, { team });
   }));
 
   // DELETE /api/teams/:id — H5 : stopAndDeleteTeam marque la team supprimée (le run en cours ne
@@ -861,7 +983,9 @@ export function register(ctx) {
     }
     let trimmed = text.trim();
     if (tags.length) trimmed = trimmed + '\n' + tags.join(' ');
-    const mentions = scanHandles(trimmed); // handles @ trouvés dans le message humain (§15.2)
+    // message humain : comportement inchangé, TOUS les @handle comptent (§2.3) — stockés en
+    // handles canoniques (insensible à la casse côté parsing §2.4)
+    const mentions = scanMentionHandles(team, trimmed);
     const entry = { ts: new Date().toISOString(), memberIndex: -1, label: 'Vous', text: trimmed, ...(mentions.length ? { mentions } : {}) };
     // §15.2 : les mentions du message humain alimentent la file de parole — directement dans
     // la file du run actif s'il y en a un, sinon dans team.pendingMentions (persisté) qui
@@ -905,9 +1029,16 @@ export const __test = {
   buildPrompt,
   formatTranscript,
   memberLabel,
-  memberHandle,
+  teamHandles,
+  handleIndex,
   scanHandles,
   scanMentionIndexes,
-  queueMentions,
-  entryText,
+  scanMentionHandles,
+  queueHandoff,
+  // réexportés depuis le module pur T1 (team-turn.js) pour les tests
+  createReplyTracker,
+  parseMemberReply,
+  memberHandles,
+  DEFAULT_MEMBER_MAX_TURNS,
+  MAX_MEMBER_MAX_TURNS,
 };
