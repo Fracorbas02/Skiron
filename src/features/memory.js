@@ -92,30 +92,44 @@ import { writeSkillFile } from '../core/skillsmd.js'; // P4.5 — approbation d'
 import { hasProfile, refreshProfileContext } from './profiles.js';
 import { saveSessionMeta } from '../core/store.js'; // P4.6 — persistance meta-only de la session curator (store.js n'importe aucune feature → aucun cycle)
 
-/** Prompt de curation (constante) envoyé au run vibe du curator — l'agent édite via les outils MCP. */
+/** Prompt du curator : tâche de fond qui range la mémoire d'un profil (mêmes règles que le bloc
+ * mémoire injecté aux sessions, core/runopts.js buildMemoryBlock, et que la description de
+ * vcw_memory) — consolider plutôt qu'empiler, contenu long → note, jamais la persona. */
 export function CURATOR_PROMPT(profile) {
   return [
-    `# Curation de la mémoire du profil « ${profile} » (façon Hermes)`,
+    `# Curation de la mémoire du profil « ${profile} » (tâche de fond)`,
     ``,
-    `Tu es le curator du profil « ${profile} ». Mets à jour sa mémoire persistante à partir de`,
-    `l'historique récent, SANS perdre d'information importante et SANS inventer.`,
+    `Tu n'es pas en conversation : personne ne lit ta réponse en direct. Ta seule tâche est de`,
+    `remettre en ordre la mémoire persistante du profil « ${profile} » d'après son activité récente.`,
+    `N'invente rien ; dans le doute, ne change rien.`,
     ``,
-    `1. Lis la mémoire actuelle avec l'outil MCP \`vcw_memory_read\` :`,
-    `   - { profile: "${profile}", kind: "memory" } puis { profile: "${profile}", kind: "user" } ;`,
-    `   - la persona avec \`vcw_soul_read\` : { profile: "${profile}" }.`,
-    `2. Consulte les conversations récentes si besoin : \`vcw_sessions_search\` { q } et`,
-    `   \`vcw_sessions_read\` { sessionId }.`,
-    `3. Écris le résultat avec l'outil MCP \`vcw_memory\` (action add|patch|remove, P4.2) :`,
-    `   - kind "memory" / "user" : action "add" — ajoute une entrée datée (YYYY-MM-DD) et concise`,
-    `     à MEMORY.md / USER.md (décisions, préférences, procédures, URLs, faits importants),`,
-    `     ou "patch"/"remove" pour consolider une entrée existante (plafond atteint → supprime/`,
-    `     patche une entrée DANS LE MÊME appel, aucune compaction automatique) ;`,
-    `     « vcw_memory_write » reste accepté comme alias de add (rétrocompat) ;`,
-    `   - kind "soul" : réécris SOUL.md uniquement si la personnalité doit évoluer.`,
-    `   Règles : dédoublonne, retire les infos périmées ou contredites, reste concis (markdown).`,
-    `4. Ne modifie rien d'autre. Termine par un court résumé de ce que tu as écrit.`,
+    `1. Lis l'état actuel : \`vcw_memory_read\` (kind "memory", puis kind "user") et tes notes`,
+    `   récentes avec \`vcw_notes_search\` sans q.`,
+    `2. Parcours l'activité récente : \`vcw_sessions_search\` (mots-clés) puis \`vcw_sessions_read\``,
+    `   sur les conversations utiles.`,
+    `3. Mets la mémoire courte à jour avec \`vcw_memory\` (action add | patch | remove) :`,
+    `   - à retenir : préférences et corrections de l'utilisateur, faits stables sur son`,
+    `     environnement (machines, chemins, conventions, outils), décisions prises, leçons tirées`,
+    `     d'une erreur ;`,
+    `   - à ne pas retenir : l'avancement d'une tâche, ce qui se trouve dans le code ou les`,
+    `     fichiers, le contenu des conversations (retrouvable avec vcw_sessions_search) ;`,
+    `   - consolide plutôt qu'empiler : fusionne les doublons et corrige ce qui est devenu faux`,
+    `     (patch), supprime ce qui est périmé (remove). Une entrée = un fait court et autonome ;`,
+    `   - contenu long ou détaillé (rapport, procédure, résultats) : mets-le dans une note`,
+    `     (\`vcw_notes_add\`, ou \`vcw_notes_update\` avec append pour compléter une note existante)`,
+    `     et garde au plus une ligne qui y renvoie dans la mémoire courte ;`,
+    `   - plafond atteint : libère de la place (patch, remove ou déplacement vers une note) avant`,
+    `     d'ajouter.`,
+    `4. Ne touche ni à la persona (SOUL), ni aux skills, ni à rien d'autre.`,
+    `5. S'il n'y a rien d'utile à changer, ne change rien.`,
+    ``,
+    `Termine par un résumé de 3 lignes au plus : ce que tu as ajouté, modifié, supprimé ou`,
+    `déplacé en note (ou « rien à changer »).`,
   ].join('\n');
 }
+
+/** Titre de la session dédiée au curator d'un profil (tâche de fond, pas une conversation). */
+export const curatorTitle = (name) => `Curation mémoire · ${name}`;
 
 function requireProfile(ctx, name) {
   if (typeof name !== 'string' || !RE_ID.test(name)) {
@@ -412,6 +426,32 @@ function sessionProfileOf(sess) {
 
 // P4.6 — garde in-memory : PAS de curator concurrent sur le même profil
 const curatorBusy = new Set(); // profils avec un curator en cours de lancement/actif
+// curation automatique en cours : profil → { triggerId, runId, curatorSessionId } (notification de fin)
+const curatorTriggers = new Map();
+
+// Notification « tâche de fond » diffusée sur le flux SSE d'une conversation (event
+// 'background-task') : l'UI affiche un bandeau au lieu de laisser croire à une conversation.
+function notifyBackgroundTask(ctx, sessionId, payload) {
+  if (!sessionId || !RE_ID.test(sessionId) || !ctx.sse || typeof ctx.sse.broadcast !== 'function') return;
+  try { ctx.sse.broadcast(sessionId, 'background-task', { kind: 'memory-curator', ...payload }); } catch { /* best-effort */ }
+}
+
+// Résumé final du curator (dernier message assistant de sa session), tronqué
+function curatorSummary(ctx, session) {
+  try {
+    const entries = session && Array.isArray(session.entries) && session.entries.length
+      ? session.entries
+      : (typeof ctx.store.getEntries === 'function' ? ctx.store.getEntries(session.id) : []);
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i];
+      if (e && e.type === 'assistant' && typeof e.text === 'string' && e.text.trim()) {
+        const t = e.text.replace(/\s+/g, ' ').trim();
+        return t.length > 300 ? t.slice(0, 300) + '…' : t;
+      }
+    }
+  } catch { /* ignore */ }
+  return '';
+}
 
 // Source « kind » du run déclencheur, héritée par la session curator (champ source)
 function triggerSourceOf(sess) {
@@ -435,6 +475,9 @@ async function launchCurator(ctx, profile, triggerSession) {
     session.source = src;
     const mem = memorySettings(ctx);
     if (typeof mem.reviewModel === 'string' && mem.reviewModel) session.model = mem.reviewModel; // → --model (1er run) / set_config_option model (ACP)
+    // chaque curation repart d'une session vibe neuve : mémoire injectée à jour au 1er message,
+    // pas d'historique de curations précédentes qui s'accumule (contexte et coût)
+    session.vibeSessionId = null;
     session.updatedAt = new Date().toISOString();
     try { saveSessionMeta(ctx.store, session); } catch { /* best-effort : persisté au prochain save meta */ }
     const opts = { ip: 'memory-nudge', source: src };
@@ -442,6 +485,11 @@ async function launchCurator(ctx, profile, triggerSession) {
     // --max-price = reviewMaxPrice (défaut 0.05) — passé en opts.maxPrice (vibe.js / vibe-acp.js)
     opts.maxPrice = Number.isFinite(mp) && mp >= 0 ? mp : REVIEW_MAX_PRICE_DEFAULT;
     const runId = await ctx.vibe.startRun(session, CURATOR_PROMPT(profile), opts);
+    // notification « tâche de fond » sur la conversation qui l'a déclenchée (et à sa fin, voir
+    // le hook de fin de run du curator dans register)
+    const triggerId = triggerSession && typeof triggerSession.id === 'string' ? triggerSession.id : '';
+    curatorTriggers.set(profile, { triggerId, runId, curatorSessionId: session.id });
+    notifyBackgroundTask(ctx, triggerId, { state: 'running', profile, sessionId: session.id, runId });
     const db = pendingDb(ctx);
     if (db) {
       try {
@@ -543,8 +591,9 @@ function curatorSession(ctx, name) {
     // F10 (verify-p4) — profil actif posé (persisté) sur la session curator existante :
     // VCW_RUN_PROFILE = name au spawn du run (runContextEnv : session.profile || session.agent),
     // même SANS agent toml ~/.vibe/agents/<name>.toml → le curator peut écrire la mémoire.
-    if (existing.profile !== name) {
+    if (existing.profile !== name || existing.title !== curatorTitle(name)) {
       existing.profile = name;
+      existing.title = curatorTitle(name); // ancien titre « Curator <name> » → titre de tâche de fond
       try { saveSessionMeta(ctx.store, existing); } catch { /* best-effort : persisté au prochain save */ }
     }
     return existing;
@@ -553,7 +602,7 @@ function curatorSession(ctx, name) {
   const agentToml = path.join(vibeHome(), '.vibe', 'agents', `${name}.toml`);
   const session = {
     id: randomUUID(),
-    title: `Curator ${name}`,
+    title: curatorTitle(name),
     titleAuto: false,
     workdir: ctx.config.homeDir, // homeDir (realpath, dans allowedDirs) — PAS le contexte du profil
     model: ctx.config.defaultModel,
@@ -600,7 +649,8 @@ export function register(ctx) {
         const db = pendingDb(ctx);
         if (!db) return; // state.db indisponible → pas de compteur (mode sans base)
         const mem = memorySettings(ctx);
-        const nudgeInterval = Number.isInteger(mem.nudgeInterval) && mem.nudgeInterval >= 1
+        // nudgeInterval : 0 = curation automatique désactivée ; absent/invalide = défaut (10)
+        const nudgeInterval = Number.isInteger(mem.nudgeInterval) && mem.nudgeInterval >= 0
           ? mem.nudgeInterval
           : NUDGE_INTERVAL_DEFAULT;
         let runsDone = 0;
@@ -612,7 +662,7 @@ export function register(ctx) {
           const row = tx.prepare('SELECT runs_done FROM profile_stats WHERE profile = ?').get(profile);
           runsDone = row ? Number(row.runs_done) || 0 : 0;
         });
-        if (runsDone > 0 && runsDone % nudgeInterval === 0) {
+        if (nudgeInterval > 0 && runsDone > 0 && runsDone % nudgeInterval === 0) {
           void launchCurator(ctx, profile, sess); // EN ARRIÈRE-PLAN (pas d'await dans le hook)
         }
       } catch (e) {
@@ -622,8 +672,22 @@ export function register(ctx) {
     // P4.6 — libération de la garde curator quand le run du curator se termine
     // (F10 : la session curator a un champ curator → sessionProfileOf renvoie '' → le hook
     // ci-dessus ne compte PAS ses runs dans profile_stats : pas de boucle curator-sur-curator)
-    ctx.vibe.onRunFinished((s) => {
-      try { if (s && s.curator) curatorBusy.delete(String(s.curator)); } catch { /* ignore */ }
+    ctx.vibe.onRunFinished((s, state) => {
+      try {
+        if (!s || !s.curator) return;
+        const profile = String(s.curator);
+        curatorBusy.delete(profile);
+        const t = curatorTriggers.get(profile);
+        if (!t || t.curatorSessionId !== s.id) return; // curation manuelle : pas de conversation à notifier
+        curatorTriggers.delete(profile);
+        notifyBackgroundTask(ctx, t.triggerId, {
+          state: state === 'done' ? 'done' : (state === 'stopped' ? 'stopped' : 'error'),
+          profile,
+          sessionId: s.id,
+          runId: t.runId,
+          summary: curatorSummary(ctx, s),
+        });
+      } catch { /* ignore */ }
     });
   }
 
@@ -852,7 +916,8 @@ export function register(ctx) {
       session = ctx.store.getSession(sid);
       if (!session) throw new HttpError(404, 'not_found', `session « ${sid} » introuvable`);
     } else {
-      session = curatorSession(ctx, name); // dédiée « Curator <name> », créée si absente
+      session = curatorSession(ctx, name); // dédiée « Curation mémoire · <name> », créée si absente
+      if (!ctx.vibe.hasActiveRun(session)) session.vibeSessionId = null; // curation = session vibe neuve
     }
     if (ctx.vibe.hasActiveRun(session)) {
       throw new HttpError(409, 'conflict', 'un run est déjà actif sur la session de curation');

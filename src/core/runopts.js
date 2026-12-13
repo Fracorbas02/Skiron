@@ -630,7 +630,7 @@ export function sanitizeV9(v9) {
   // P5.5 — budgets : défaut global { maxPrice?, maxTokens? } (mêmes règles)
   const gb = sanitizeBudget(src.budgets);
   if (gb) out.budgets = gb;
-  // P4.5/P4.6/P4.8 — v9.memory : writeApproval (bool ou { source: bool }), nudgeInterval (entier >= 1,
+  // P4.5/P4.6/P4.8 — v9.memory : writeApproval (bool ou { source: bool }), nudgeInterval (entier >= 0, 0 = désactivé,
   // défaut 10, lu par le hook de fin de run), reviewMaxPrice (nombre >= 0, défaut 0.05, passé en
   // --max-price au curator), reviewModel (modèle du curator, passé en --model), notifications
   // ('on'|'off', défaut on — notification gateway « 💾 Mémoire mise à jour » en fin de run)
@@ -639,7 +639,7 @@ export function sanitizeV9(v9) {
     const m = {};
     const wa = sanitizeWriteApproval(mem.writeApproval);
     if (wa !== undefined) m.writeApproval = wa;
-    if (Number.isInteger(mem.nudgeInterval) && mem.nudgeInterval >= 1 && mem.nudgeInterval <= V9_NUDGE_INTERVAL_MAX) {
+    if (Number.isInteger(mem.nudgeInterval) && mem.nudgeInterval >= 0 && mem.nudgeInterval <= V9_NUDGE_INTERVAL_MAX) { // 0 = curation auto désactivée
       m.nudgeInterval = mem.nudgeInterval;
     }
     if (typeof mem.reviewMaxPrice === 'number' && Number.isFinite(mem.reviewMaxPrice)

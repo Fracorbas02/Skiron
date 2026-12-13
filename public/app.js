@@ -599,15 +599,66 @@ async function loadSessions(selectId) {
   if (!want && state.sessions.length) {
     // scoping projet : pré-sélectionner la plus récente DU PROJET (sans forcer si une session
     // courante existe déjà, même hors projet — on la laisse telle quelle)
+    const convs = state.sessions.filter((s) => !s.curator); // jamais une tâche de fond
     const pool = state.projectMode
-      ? state.sessions.filter((s) => s.projectId === state.projectMode)
-      : state.sessions;
-    const src = pool.length ? pool : state.sessions;
+      ? convs.filter((s) => s.projectId === state.projectMode)
+      : convs;
+    const src = pool.length ? pool : convs;
     want = [...src].sort((a, b) =>
       String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))[0].id;
   }
   renderSessionList();
   if (want && state.streamFor !== want) await selectSession(want);
+}
+
+/* ---------- tâches de fond (curation automatique de la mémoire d'un profil) ----------
+ * Les sessions dédiées au curator (champ curator) ne sont pas des conversations : elles sont
+ * listées à part, ouvertes en lecture seule (bandeau explicatif, pas de composer), et leur
+ * lancement / leur fin est signalé par un bandeau sur la conversation qui les a déclenchées
+ * (event SSE 'background-task'). */
+function renderBackgroundTasks() {
+  const sec = byId('bg-section');
+  const ul = byId('bg-list');
+  if (!sec || !ul) return;
+  const tasks = (state.sessions || []).filter((s) => s && s.curator)
+    .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+  sec.hidden = tasks.length === 0;
+  ul.replaceChildren();
+  for (const s of tasks) {
+    const li = el('li');
+    const btn = el('button', 'session-item' + (s.id === state.currentSessionId ? ' active' : ''));
+    btn.type = 'button';
+    btn.dataset.id = s.id;
+    btn.title = 'Tâche de fond : curation automatique de la mémoire du profil « ' + s.curator + ' »';
+    btn.appendChild(el('span', 's-title', 'Mémoire de ' + s.curator));
+    const meta = el('span', 's-meta');
+    if (s.activeRunId) meta.appendChild(el('span', 'badge run', '● curation en cours'));
+    else meta.appendChild(el('span', 's-date', 'dernière curation ' + fmtRel(s.updatedAt || s.createdAt)));
+    btn.appendChild(meta);
+    li.appendChild(btn);
+    ul.appendChild(li);
+  }
+}
+
+async function refreshSessionsQuiet() {
+  try {
+    const data = await api('/api/sessions');
+    state.sessions = (data && data.sessions) || [];
+    renderSessionList();
+  } catch { /* silencieux */ }
+}
+
+function onBackgroundTask(d) {
+  if (!d || d.kind !== 'memory-curator') return;
+  const who = '« ' + String(d.profile || '') + ' »';
+  if (d.state === 'running') {
+    banner('Tâche de fond : curation de la mémoire de ' + who + ' en cours (l’agent relit l’activité récente et range sa mémoire). Suivi dans « Tâches de fond ».');
+  } else if (d.state === 'done') {
+    banner('Curation de la mémoire de ' + who + ' terminée' + (d.summary ? ' : ' + d.summary : '.'));
+  } else {
+    banner('Curation de la mémoire de ' + who + (d.state === 'stopped' ? ' arrêtée.' : ' en échec — voir « Tâches de fond ».'), d.state !== 'stopped');
+  }
+  refreshSessionsQuiet();
 }
 
 function projectNameOf(pid) {
@@ -623,6 +674,7 @@ function renderSessionList() {
     return;
   }
   renderSearchCount();
+  renderBackgroundTasks();
   const ul = byId('session-list');
   ul.replaceChildren();
   const q = state.sessionFilter.trim().toLowerCase();
@@ -634,6 +686,7 @@ function renderSessionList() {
     // les conversations de projet restent dans leur dossier de la sidebar PROJETS :
     // #session-list = conversations SANS projet + celles du projectMode courant
     if (s.projectId && s.projectId !== state.projectMode) return false;
+    if (s.curator) return false; // tâche de fond : section dédiée (renderBackgroundTasks)
     return !q || String(s.title || '').toLowerCase().includes(q) || String(s.id).includes(q);
   });
   if (!visible.length) {
@@ -1258,6 +1311,7 @@ function renderChatBadges() {
     if (!parts.some((x) => x.toLowerCase() === String(s.profile).toLowerCase())) parts.push(s.profile);
     tip.push('Profil : ' + s.profile);
   }
+  if (s.curator) { parts.unshift('tâche de fond'); tip.unshift('Tâche de fond : curation automatique de la mémoire'); }
   if (s.model) { parts.push(s.model); tip.push('Modèle : ' + s.model); }
   if (s.approvalPolicy) { parts.push(s.approvalPolicy); tip.push('Approbation : ' + s.approvalPolicy); }
   if (s.workdir) tip.push('Dossier : ' + s.workdir);
@@ -1294,7 +1348,12 @@ async function selectSession(id) {
   state.typingEl = null;
   clearApprovalCards(); // P5.6 — les cartes d'approbation appartiennent à la session courante
   const entries = Array.isArray(s.entries) ? s.entries : [];
-  if (!entries.length) {
+  byId('composer').hidden = !!s.curator; // tâche de fond : lecture seule
+  if (s.curator) {
+    log.appendChild(el('p', 'empty', 'Tâche de fond, pas une conversation : curation automatique de la mémoire du profil « ' +
+      s.curator + ' ». Après un certain nombre de réponses de ce profil (10 par défaut, réglage settings.v9.memory.nudgeInterval ; 0 = désactivé), ' +
+      'un agent relit l’activité récente et range sa mémoire courte et ses notes. Ci-dessous, le déroulé de ses passages.'));
+  } else if (!entries.length) {
     log.appendChild(el('p', 'empty', 'Aucun message pour l’instant — envoyez un message ci-dessous.'));
   }
   for (const entry of entries) renderEntry(entry);
@@ -1413,6 +1472,11 @@ function openStream(id) {
   // P5.6 — approbations interactives : à chaque demande de permission de l'agent, une carte
   // NON BLOQUANTE (jamais de modale) est empilée en haut du transcript (voir section dédiée
   // ci-dessous : addApprovalCard / decideApproval / resolveApprovalCard).
+  es.addEventListener('background-task', (ev) => {
+    let d = null;
+    try { d = JSON.parse(ev.data); } catch { return; }
+    onBackgroundTask(d);
+  });
   es.addEventListener('permission-request', (ev) => {
     let a = null;
     try { a = JSON.parse(ev.data); } catch { return; }
@@ -7262,6 +7326,7 @@ function wireEvents() {
   byId('session-search').addEventListener('input', onSessionSearch);
   byId('session-import-file').addEventListener('change', onSessionImportFile);
   byId('session-list').addEventListener('click', onSessionListClick);
+  byId('bg-list').addEventListener('click', onSessionListClick); // tâches de fond : même navigation
   const projectSidebarList = byId('project-list');
   if (projectSidebarList) projectSidebarList.addEventListener('click', onProjectSidebarClick);
   byId('agent-rail').addEventListener('click', onAgentRailClick);

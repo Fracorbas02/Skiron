@@ -326,7 +326,7 @@ test('intégration: POST /api/profiles/:name/memory/curate → 202, session « C
   assert.ok(r.json.runId && r.json.sessionId);
   const sid = r.json.sessionId;
   let sess = (await api('GET', `/api/sessions/${sid}`)).json.session;
-  assert.equal(sess.title, 'Curator neo');
+  assert.equal(sess.title, 'Curation mémoire · neo');
   assert.equal(sess.workdir, fs.realpathSync(home), 'workdir = homeDir');
   assert.equal(sess.curator, 'neo');
   assert.equal(sess.activeRunId, r.json.runId);

@@ -492,7 +492,7 @@ test('4 — F10 : profil SANS agent toml → nudge → curator lancé avec VCW_R
 
   // la session curator est persistée avec profile=PROF (et curator=PROF)
   const list = await api('GET', '/api/sessions');
-  const summary = list.json.sessions.find((s) => s.title === `Curator ${PROF}`);
+  const summary = list.json.sessions.find((s) => s.title === `Curation mémoire · ${PROF}`);
   assert.ok(summary, 'session curator retrouvée dans la liste');
   const det = await api('GET', `/api/sessions/${summary.id}`);
   assert.equal(det.status, 200, det.text);
