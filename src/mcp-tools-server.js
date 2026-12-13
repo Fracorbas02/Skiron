@@ -96,7 +96,7 @@ import { sanitizedChildEnv } from './core/config.js';
 import { searchSessions, snippetAround, entryIndexText, foldText, entryText } from './core/search.js'; // P2.8 — recherche FTS5 (module pur, aucun import node:sqlite → aucun cycle avec le garde-fou boot) ; P2.res — entryIndexText/foldText pour le repli anti-fuite ; F15/B12 — entryText (gère text ET content) pour la réponse du sous-agent délégué
 import { isBlockedIp, safeLookup } from './core/netguard.js'; // SSRF VULN-01 (définitions déplacées dans core/netguard.js)
 import { withLockSync } from './core/lock.js'; // M9 — verrou cross-process partagé avec l'API web
-import { readDoc, writeDoc, RE_KIND, MEMORY_KINDS } from './core/memory.js'; // v9 §48.1 — mémoire/persona des profils
+import { readDoc, writeDoc, addEntry, patchEntry, removeEntry, maxCharsForKind, RE_KIND, MEMORY_KINDS } from './core/memory.js'; // v9 §48.1 + P4.1/P4.2/P4.3 — mémoire/persona des profils (entrées « § », plafonds, verrou, anti-injection)
 import { writeSkillFile } from './core/skillsmd.js'; // v9 — self-improvement : vcw_skill_write
 // P2.9 — le pont travaille directement sur data/state.db (WAL + busy_timeout + tx() avec
 // retry) : la concurrence multi-process avec le serveur est gérée par SQLite (corrige B1 :
@@ -512,7 +512,10 @@ const enabledTools = () => loadTools().filter((t) => t.enabled !== false);
  * - vcw_profile_memory  : lit la mémoire d'un profil (profiles/<nom>/memory/)
  * - vcw_profiles_list   : liste les profils disponibles
  * - vcw_memory_read / vcw_soul_read (v9 §48.1) : lisent MEMORY.md / USER.md / SOUL.md d'un profil ;
- *   vcw_memory_write accepte un kind? optionnel (memory|user|soul, défaut memory)
+ *   vcw_memory (P4.2 : add|patch|remove sur les entrées « § » de MEMORY.md/USER.md, plafonds P4.1,
+ *   verrou cross-process, contrôle anti-injection P4.3) ; vcw_memory_write reste accepté comme
+ *   ALIAS de « vcw_memory » action=add (rétrocompat, documenté dans tools/list) et accepte un
+ *   kind? optionnel (memory|user|soul, défaut memory)
  * Aucun secret n'est jamais loggé (stderr uniquement, sans contenu).
  *
  * F6 (audit S6 + S6b + S6c) — contexte du run : le serveur pose VCW_RUN_PROFILE / VCW_RUN_SOURCE /
@@ -707,81 +710,132 @@ function nativeSoulRead(args) {
   return { text: JSON.stringify({ profile, content }) };
 }
 
-/* vcw_memory_write (v8, étendu v9 §48.1) : l'agent écrit lui-même dans la mémoire persistante de
- * son profil. kind optionnel (défaut "memory", rétrocompatible) :
- *   - kind "memory" | "user" → append dans memory/MEMORY.md / memory/USER.md (plafond 100 000 car.)
- *     + régénère context/AGENTS.md (lu par vibe à la session suivante) ;
- *   - kind "soul" → remplace SOUL.md (persona) + resynchronise le prompt vibe si l'agent est sync.
- * L'écriture elle-même passe par writeDoc (core/memory.js : atomique tmp+rename, mode 0600). */
-const MEMORY_MAX = 100_000;
+/* vcw_memory (P4.2) + vcw_memory_write (v8, alias rétrocompatible de « vcw_memory » action=add) :
+ * l'agent gère lui-même la mémoire persistante de son profil, PAR ENTRÉES « § » (P4.1) :
+ *   - action "add"    → addEntry (core/memory.js) : refus des doublons exacts (409), refus si le
+ *                       plafond du kind est dépassé (413 — consolider/supprimer DANS LE MÊME TOUR,
+ *                       pas de compaction automatique), validation anti-injection (P4.3), écriture
+ *                       sous verrou cross-process ;
+ *   - action "patch"  → patchEntry { find, replace } : remplace une sous-chaîne UNIQUE dans UNE
+ *                       entrée ; 0 ou 2+ correspondances → refus explicite ;
+ *   - action "remove" → removeEntry { contains } : supprime l'entrée contenant une sous-chaîne
+ *                       unique ; ambigu → refus explicite ;
+ *   - kind "soul"     → add remplace SOUL.md entier (persona, writeDoc) + resynchronise le prompt
+ *                       vibe si l'agent est sync (les entrées « § » ne concernent que memory|user).
+ * kind "memory" (défaut) | "user" → memory/MEMORY.md | memory/USER.md + régénère context/AGENTS.md
+ * (lu par vibe à la session suivante).
+ * Scoping profil identique à vcw_memory_read (F6/S6) : en contexte de run (VCW_RUN_SOURCE posé),
+ * une écriture vers un AUTRE profil que VCW_RUN_PROFILE est refusée explicitement ; sans profil
+ * actif → écriture refusée (lecture seule) ; en source « web » sans profil → admin (accès complet).
+ * Les écritures passent par core/memory.js (atomique tmp+rename 0600, verrou <file>.lock). */
 const KIND_LABEL = { memory: 'MEMORY.md', user: 'USER.md', soul: 'SOUL.md' };
 
-async function nativeMemoryWrite(args) {
-  const name = String((args && args.profile) || '').trim();
-  const content = String((args && args.content) || '').trim();
-  const kind = args && args.kind !== undefined && args.kind !== null && args.kind !== '' ? String(args.kind) : 'memory';
-  if (!RE_ID.test(name)) return { isError: true, text: 'profile invalide (attendu ^[A-Za-z0-9_-]{1,64}$)' };
-  if (!RE_KIND.test(kind)) return { isError: true, text: `kind invalide (attendu ${MEMORY_KINDS.join('|')}, défaut memory)` };
+// Résout le profil autorisé pour une ÉCRITURE mémoire (scoping F6/S6, identique à vcw_memory_read :
+// VCW_RUN_PROFILE en run ; web sans profil = admin). Retourne { profile } ou { error } (résultat isError).
+function memoryWriteScope(rawProfile) {
+  const name = String(rawProfile || '').trim();
+  if (!RE_ID.test(name)) return { error: { isError: true, text: 'profile invalide (attendu ^[A-Za-z0-9_-]{1,64}$)' } };
   // F6 (S6) — écriture scopée au profil actif du run : en contexte de run, une écriture vers un
   // AUTRE profil est refusée explicitement ; sans profil actif → écriture refusée (lecture seule)
   if (HAS_RUN_CTX) {
     if (!RUN_PROFILE) {
-      return { isError: true, text: 'écriture mémoire refusée : ce run n\'a pas de profil actif (VCW_RUN_PROFILE non défini) — pont limité à la lecture seule (F6/S6)' };
+      return { error: { isError: true, text: 'écriture mémoire refusée : ce run n\'a pas de profil actif (VCW_RUN_PROFILE non défini) — pont limité à la lecture seule (F6/S6)' } };
     }
     if (name !== RUN_PROFILE) {
-      return { isError: true, text: `écriture vers le profil « ${name} » refusée : seul le profil actif de ce run (« ${RUN_PROFILE} ») est modifiable (F6/S6)` };
+      return { error: { isError: true, text: `écriture vers le profil « ${name} » refusée : seul le profil actif de ce run (« ${RUN_PROFILE} ») est modifiable (F6/S6)` } };
     }
   }
-  if (!content || content.length > 8000) return { isError: true, text: 'content requis (1..8000 caractères)' };
-  let current;
-  try {
-    current = readDoc(MEM_CTX, name, kind);
-  } catch (e) {
-    return { isError: true, text: String((e && e.message) || e).slice(0, 200) };
-  }
-  if (current === null) return { isError: true, text: `profil « ${name} » introuvable` };
-  // soul → remplacement de la persona ; memory/user → append (rétrocompatible v8)
-  let next;
+  return { profile: name };
+}
+
+// Effets de bord après écriture mémoire (identiques à l'historique v8/v9) :
+// kind=soul → resync du prompt vibe (~/.vibe/prompts/<name>.md = SOUL.md) si l'agent est sync ;
+// memory|user → régénère context/AGENTS.md (injecté par vibe à la prochaine session).
+function memoryPostWrite(kind, name) {
+  const dir = path.join(HOME_DIR, 'profiles', name);
   if (kind === 'soul') {
-    next = content + '\n';
-  } else {
-    next = (current ? current.replace(/\s*$/, '') + '\n\n' : '') + content + '\n';
-    if (next.length > MEMORY_MAX) next = next.slice(next.length - MEMORY_MAX);
-  }
-  try {
-    await writeDoc(MEM_CTX, name, kind, next); // atomique 0600
-    const dir = path.join(HOME_DIR, 'profiles', name);
-    if (kind === 'soul') {
-      // resync du prompt vibe (~/.vibe/prompts/<name>.md) si l'agent vibe est synchronisé
-      const agentToml = path.join(VIBE_HOME_DIR, '.vibe', 'agents', `${name}.toml`);
-      if (fs.existsSync(agentToml)) {
-        const promptsDir = path.join(VIBE_HOME_DIR, '.vibe', 'prompts');
-        fs.mkdirSync(promptsDir, { recursive: true });
-        const pf = path.join(promptsDir, `${name}.md`);
-        const tmp = `${pf}.tmp-${randomUUID()}`;
-        fs.writeFileSync(tmp, next, { mode: 0o600 });
-        fs.chmodSync(tmp, 0o600);
-        fs.renameSync(tmp, pf);
-      }
-    } else {
-      // régénère context/AGENTS.md (la mémoire sera injectée à la prochaine session)
-      const toml = readTextSafe(path.join(dir, 'profile.toml'), 4000);
-      const dm = /display_name\s*=\s*"((?:[^"\\]|\\.)*)"/m.exec(toml);
-      const display = dm ? dm[1] : name;
-      const memDir = path.join(dir, 'memory');
-      const agentsMd =
-        `# Contexte du profil « ${display} » — généré par Skiron\n\n` +
-        `## Mémoire de l'agent (MEMORY.md)\n\n${readTextSafe(path.join(memDir, 'MEMORY.md')) || '(vide)'}\n\n` +
-        `## Profil utilisateur (USER.md)\n\n${readTextSafe(path.join(memDir, 'USER.md')) || '(vide)'}\n\n` +
-        `## Sessions récentes (SESSIONS.md)\n\n${readTextSafe(path.join(memDir, 'SESSIONS.md')) || '(vide)'}\n`;
-      fs.mkdirSync(path.join(dir, 'context'), { recursive: true });
-      fs.writeFileSync(path.join(dir, 'context', 'AGENTS.md'), agentsMd, { mode: 0o600 });
+    const agentToml = path.join(VIBE_HOME_DIR, '.vibe', 'agents', `${name}.toml`);
+    if (fs.existsSync(agentToml)) {
+      const promptsDir = path.join(VIBE_HOME_DIR, '.vibe', 'prompts');
+      fs.mkdirSync(promptsDir, { recursive: true });
+      const pf = path.join(promptsDir, `${name}.md`);
+      const next = readTextSafe(path.join(dir, 'SOUL.md'));
+      const tmp = `${pf}.tmp-${randomUUID()}`;
+      fs.writeFileSync(tmp, next, { mode: 0o600 });
+      fs.chmodSync(tmp, 0o600);
+      fs.renameSync(tmp, pf);
     }
-    const extra = kind === 'soul' ? ' ; prompt vibe resynchronisé' : ' ; AGENTS.md régénéré, injecté à la prochaine session';
-    return { text: `Document « ${KIND_LABEL[kind]} » du profil « ${name} » mis à jour (${Buffer.byteLength(next, 'utf8')} octets, mode 0600)${extra}.` };
-  } catch (e) {
-    return { isError: true, text: 'écriture mémoire impossible: ' + String((e && e.message) || e).slice(0, 120) };
+    return ' ; prompt vibe resynchronisé';
   }
+  const toml = readTextSafe(path.join(dir, 'profile.toml'), 4000);
+  const dm = /display_name\s*=\s*"((?:[^"\\]|\\.)*)"/m.exec(toml);
+  const display = dm ? dm[1] : name;
+  const memDir = path.join(dir, 'memory');
+  // NB P4.4 : la régénération via l'UI/HTTP (refreshProfileContext, src/features/profiles.js) ne
+  // contient PLUS la mémoire (snapshot gelé injecté via le prompt au 1er run) ; la régénération
+  // par le PONT MCP ci-dessous conserve le contenu mémoire (comportement historique du pont).
+  const agentsMd =
+    `# Contexte du profil « ${display} » — généré par Skiron\n\n` +
+    `## Mémoire de l'agent (MEMORY.md)\n\n${readTextSafe(path.join(memDir, 'MEMORY.md')) || '(vide)'}\n\n` +
+    `## Profil utilisateur (USER.md)\n\n${readTextSafe(path.join(memDir, 'USER.md')) || '(vide)'}\n\n` +
+    `## Sessions récentes (SESSIONS.md)\n\n${readTextSafe(path.join(memDir, 'SESSIONS.md')) || '(vide)'}\n`;
+  fs.mkdirSync(path.join(dir, 'context'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'context', 'AGENTS.md'), agentsMd, { mode: 0o600 });
+  return ' ; AGENTS.md régénéré, injecté à la prochaine session';
+}
+
+/* vcw_memory (P4.2) : action add|patch|remove sur les entrées « § » de MEMORY.md / USER.md. */
+async function nativeMemory(args) {
+  const action = String((args && args.action) || 'add');
+  if (!['add', 'patch', 'remove'].includes(action)) {
+    return { isError: true, text: `action invalide (attendu add|patch|remove, défaut add)` };
+  }
+  const kind = args && args.kind !== undefined && args.kind !== null && args.kind !== '' ? String(args.kind) : 'memory';
+  if (!RE_KIND.test(kind)) return { isError: true, text: `kind invalide (attendu ${MEMORY_KINDS.join('|')}, défaut memory)` };
+  // scoping profil identique à vcw_memory_read / vcw_memory_write (F6/S6)
+  const scope = memoryWriteScope(args && args.profile);
+  if (scope.error) return scope.error;
+  const name = scope.profile;
+  try {
+    if (action === 'add') {
+      const text = String((args && (args.text !== undefined ? args.text : args.content)) || '').trim();
+      if (!text || text.length > 8000) return { isError: true, text: 'text requis (1..8000 caractères)' };
+      if (kind === 'soul') {
+        // add sur soul = remplacement de la persona (document entier, writeDoc : lock + P4.3 + 0600)
+        const w = await writeDoc(MEM_CTX, name, 'soul', text + '\n');
+        if (!w) return { isError: true, text: `profil « ${name} » introuvable` };
+        const extra = memoryPostWrite('soul', name);
+        return { text: `Document « SOUL.md » du profil « ${name} » mis à jour (${w.bytes} octets, mode 0600)${extra}.` };
+      }
+      const r = addEntry(MEM_CTX, name, kind, text); // P4.2 : verrou + doublon + plafond + P4.3
+      if (!r) return { isError: true, text: `profil « ${name} » introuvable` };
+      const extra = memoryPostWrite(kind, name);
+      return {
+        text: `Entrée ajoutée à « ${KIND_LABEL[kind]} » du profil « ${name} » : « ${r.added.split('\n', 1)[0]} » (document : ${r.bytes} octets, ${r.entries} entrée(s), plafond ${maxCharsForKind(kind)} car.)${extra}.`,
+      };
+    }
+    if (action === 'patch') {
+      const r = patchEntry(MEM_CTX, name, kind, { find: args && args.find, replace: args && args.replace });
+      if (!r) return { isError: true, text: `profil « ${name} » introuvable` };
+      const extra = memoryPostWrite(kind, name);
+      return { text: `Entrée patchée dans « ${KIND_LABEL[kind]} » du profil « ${name} » (document : ${r.bytes} octets)${extra}.` };
+    }
+    // action === 'remove'
+    const r = removeEntry(MEM_CTX, name, kind, { contains: args && args.contains });
+    if (!r) return { isError: true, text: `profil « ${name} » introuvable` };
+    const extra = memoryPostWrite(kind, name);
+    return { text: `Entrée supprimée de « ${KIND_LABEL[kind]} » du profil « ${name} » (document : ${r.bytes} octets)${extra}.` };
+  } catch (e) {
+    // erreurs duck-typées de core/memory.js (400/409/413 : injection, doublon, plafond, ambigu…)
+    return { isError: true, text: String((e && e.message) || e).slice(0, 400) };
+  }
+}
+
+/* vcw_memory_write (v8/v9) — ALIAS RÉTROCOMPATIBLE de « vcw_memory » action=add (documenté dans
+ * tools/list) : { profile, content, kind? } → add (entrée « § ») pour memory|user, remplacement
+ * de SOUL.md pour kind=soul. */
+async function nativeMemoryWrite(args) {
+  return nativeMemory({ ...(args || {}), action: 'add', text: args && args.content });
 }
 
 function nativeProfilesList() {
@@ -1531,13 +1585,31 @@ const NATIVE_TOOLS = [
     run: nativeProfilesList,
   },
   {
-    name: 'vcw_memory_write',
-    description: 'Écrit dans la mémoire persistante d\'un profil (v9 §48.1 : kind optionnel). kind="memory" (défaut, rétrocompatible) ou "user" → append dans ~/.vibecodeweb/profiles/<profile>/memory/MEMORY.md | USER.md + régénère context/AGENTS.md ; kind="soul" → remplace SOUL.md (persona) + resynchronise le prompt vibe. À utiliser dès qu\'une info importante apparaît (décision, config, préférence, procédure) pour être retrouvé dans les prochaines sessions.',
+    name: 'vcw_memory',
+    description: 'Gère la mémoire persistante d\'un profil PAR ENTRÉES « § » (P4.1/P4.2) dans ~/.vibecodeweb/profiles/<profile>/memory/MEMORY.md (kind "memory", défaut) ou USER.md (kind "user"). action="add" (défaut) : ajoute UNE entrée (text ; une 1re ligne « § … » facultative sert d\'en-tête, sinon la date du jour) — doublon exact refusé, plafond du kind dépassé refusé (consolidez/supprimez DANS LE MÊME TOUR, pas de compaction auto) ; action="patch" : remplace une sous-chaîne UNIQUE (find→replace) dans UNE entrée (0 ou 2+ correspondances → refus) ; action="remove" : supprime l\'entrée contenant une sous-chaîne unique (contains). Toutes les écritures sont sous verrou cross-process et passent le contrôle anti-injection (P4.3). kind="soul" : add remplace SOUL.md entier (persona). + régénère context/AGENTS.md / resynchronise le prompt vibe. En contexte de run, profile est scopé au profil actif (F6/S6).',
     inputSchema: {
       type: 'object',
       properties: {
         profile: { type: 'string', description: 'nom du profil (ex. Neo)' },
-        content: { type: 'string', description: 'texte à mémoriser (markdown, <= 8000 car.)' },
+        action: { type: 'string', enum: ['add', 'patch', 'remove'], description: 'opération (défaut "add")' },
+        kind: { type: 'string', enum: MEMORY_KINDS, description: 'document cible : memory (MEMORY.md, défaut) | user (USER.md) | soul (SOUL.md, remplacement entier via add)' },
+        text: { type: 'string', description: 'action=add : contenu de l\'entrée (1..8000 car. ; 1re ligne « § … » = en-tête facultatif)' },
+        find: { type: 'string', description: 'action=patch : sous-chaîne à remplacer (unique dans tout le document)' },
+        replace: { type: 'string', description: 'action=patch : remplacement (peut être vide)' },
+        contains: { type: 'string', description: 'action=remove : sous-chaîne unique identifiant l\'entrée à supprimer' },
+      },
+      required: ['profile'],
+    },
+    run: nativeMemory,
+  },
+  {
+    name: 'vcw_memory_write',
+    description: 'ALIAS RÉTROCOMPATIBLE (documenté, sera retiré dans une version) de « vcw_memory » avec action="add" : écrit dans la mémoire persistante d\'un profil (v9 §48.1 : kind optionnel). kind="memory" (défaut) ou "user" → ajoute une entrée « § » dans ~/.vibecodeweb/profiles/<profile>/memory/MEMORY.md | USER.md (plafonds P4.1, verrou P4.2, anti-injection P4.3) + régénère context/AGENTS.md ; kind="soul" → remplace SOUL.md (persona) + resynchronise le prompt vibe. Préférez « vcw_memory » (add|patch|remove).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        profile: { type: 'string', description: 'nom du profil (ex. Neo)' },
+        content: { type: 'string', description: 'texte à mémoriser (markdown, <= 8000 car.) — équivaut à vcw_memory action=add text=…' },
         kind: { type: 'string', enum: MEMORY_KINDS, description: 'document cible : memory (MEMORY.md, défaut) | user (USER.md) | soul (SOUL.md, remplacement)' },
       },
       required: ['profile', 'content'],

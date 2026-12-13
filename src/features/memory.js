@@ -10,9 +10,13 @@
  * Routes (toutes wrappées auth + X-Requested-With + audit) :
  *   GET  /api/profiles/:name/memory          → { memory, user, soul } (contenus ; 404 si profil inconnu)
  *   GET  /api/profiles/:name/memory/:kind     → { kind, content } (kind ∈ memory|user|soul ; 404/400)
- *   PUT  /api/profiles/:name/memory/:kind     → body {content} → { kind, bytes } (écriture atomique 0600,
- *                                               AGENTS.md du contexte régénéré, prompt vibe resynchronisé
- *                                               si kind=soul ; audit = name/kind/bytes, JAMAIS le contenu)
+ *   PUT  /api/profiles/:name/memory/:kind     → body {content} → { kind, bytes } (écriture atomique 0600
+ *                                               SOUS VERROU cross-process, AGENTS.md du contexte régénéré,
+ *                                               prompt vibe resynchronisé si kind=soul ; P4.1 : document
+ *                                               entier tronqué au plafond du kind ; P4.3 : validation
+ *                                               anti-injection ; audit = name/kind/bytes, JAMAIS le contenu)
+ * Au boot (register) : migration P4.1 de MEMORY.md / USER.md de tous les profils existants
+ * (format entrées « § », sauvegarde .pre-entries-<ts>, plafond du kind, idempotent).
  *   POST /api/profiles/:name/memory/curate   → body {sessionId?} → 202 { sessionId, runId } : crée ou
  *                                               réutilise une session dédiée (titre « Curator <name>",
  *                                               workdir = homeDir) et y lance un run vibe via ctx.vibe
@@ -28,7 +32,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { HttpError, RE_ID, wrap, auditCall, sendJson, vibeHome } from './mcp.js';
-import { readDoc, writeDoc, RE_KIND, MEMORY_KINDS, MAX_DOC_CHARS } from '../core/memory.js';
+import {
+  readDoc,
+  writeDoc,
+  docRelPath,
+  profileDirOrNull,
+  maxCharsForKind,
+  validateEntryContent,
+  migrateDocToEntries,
+  RE_KIND,
+  MEMORY_KINDS,
+  MAX_DOC_CHARS,
+} from '../core/memory.js';
 import { hasProfile, refreshProfileContext } from './profiles.js';
 
 /** Prompt de curation (constante) envoyé au run vibe du curator — l'agent édite via les outils MCP. */
@@ -44,9 +59,12 @@ export function CURATOR_PROMPT(profile) {
     `   - la persona avec \`vcw_soul_read\` : { profile: "${profile}" }.`,
     `2. Consulte les conversations récentes si besoin : \`vcw_sessions_search\` { q } et`,
     `   \`vcw_sessions_read\` { sessionId }.`,
-    `3. Écris le résultat avec \`vcw_memory_write\` :`,
-    `   - kind "memory" / "user" : append — ajoute une entrée datée (YYYY-MM-DD) et concise`,
-    `     à MEMORY.md / USER.md (décisions, préférences, procédures, URLs, faits importants) ;`,
+    `3. Écris le résultat avec l'outil MCP \`vcw_memory\` (action add|patch|remove, P4.2) :`,
+    `   - kind "memory" / "user" : action "add" — ajoute une entrée datée (YYYY-MM-DD) et concise`,
+    `     à MEMORY.md / USER.md (décisions, préférences, procédures, URLs, faits importants),`,
+    `     ou "patch"/"remove" pour consolider une entrée existante (plafond atteint → supprime/`,
+    `     patche une entrée DANS LE MÊME appel, aucune compaction automatique) ;`,
+    `     « vcw_memory_write » reste accepté comme alias de add (rétrocompat) ;`,
     `   - kind "soul" : réécris SOUL.md uniquement si la personnalité doit évoluer.`,
     `   Règles : dédoublonne, retire les infos périmées ou contredites, reste concis (markdown).`,
     `4. Ne modifie rien d'autre. Termine par un court résumé de ce que tu as écrit.`,
@@ -98,6 +116,39 @@ function curatorSession(ctx, name) {
 export function register(ctx) {
   const { app } = ctx;
 
+  // P4.1 — migration au boot : pour chaque profil existant lu depuis <homeDir>/profiles
+  // (liste des dossiers ^[A-Za-z0-9_-]{1,64}$ avec profile.toml — profiles.js lu en LECTURE SEULE),
+  // MEMORY.md / USER.md existants passent au format entrées « § » : une entrée par paragraphe,
+  // tronquée au plafond du kind (VIBECODEWEB_MEMORY_MAX_CHARS / VIBECODEWEB_USER_MAX_CHARS),
+  // sauvegarde de l'original en <file>.pre-entries-<ts>. Idempotent (1re ligne déjà « § » → rien).
+  // SOUL.md n'est PAS migré (document entier, plafond MAX_DOC_CHARS). Toute erreur est loguée
+  // (warn) sans empêcher le boot : le fichier est conservé tel quel.
+  try {
+    const root = path.join(ctx.config.homeDir, 'profiles');
+    let names = [];
+    try {
+      names = fs.readdirSync(root).filter((n) => RE_ID.test(n) && fs.statSync(path.join(root, n)).isDirectory());
+    } catch { names = []; }
+    for (const name of names) {
+      const dir = profileDirOrNull(ctx, name); // realpath + contrôle de préfixe (403 si symlink hors racine)
+      if (!dir) continue;
+      for (const kind of ['memory', 'user']) {
+        const file = path.join(dir, docRelPath(kind));
+        if (!fs.existsSync(file)) continue;
+        try {
+          const migrated = migrateDocToEntries(file, maxCharsForKind(kind));
+          if (migrated) {
+            ctx.logger.info(`P4.1 migration mémoire « ${name}/${kind} » → format entrées « § » (sauvegarde ${path.basename(file)}.pre-entries-<ts>)`);
+          }
+        } catch (e) {
+          ctx.logger.warn(`P4.1 migration mémoire « ${name}/${kind} » échouée, fichier conservé tel quel :`, String((e && e.message) || e).slice(0, 150));
+        }
+      }
+    }
+  } catch (e) {
+    ctx.logger.warn('P4.1 migration mémoire au boot interrompue :', String((e && e.message) || e).slice(0, 150));
+  }
+
   // GET /api/profiles/:name/memory → { memory, user, soul }
   app.get('/api/profiles/:name/memory', wrap(ctx, 'GET', '/api/profiles/:name/memory', async (c) => {
     const name = c.params.name;
@@ -133,7 +184,13 @@ export function register(ctx) {
     if (typeof body.content !== 'string' || body.content.length > MAX_DOC_CHARS) {
       throw new HttpError(400, 'bad_request', `content invalide (chaîne requise, <= ${MAX_DOC_CHARS} car.)`);
     }
-    const w = await writeDoc(ctx, name, kind, body.content); // 400 name/kind, 403 hors racine, null si profil inconnu
+    // P4.3 — la route PUT passe par la même validation anti-injection que add/patch (core/memory.js)
+    validateEntryContent(body.content);
+    // P4.1 — PUT garde la sémantique « document entier » mais tronqué au plafond du kind
+    // (VIBECODEWEB_MEMORY_MAX_CHARS / VIBECODEWEB_USER_MAX_CHARS ; MAX_DOC_CHARS = plafond absolu ci-dessus)
+    const maxChars = maxCharsForKind(kind);
+    const content = body.content.length > maxChars ? body.content.slice(0, maxChars) : body.content;
+    const w = await writeDoc(ctx, name, kind, content); // 400 name/kind, 403 hors racine, null si profil inconnu ; verrou + P4.3 + atomique 0600
     if (!w) throw new HttpError(404, 'not_found', `profil « ${name} » introuvable`);
     // le contexte du profil (AGENTS.md injecté à la prochaine session) reflète la mémoire à jour ;
     // kind=soul → resynchronise aussi le prompt vibe (~/.vibe/prompts/<name>.md)
