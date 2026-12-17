@@ -156,6 +156,9 @@
               <h2 id="session-title">Aucune conversation sélectionnée</h2>
               <div id="chat-badges" class="chat-meta"></div>
             </div>
+            <!-- P0-6 : sélecteur de modèle de la conversation courante (masqué si aucune
+                 session, en mode équipe, ou pour un agent managé Mistral — modèle fixé) -->
+            <select id="chat-model-select" class="chat-model-select" title="Modèle de cette conversation" hidden></select>
             <div id="chat-export" class="btn-row tight">
               <button type="button" id="fork-btn" class="btn-mini" title="Forker cette conversation (copie le transcript dans une nouvelle session)">Fork</button>
               <button type="button" id="export-json-btn" class="btn-mini" title="Exporter la session en JSON (pièce jointe)">JSON</button>

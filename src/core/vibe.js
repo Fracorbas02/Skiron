@@ -277,9 +277,22 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
     if (budget.maxTokens && Number.isFinite(effMaxTokens) && effMaxTokens > 0) {
       args.push('--max-tokens', String(Math.trunc(effMaxTokens)));
     }
-    // /!\t--model n'est accepté par vibe que pour une NOUVELLE session
+    // /!\ --model n'est accepté par vibe que pour une NOUVELLE session
     // ("Error: --model only applies to a new session") : on ne le passe pas avec --resume.
-    if (session.model && !session.vibeSessionId) args.push('--model', session.model);
+    // P0-5 — changement de modèle en cours de conversation : en headless c'est impossible
+    // (vibe refuse --model avec --resume, limitation du binaire, pas de fix côté Skiron).
+    // Si session.model a été modifié via PATCH /api/sessions/:id/model alors que la session
+    // vibe existe déjà (session.vibeModel = modèle à la création), on ne peut pas l'appliquer :
+    // on loggue un avertissement. Seul le mode ACP permet le changement à chaud
+    // (set_config_option model sur session resumée, voir vibe-acp.js).
+    if (session.model && !session.vibeSessionId) {
+      args.push('--model', session.model);
+    } else if (session.model && session.vibeSessionId && session.vibeModel && session.model !== session.vibeModel) {
+      logger.warn(
+        `session ${session.id}: modèle demandé '${session.model}' ≠ modèle de la session vibe '${session.vibeModel}' — ` +
+          'changement impossible en headless (--resume refuse --model) ; nouvelle session vibe requise (ou passer en mode ACP)'
+      );
+    }
     if (session.agent) args.push('--agent', session.agent);
     if (session.vibeSessionId) args.push('--resume', session.vibeSessionId);
     // §48.5 — toolsets par source : --enabled-tools <glob> (répété) si `vibe --help` l'expose
@@ -457,8 +470,14 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
       const sid = String(entry.sessionId);
       // M1 — un id de session vibe n'est jamais un chemin : on ne le persiste que s'il
       // matche ^[A-Za-z0-9_-]{1,64}$ (il sert ensuite dans des path.join côté vibe-acp)
-      if (RE_ID.test(sid)) session.vibeSessionId = sid;
-      else logger.warn('sessionId reçu de vibe ignoré (hors ^[A-Za-z0-9_-]{1,64}$), longueur', sid.length);
+      if (RE_ID.test(sid)) {
+        session.vibeSessionId = sid;
+        // P0-5 — mémoriser le modèle avec lequel la session vibe a été créée (passé via
+        // --model au premier run). En headless, --model est refusé sur --resume : si
+        // session.model change ensuite (PATCH /api/sessions/:id/model), on ne pourra pas
+        // l'appliquer. Ce champ sert à détecter le décalage et à warn (voir buildArgs).
+        if (!session.vibeModel && session.model) session.vibeModel = session.model;
+      } else logger.warn('sessionId reçu de vibe ignoré (hors ^[A-Za-z0-9_-]{1,64}$), longueur', sid.length);
     }
     sse.broadcast(session.id, 'entry', entry);
   }

@@ -33,7 +33,9 @@
  *   POST /api/snapshots              → 201 { ok, snapshot } (body optionnel { reason })
  *   POST /api/snapshots/:id/restore  → vérifie les sha256 du manifest (422 si invalide, 404 si id
  *                                       inconnu — id validé RE_SNAP_ID, jamais de traversée),
- *                                       snapshot pre-restore d'abord, puis applique (fichiers +
+ *                                       snapshot pre-restore d'abord (P0-2 : sa rotation préserve
+ *                                       le snapshot source via keepId — sinon elle le supprimait
+ *                                       s'il était le plus ancien, AVANT application), puis applique (fichiers +
  *                                       reload stores via ctx.gatewayReloadFromDisk + sessions
  *                                       upsertées depuis state.db du snapshot via le store ;
  *                                       gateway-outbox.json EXCLU de l'application — l'outbox
@@ -365,11 +367,12 @@ function readManifest(file) {
 }
 
 // Rotation : garde les SNAPSHOT_KEEP plus récents dossiers AVEC manifest (snapshots COMPLETS),
-// supprime les autres, JAMAIS keepId (snapshot en cours d'écriture).
+// supprime les autres, JAMAIS keepId (snapshot en cours d'écriture) ni extraKeepId (P0-2 :
+// snapshot SOURCE d'un restore en cours, cf. createSnapshot).
 // F4 (verify-p5c) — les dossiers « fantômes » (sans manifest lisible : snapshot interrompu avant
 // l'écriture du manifest) ne comptent PAS dans la rotation : ils ne consomment aucune des
 // SNAPSHOT_KEEP places et sont nettoyés comme les snapshots complets trop anciens.
-function rotateSnapshots(ctx, keepId) {
+function rotateSnapshots(ctx, keepId, extraKeepId) {
   const root = path.join(dataDir(ctx), SNAPSHOT_DIR);
   let names = [];
   try {
@@ -381,6 +384,7 @@ function rotateSnapshots(ctx, keepId) {
   const valid = names.filter((n) => readManifest(path.join(root, n, 'manifest.json')));
   const keep = new Set(valid.slice(-SNAPSHOT_KEEP)); // F4 — seulement les SNAPSHOT_KEEP plus récents AVEC manifest
   if (keepId) keep.add(keepId); // jamais le snapshot en cours d'écriture (même sans manifest encore)
+  if (extraKeepId) keep.add(extraKeepId); // P0-2 — jamais le snapshot source d'un restore en cours
   let removed = 0;
   for (const n of names) {
     if (keep.has(n)) continue;
@@ -394,8 +398,18 @@ function rotateSnapshots(ctx, keepId) {
  * applique la rotation (SNAPSHOT_KEEP derniers). Synchrone : appelable depuis le hook
  * onBeforeMigrate de db.js (hors transaction). Retourne { id, dir, reason, files }.
  * Un échec (VACUUM INTO impossible…) throw : l'appelant (restore, migration) est fail-closed.
+ * P0-2 — 3e paramètre OPTIONNEL keepSourceId (rétro-compatible : les appelants existants —
+ * server.js, tests — appellent createSnapshot(ctx, reason) et sont inchangés) : id d'un
+ * snapshot à ne JAMAIS supprimer pendant CETTE rotation. Utilisé par la route
+ * POST /api/snapshots/:id/restore pour protéger le snapshot SOURCE : sans cela, la rotation
+ * déclenchée par le snapshot pre-restore (qui ne garde que les SNAPSHOT_KEEP plus récents)
+ * supprimait le plus ancien snapshot AVANT qu'applySnapshot ne le lise → ENOENT (500) + perte
+ * définitive du source. Choix retenu (documenté au contrat P0-2) : passer le source en keepId
+ * plutôt que de rotater après applySnapshot — la source reste ainsi protégée même si
+ * applySnapshot échoue en cours de route. La protection ne vaut que pour cette rotation :
+ * au snapshot suivant, la rotation normale reprendra ses droits (le source aura été appliqué).
  */
-export function createSnapshot(ctx, reason) {
+export function createSnapshot(ctx, reason, keepSourceId) {
   const dir = dataDir(ctx);
   const root = path.join(dir, SNAPSHOT_DIR);
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -478,8 +492,9 @@ export function createSnapshot(ctx, reason) {
   fs.chmodSync(mtmp, 0o600);
   fs.renameSync(mtmp, path.join(snapDir, 'manifest.json'));
   try { fs.chmodSync(path.join(snapDir, 'manifest.json'), 0o600); } catch { /* best-effort */ }
-  // 5. rotation (jamais le snapshot en cours d'écriture)
-  rotateSnapshots(ctx, id);
+  // 5. rotation (jamais le snapshot en cours d'écriture, ni keepSourceId — P0-2 : le snapshot
+  //    source d'un restore en cours, protégé le temps qu'applySnapshot le lise)
+  rotateSnapshots(ctx, id, keepSourceId);
   return { id, dir: `${SNAPSHOT_DIR}/${id}`, reason: manifest.reason, files: Object.keys(files) };
 }
 
@@ -1097,7 +1112,8 @@ export function register(ctx) {
   // POST /api/snapshots/:id/restore — vérifie les sha256 du manifest (422 si invalide), prend un
   // snapshot pre-restore, puis applique le snapshot (fichiers + reload stores via le hook +
   // sessions upsertées via le store). 404 si id inconnu (id validé RE_SNAP_ID : jamais de
-  // path traversal).
+  // path traversal). P0-2 : le pre-restore passe l'id source en keepId de sa rotation (sinon
+  // la rotation supprimait le source s'il était le plus ancien, AVANT application → ENOENT).
   ctx.app.post('/api/snapshots/:id/restore', wrap(ctx, 'POST', '/api/snapshots/:id/restore', async (c) => {
     const id = String(c.params.id || '');
     if (!RE_SNAP_ID.test(id)) throw new HttpError(404, 'not_found', 'snapshot inconnu');
@@ -1117,8 +1133,13 @@ export function register(ctx) {
     if (bad) {
       throw new HttpError(422, 'integrity', `intégrité du snapshot rompue (taille/sha256 invalide: ${String(bad).slice(0, 80)})`);
     }
-    // filet : snapshot de l'état courant AVANT le restore (même règle que POST /api/backup/restore)
-    const pre = createSnapshot(ctx, 'pre-restore');
+    // filet : snapshot de l'état courant AVANT le restore (même règle que POST /api/backup/restore).
+    // P0-2 — l'id source est passé en keepId de la rotation : createSnapshot('pre-restore')
+    // rotate (SNAPSHOT_KEEP plus récents gardés) et, sans cette protection, supprimait le
+    // snapshot source s'il était le plus ancien AVANT qu'applySnapshot ne le lise → ENOENT (500)
+    // + perte définitive. La protection ne vaut que pour CETTE rotation : au snapshot suivant,
+    // la rotation normale reprendra ses droits (le source aura été appliqué entre-temps).
+    const pre = createSnapshot(ctx, 'pre-restore', id);
     const restored = applySnapshot(ctx, snapDir, manifest);
     auditCall(ctx, c.ip, 'snapshot.restore', id, `files:${restored.dataFiles + restored.profileFiles},sessions:${restored.sessions},pre:${pre.id}`); // ids/tailles seulement
     sendJson(c.res, 200, { ok: true, restored, snapshot: pre.dir, source: id });

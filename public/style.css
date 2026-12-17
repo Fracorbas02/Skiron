@@ -698,6 +698,25 @@ button.badge:hover { border-color: var(--accent-line); color: var(--accent-fg); 
 #chat-export .btn-mini { border: none; background: transparent; color: var(--fg-dim); padding: 4px 9px; }
 #chat-export .btn-mini:hover { background: var(--surface); color: var(--fg); }
 
+/* P0-6 : sélecteur de modèle dans le header du chat — sobre, cohérent avec badges/btn-mini */
+.chat-model-select {
+  width: auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 200px;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--inset);
+  border: 1px solid var(--line);
+  color: var(--fg-dim);
+  text-overflow: ellipsis;
+}
+.chat-model-select:hover { border-color: var(--line-strong); color: var(--fg); }
+.chat-model-select:focus { border-color: var(--accent-line); box-shadow: 0 0 0 3px var(--accent-soft); }
+.chat-model-select:disabled { opacity: 0.45; cursor: default; }
+
 /* barre de scoping projet */
 .project-bar {
   width: min(var(--chat-w), 100%);

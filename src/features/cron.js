@@ -145,6 +145,18 @@ const MAX_JOBS = 200;
 
 /* ================= Persistance data/cron.json (0600, atomique) ================= */
 
+// P0-1 — schedule pour le store : { kind:'cron', expr } | { kind:'interval', everySec } |
+// { kind:'once', runAt }. Le champ `parsed` (Sets de parseCronExpr) reste runtime-only :
+// JSON.stringify le réduirait à {} et nextRunFor() lèverait TypeError au rechargement.
+// Même pattern que scheduleForStore du pont MCP (src/mcp-tools-server.js).
+function scheduleForStore(s) {
+  if (!s || typeof s !== 'object') return s;
+  if (s.kind === 'cron') return { kind: 'cron', expr: s.expr };
+  if (s.kind === 'interval') return { kind: 'interval', everySec: s.everySec };
+  if (s.kind === 'once') return { kind: 'once', runAt: s.runAt };
+  return s; // forme inconnue (fichier édité à la main) : inchangée, re-validée au load
+}
+
 function createCronStore(ctx) {
   const file = path.join(dataDir(ctx), 'cron.json');
   // P5.3 — le pont MCP (process séparé, outils vcw_cron_*) écrit data/cron.json AUSSI : chaque
@@ -176,8 +188,11 @@ function createCronStore(ctx) {
         j.maxPrice = jb && jb.maxPrice !== undefined ? jb.maxPrice : null;
         j.maxTokens = jb && jb.maxTokens !== undefined ? jb.maxTokens : null;
         // H8 — schedule illisible (fichier édité à la main) : le job est désactivé + flagué en
-        // mémoire (le tick l'ignore alors) au lieu de bloquer tous les jobs suivants dans la boucle
-        try { parseSchedule(j.schedule); } catch { j.enabled = false; j.__invalidSchedule = true; }
+        // mémoire (le tick l'ignore alors) au lieu de bloquer tous les jobs suivants dans la boucle.
+        // P0-1 — on AFFECTE le résultat du parsing : schedule.parsed contient des Sets que
+        // JSON.stringify réduit à {} dans persist() ; sans ré-affectation, nextRunFor() lève
+        // TypeError (parsed.mon.has) au rechargement → job jamais re-planifié après redémarrage.
+        try { j.schedule = parseSchedule(j.schedule); } catch { j.enabled = false; j.__invalidSchedule = true; }
       }
       try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
       try { lastMtimeMs = fs.statSync(file).mtimeMs; } catch { /* ignore */ }
@@ -201,7 +216,9 @@ function createCronStore(ctx) {
     try { fs.mkdirSync(path.dirname(file), { recursive: true }); } catch { /* ignore */ }
     const tmp = `${file}.tmp-${randomUUID()}`;
     try {
-      fs.writeFileSync(tmp, JSON.stringify({ jobs }, null, 2), { mode: 0o600 });
+      // P0-1 — on persiste la forme strippée des schedules (sans `parsed` : Sets → {} en JSON)
+      const jobsForStore = jobs.map((j) => (j && typeof j === 'object' ? { ...j, schedule: scheduleForStore(j.schedule) } : j));
+      fs.writeFileSync(tmp, JSON.stringify({ jobs: jobsForStore }, null, 2), { mode: 0o600 });
       fs.chmodSync(tmp, 0o600);
       fs.renameSync(tmp, file);
       try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
@@ -698,8 +715,10 @@ function validateJobFields(ctx, body, { partial = false } = {}) {
 }
 
 function publicJob(job) {
-  // nextRunAt en iso pour l'UI + champ brut ms conservé pour le scheduler
-  return { ...job, nextRunAtIso: job.nextRunAt ? new Date(job.nextRunAt).toISOString() : null };
+  // nextRunAt en iso pour l'UI + champ brut ms conservé pour le scheduler.
+  // P0-1 — `schedule.parsed` (Sets) est runtime-only : jamais exposé dans l'API non plus
+  // (JSON.stringify le réduirait à {}) — forme strippée, comme dans persist().
+  return { ...job, schedule: scheduleForStore(job.schedule), nextRunAtIso: job.nextRunAt ? new Date(job.nextRunAt).toISOString() : null };
 }
 
 // F9 (B6) — dernière réponse assistant DU RUN pour la livraison gateway : via le helper exporté par
@@ -1077,7 +1096,13 @@ export function register(ctx) {
     // recalcule nextRunAt si le schedule a changé ou si l'état enabled a changé
     // (F16/B13 : évalué dans le fuseau du job — timezone — mis à jour par le même PUT)
     if (fields.schedule !== undefined || fields.enabled !== undefined || fields.timezone !== undefined || wasEnabled !== job.enabled || !Number.isFinite(job.nextRunAt)) {
-      job.nextRunAt = job.enabled ? nextRunFor(job.schedule, Date.now(), job.timezone || null) : null;
+      // P0-1 — nextRunFor lève TypeError si schedule.parsed est inexploitable (Sets sérialisés
+      // en {}, fichier édité à la main…) : 400 explicite au lieu d'un 500
+      try {
+        job.nextRunAt = job.enabled ? nextRunFor(job.schedule, Date.now(), job.timezone || null) : null;
+      } catch (e) {
+        throw new HttpError(400, 'bad_request', `schedule invalide: ${String((e && e.message) || e).slice(0, 120)}`);
+      }
     }
     store.save(job);
     auditCall(ctx, c.ip, 'cron.update', `${job.id}:${job.name}`, 'updated');
@@ -1095,7 +1120,12 @@ export function register(ctx) {
     const job = getJob(c);
     job.enabled = !job.enabled;
     job.updatedAt = new Date().toISOString();
-    job.nextRunAt = job.enabled ? nextRunFor(job.schedule, Date.now(), job.timezone || null) : null;
+    // P0-1 — 400 explicite si le schedule (re)chargé est inexploitable (parsed corrompu), pas un 500
+    try {
+      job.nextRunAt = job.enabled ? nextRunFor(job.schedule, Date.now(), job.timezone || null) : null;
+    } catch (e) {
+      throw new HttpError(400, 'bad_request', `schedule invalide: ${String((e && e.message) || e).slice(0, 120)}`);
+    }
     store.save(job);
     auditCall(ctx, c.ip, 'cron.toggle', `${job.id}:${job.name}`, job.enabled ? 'enabled' : 'disabled');
     sendJson(c.res, 200, { job: publicJob(job) });

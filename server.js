@@ -891,6 +891,42 @@ api('PATCH', '/api/sessions/:id', ({ res, params, body, ip }) => {
   sendJson(res, 200, { session: s });
 });
 
+// P0-5 — changement de modèle en cours de conversation : met à jour session.model sans recréer
+// la session. Le nouveau modèle sera appliqué au prochain run (set_config_option model en ACP,
+// voir vibe-acp.js ; en headless --model est refusé sur --resume, voir vibe.js).
+api('PATCH', '/api/sessions/:id/model', ({ res, params, body, ip }) => {
+  const s = getSessionOrError(params, res);
+  if (!s) return;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return httpError(res, 400, 'bad_request', 'corps JSON objet requis');
+  }
+  if (typeof body.model !== 'string' || !body.model.trim()) {
+    return httpError(res, 400, 'bad_request', 'model doit être une chaîne non vide');
+  }
+  const m = body.model.trim();
+  // B9 — même whitelist qu'à la création de session
+  if (!RE_MODEL.test(m)) {
+    return httpError(res, 400, 'bad_request', 'model invalide (attendu ^[A-Za-z0-9._:/-]{1,64}$)');
+  }
+  // même contrôle catalogue que PUT /api/settings (defaultModel) : si config.models est non
+  // vide, le modèle doit y figurer
+  if (Array.isArray(config.models) && config.models.length > 0 && !config.models.includes(m)) {
+    return httpError(res, 400, 'bad_request', `model inconnu du catalogue vibe (${config.models.join(', ')})`);
+  }
+  // 409 si un run est actif : on ne change pas le modèle en plein run (même garde que
+  // POST /api/sessions/:id/messages)
+  const isMistral = s.kind === 'mistral';
+  const active = isMistral ? mistral.hasActiveRun(s) : vibe.hasActiveRun(s);
+  if (active || vibe.hasActiveRun(s)) {
+    return httpError(res, 409, 'conflict', 'un run est déjà actif sur cette session');
+  }
+  s.model = m;
+  s.updatedAt = new Date().toISOString();
+  saveSessionMeta(store, s); // P2.2c — meta-only (model/updatedAt) : pas de resync complet des entries
+  audit(ip, 'session.model', s.id, 'model:' + m);
+  sendJson(res, 200, { ok: true, model: m });
+});
+
 api('DELETE', '/api/sessions/:id', ({ res, params, ip }) => {
   const s = getSessionOrError(params, res);
   if (!s) return;

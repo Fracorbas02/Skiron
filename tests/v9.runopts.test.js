@@ -204,9 +204,13 @@ test('sanitizeV9 — normalisation stricte (whitelists, plafonds, jamais de thro
   });
   assert.deepEqual(out, {
     platformApprovals: { telegram: 'ask', web: 'auto-approve' },
-    // S6b — les globs « namespace entier » ('vcw_*', '*') sont retirés ici aussi, jamais persistés
-    // tels quels ; une source sans aucun glob valide (cron) est retirée du toolset persisté
-    platformToolsets: { telegram: ['fs_*'] },
+    // S6b — les globs « namespace entier » ('vcw_*', '*') sont retirés de la persistance quand un
+    // glob valide subsiste (telegram). P0-4 (audit fonctionnement 2026-12-17) : une source dont
+    // TOUS les globs sont invalides (cron: ['*']) n'est PLUS supprimée silencieusement — l'entrée
+    // est conservée (tableau brut plafonné) pour que resolveRunOptions déclenche son fail-closed
+    // (avant : suppression → toolGlobs=[] → aucun --enabled-tools → tous les outils actifs).
+    // slack: 'nope' (non tableau) reste jeté ; [] explicite reste supprimé.
+    platformToolsets: { telegram: ['fs_*'], cron: ['*'] },
     injectSoul: false,
   });
   // plafond de globs par source

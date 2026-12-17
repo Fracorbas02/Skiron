@@ -27,8 +27,10 @@
 //   toolGlobs       = settings.v9.platformToolsets[source] || [] (+ NATIVE_READONLY_TOOLS forcés
 //                     quand un toolset est défini pour la source — F4 : jamais '*vcw_*') ;
 //                     S6b (relecteur verify-S3S6) : un glob « namespace entier » explicite
-//                     ('*', 'vcw_*', '*vcw_*', 'vcw*', 'vcwx_*'…) est INVALIDE — filtré ici et
-//                     dans sanitizeV9, jamais émis tel quel ;
+//                     ('*', 'vcw_*', '*vcw_*', 'vcw*', 'vcwx_*'…) est INVALIDE — filtré ici,
+//                     jamais émis tel quel ; dans sanitizeV9, retiré de la persistance si un glob
+//                     valide subsiste, tableau brut conservé si tous sont invalides (P0-4 :
+//                     fail-closed au resolve plutôt que suppression silencieuse = fail-open) ;
 //                     verify-wave7 (fix-globs) : '[' et ']' sont retirés de RE_TOOL_GLOB (les
 //                     classes de caractères fnmatch contournaient isUnsafeToolGlob) et
 //                     isUnsafeToolGlob teste désormais les globs sur les VRAIS noms complets,
@@ -82,15 +84,19 @@ export const MEMORY_SNAPSHOT_MAX_CHARS = 32000;
 // une classe de caractères alors que globToRegExp l'échappe littéralement en JS → 'vcw_[a-z]*',
 // '[v]cw_*', 'vcwx_[a-z]*' contournaient isUnsafeToolGlob et ouvraient tout le namespace
 // vcw_/vcwx_ (écritures + commandes) dans --enabled-tools). Un glob contenant des crochets est
-// désormais INVALIDE : filtré ici et dans sanitizeV9, fail-closed s'il est seul dans le toolset.
+// désormais INVALIDE : filtré ici et dans sanitizeV9 — fail-closed s'il est seul dans le toolset
+// (P0-4 : sanitizeV9 conserve alors le tableau brut pour que resolveRunOptions déclenche ce
+// fail-closed au lieu de supprimer l'entrée silencieusement).
 export const RE_TOOL_GLOB = /^[A-Za-z0-9_*?.:-]{1,128}$/;
 // S6b (relecteur verify-S3S6) — globs « namespace entier » INTERDITS dans platformToolsets :
 // '*' matche TOUS les outils (dont les customs vcwx_* type=command exécutés sur le serveur) ;
 // 'vcw_*' / '*vcw_*' / 'vcw*' matchent tous les natifs vcw_* (dont les ÉCRITURES :
 // vcw_skill_write, vcw_memory_write, vcw_delegate, vcw_sessions_fork, kanban…) ; 'vcwx_*' matche
-// tous les customs. Un tel glob est traité comme INVALIDE (filtré dans resolveRunOptions ET dans
-// sanitizeV9) : jamais émis tel quel dans --enabled-tools ; si le toolset de la source ne contient
-// plus aucun glob valide → fail-closed (NATIVE_READONLY_TOOLS + toolsetFailClosed).
+// tous les customs. Un tel glob est traité comme INVALIDE (filtré dans resolveRunOptions ; dans
+// sanitizeV9, retiré si un glob valide subsiste — P0-4 : tableau brut conservé si tous sont
+// invalides, pour déclencher le fail-closed au resolve) : jamais émis tel quel dans
+// --enabled-tools ; si le toolset de la source ne contient plus aucun glob valide → fail-closed
+// (NATIVE_READONLY_TOOLS + toolsetFailClosed).
 function globToRegExp(glob) {
   let re = '';
   for (const ch of String(glob)) {
@@ -560,7 +566,9 @@ export function resolveSessionRunOptions(args = {}) {
  * Ne throw JAMAIS (la persistance doit rester totale) : toute valeur invalide est
  * jetée, un v9 non-objet devient {} ; `null` signifie « supprimer la clé ».
  * - platformApprovals : { source: policy } avec source RE_SOURCE et policy whitelistée ;
- * - platformToolsets   : { source: [globs RE_TOOL_GLOB] } ;
+ * - platformToolsets   : { source: [globs RE_TOOL_GLOB] } — P0-4 (audit fonctionnement 2026-12-17) :
+ *   une source dont TOUS les globs sont invalides garde son entrée (tableau brut plafonné) pour que
+ *   resolveRunOptions déclenche son fail-closed, au lieu d'être supprimée silencieusement (fail-open) ;
  * - injectSoul         : booléen.
  * - P4.5/P4.6/P4.8 — memory : { writeApproval (bool|{source:bool}), nudgeInterval (int >= 1),
  *   reviewMaxPrice (nombre >= 0), reviewModel (string), notifications ('on'|'off') } ;
@@ -597,12 +605,23 @@ export function sanitizeV9(v9) {
       if (n >= V9_SOURCES_MAX) break;
       if (!RE_SOURCE.test(k) || !Array.isArray(val)) continue;
       const globs = val
-        // S6b — globs « namespace entier » ('*', 'vcw_*'…) retirés ici aussi : jamais persistés
-        // tels quels dans settings.json (resolveRunOptions les traiterait en fail-closed)
+        // S6b — globs « namespace entier » ('*', 'vcw_*'…) retirés de la persistance quand au
+        // moins un glob valide subsiste (resolveRunOptions re-filtre de toute façon à la résolution)
         .filter((g) => typeof g === 'string' && RE_TOOL_GLOB.test(g) && !isUnsafeToolGlob(g))
         .slice(0, V9_GLOBS_MAX_PER_SOURCE);
       if (globs.length > 0) {
         m[k] = globs;
+        n++;
+      } else if (val.length > 0) {
+        // P0-4 (audit fonctionnement 2026-12-17) — FAIL-OPEN corrigé : une source dont TOUS les
+        // globs sont invalides ne doit pas être supprimée silencieusement. Sans entrée,
+        // resolveRunOptions ne voit aucun toolset → toolGlobs=[] → aucun --enabled-tools → TOUS
+        // les outils actifs. On conserve l'entrée avec le tableau BRUT plafonné : resolveRunOptions
+        // re-filtre (raw.length > 0 filtré à 0) et déclenche son fail-closed existant
+        // (NATIVE_READONLY_TOOLS + toolsetFailClosed + log) — les globs invalides ne sont jamais
+        // émis tels quels. Aligne le chemin API sur le chemin « settings.json édité à la main »
+        // (chargé sans sanitize), qui fail-close déjà. Un [] explicite reste supprimé (inchangé).
+        m[k] = val.slice(0, V9_GLOBS_MAX_PER_SOURCE);
         n++;
       }
     }

@@ -1046,9 +1046,7 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit, appro
         if (!init || init.protocolVersion !== 1) throw new Error('protocolVersion ACP non supportée par vibe-acp');
 
         let acpSessionId;
-        let resumed = false;
         if (session.vibeSessionId) {
-          resumed = true;
           replaying = true;
           try {
             await request('session/load', { sessionId: session.vibeSessionId, cwd: workdirReal, mcpServers: [] });
@@ -1091,7 +1089,10 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit, appro
           await request('session/set_config_option', { sessionId: acpSessionId, configId: 'agent', value: session.agent })
             .catch((e) => logger.warn('set_config_option agent', session.agent, ':', e.message));
         }
-        if (session.model && !resumed) {
+        // P0-5 — set_config_option model AUSSI sur session resumée : le protocole ACP le
+        // supporte à tout moment, ce qui permet de changer de modèle en cours de conversation
+        // (PATCH /api/sessions/:id/model). Best-effort : .catch() → warn, jamais bloquant.
+        if (session.model) {
           await request('session/set_config_option', { sessionId: acpSessionId, configId: 'model', value: session.model })
             .catch((e) => logger.warn('set_config_option model', session.model, ':', e.message));
         }

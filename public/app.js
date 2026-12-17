@@ -371,6 +371,61 @@ function fillModelSelect(sel, withDefault) {
   fillSelect(sel, opts, withDefault ? '' : (eff.model || modelList()[0] || ''));
 }
 
+/* ---------- P0-6 : sélecteur de modèle dans le header du chat ----------
+ * Permet de changer le modèle d'une session existante en cours de conversation via
+ * PATCH /api/sessions/:id/model. Le select est rempli avec modelList() + une option
+ * « Par défaut (X) » (value='' → modèle par défaut résolu côté client au moment du PATCH).
+ * Visibilité : masqué si aucune session, en mode équipe (currentTeamId) ou pour une session
+ * kind='mistral' (modèle fixé par l'agent managé). Désactivé pendant un run actif. */
+function fillChatModelSelect() {
+  const sel = byId('chat-model-select');
+  if (!sel) return;
+  const eff = effSettings();
+  const opts = [{ value: '', label: 'Par défaut (' + (eff.model || '—') + ')' }];
+  for (const mod of modelList()) opts.push({ value: mod, label: mod });
+  const s = state.currentSession;
+  fillSelect(sel, opts, s && s.model ? s.model : '');
+  syncChatModelSelect();
+}
+
+function syncChatModelSelect() {
+  const sel = byId('chat-model-select');
+  if (!sel) return;
+  const s = state.currentSession;
+  const hidden = !s || !!state.currentTeamId || s.kind === 'mistral';
+  sel.hidden = hidden;
+  sel.disabled = hidden || state.busy;
+  if (!hidden && s) sel.value = s.model || '';
+}
+
+async function onChatModelChange() {
+  const sel = byId('chat-model-select');
+  const id = state.currentSessionId;
+  const s = state.currentSession;
+  if (!sel || !id || !s) return;
+  const requested = sel.value; // '' = « Par défaut »
+  const model = requested || effSettings().model; // modèle résolu (jamais vide si un défaut existe)
+  const prev = s.model || effSettings().model;    // modèle effectif actuel
+  if (!model) { banner('Aucun modèle disponible.', true); syncChatModelSelect(); return; }
+  if (model === prev) { syncChatModelSelect(); return; } // pas de changement effectif
+  sel.disabled = true;
+  try {
+    await api('/api/sessions/' + encodeURIComponent(id) + '/model', {
+      method: 'PATCH',
+      body: { model },
+    });
+    s.model = model;
+    const inList = (state.sessions || []).find((x) => x.id === id);
+    if (inList) inList.model = model;
+    renderChatBadges();
+    banner('Modèle de la conversation : ' + model + '.', false);
+  } catch (e) {
+    if (e.status !== 401) banner('Changement de modèle : ' + e.message, true);
+  } finally {
+    syncChatModelSelect(); // revert en cas d'erreur, réactive sinon
+  }
+}
+
 function fillAgentSelect(sel, withDefault) {
   const eff = effSettings();
   const opts = [];
@@ -398,6 +453,7 @@ function fillAllSelects() {
   fillAgentSelect(byId('set-agent'), false);
   fillApprovalSelect(byId('set-approval'));
   fillModelSelect(byId('ma-model'), false); // formulaire agent managé Mistral
+  fillChatModelSelect(); // P0-6 : sélecteur de modèle dans le header du chat
 }
 
 async function loadAgents() {
@@ -1294,6 +1350,7 @@ function applyChatTheme() {
 function renderChatBadges() {
   renderProjectBar();
   applyChatTheme();
+  syncChatModelSelect(); // P0-6 : visibility/état du sélecteur de modèle du header
   const box = byId('chat-badges');
   if (!box) return;
   box.replaceChildren();
@@ -2741,6 +2798,7 @@ function setBusy(busy) {
   state.busy = busy;
   byId('composer-send').disabled = busy;
   byId('composer-stop').hidden = !busy;
+  syncChatModelSelect(); // P0-6 : désactive le sélecteur de modèle pendant un run
   const log = byId('chat-log');
   if (busy) {
     if (!state.typingEl && log) {
@@ -7642,6 +7700,8 @@ function wireEvents() {
   byId('export-json-btn').addEventListener('click', () => onSessionExport('json'));
   byId('export-md-btn').addEventListener('click', () => onSessionExport('md'));
   byId('fork-btn').addEventListener('click', onSessionFork);
+  // P0-6 : changement de modèle de la conversation courante (PATCH /api/sessions/:id/model)
+  byId('chat-model-select').addEventListener('change', onChatModelChange);
   // vue Tâches (cron) : liste + modale création/édition
   byId('task-new').addEventListener('click', () => openTaskModal(null));
   byId('task-list').addEventListener('click', onTaskListClick);

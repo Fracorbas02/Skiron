@@ -9,7 +9,9 @@
 //      S6b (résidu relecteur verify-S3S6) : un glob « namespace entier » explicite ('*', 'vcw_*',
 //      '*vcw_*', 'vcw*', 'vcwx_*'…) est INVALIDE — jamais émis tel quel dans --enabled-tools ;
 //      toolset réduit à un tel glob → fail-closed (NATIVE_READONLY_TOOLS + flag) ; sanitizeV9
-//      le retire aussi (jamais persisté tel quel dans settings.json).
+//      le retire de la persistance si un glob valide subsiste — P0-4 (audit 2026-12-17) : si TOUS
+//      les globs sont invalides, l'entrée est conservée (tableau brut) pour fail-closer au resolve
+//      au lieu d'être supprimée silencieusement (fail-open).
 //      verify-wave7 (fix-globs) : '[' et ']' sont retirés de RE_TOOL_GLOB → les classes de
 //      caractères fnmatch ('vcw_[a-z]*', '[v]cw_*', 'vcwx_[a-z]*') sont INVALIDES (filtrées,
 //      fail-closed si seules) ; isUnsafeToolGlob teste désormais les globs sur les VRAIS noms
@@ -121,13 +123,19 @@ test('S3-B S6b (unit) — glob « * » / « vcw_* » / « vcwx_* » explicite da
   });
   assert.equal(ok.toolsetFailClosed, false);
   assert.ok(ok.toolGlobs.includes('read_file') && ok.toolGlobs.includes('fs_*') && ok.toolGlobs.includes('vcw_memory_read'));
-  // sanitizeV9 retire aussi les globs dangereux (jamais persistés tels quels dans settings.json)
+  // sanitizeV9 et les globs dangereux — P0-4 (audit fonctionnement 2026-12-17) : comportement
+  // changé. AVANT, une source dont TOUS les globs étaient invalides était supprimée silencieusement
+  // → resolve ne voyait aucun toolset → toolGlobs=[] → aucun --enabled-tools → TOUS les outils
+  // actifs (fail-open). DÉSORMAIS l'entrée est conservée (tableau brut plafonné) pour que
+  // resolveRunOptions déclenche son fail-closed existant ; les globs invalides ne sont jamais émis
+  // tels quels (resolve re-filtre). Cas mixte inchangé : globs invalides retirés si un glob valide
+  // subsiste ; [] explicite toujours supprimé.
   const s = sanitizeV9({ platformToolsets: { telegram: ['*', 'vcw_*'], discord: ['read_file', 'fs_*'], slack: [] } });
-  assert.deepEqual(s.platformToolsets, { discord: ['read_file', 'fs_*'] }, '« * »/« vcw_* » retirés ; source sans glob valide supprimée ; [] inchangé (clé supprimée comme avant)');
-  // resolveRunOptions relit les settings SANITIZÉS → telegram sans toolset → [] (comportement par défaut)
+  assert.deepEqual(s.platformToolsets, { telegram: ['*', 'vcw_*'], discord: ['read_file', 'fs_*'] }, 'P0-4 : source toute-invalide conservée (brut) pour le fail-closed ; mixte filtré ; [] supprimé');
+  // resolveRunOptions relit les settings SANITIZÉS → telegram a une entrée → fail-closed (plus de fail-open)
   const rs = resolveRunOptions({ session: { gateway: 'telegram' }, settings: { v9: s }, config: {}, soul: '' });
-  assert.deepEqual(rs.toolGlobs, []);
-  assert.equal(rs.toolsetFailClosed, false);
+  assert.deepEqual(rs.toolGlobs, [...NATIVE_READONLY_TOOLS]);
+  assert.equal(rs.toolsetFailClosed, true, 'P0-4 : fail-closed après sanitize (plus de fail-open)');
   // mais les settings édités À LA MAIN sur disque (non sanitizés) avec ['*'] → fail-closed à la résolution
   const raw = resolveRunOptions({ session: { gateway: 'telegram' }, settings: { v9: { platformToolsets: { telegram: ['*'] } } }, config: {}, soul: '' });
   assert.equal(raw.toolsetFailClosed, true, 'settings.json édité à la main avec « * » → fail-closed au resolve');
@@ -162,7 +170,8 @@ test('S3-B wave7 (unit) — classes fnmatch à crochets INVALIDE + isUnsafeToolG
   });
   assert.equal(mix.toolsetFailClosed, false);
   assert.deepEqual(mix.toolGlobs, ['fs_*', ...NATIVE_READONLY_TOOLS], 'globs à crochets retirés, « fs_* » conservé');
-  // sanitizeV9 ne persiste jamais un glob à crochets
+  // sanitizeV9 retire les globs à crochets de la persistance quand un glob valide subsiste
+  // (P0-4 : tableau brut conservé si tous invalides → fail-closed au resolve)
   const s = sanitizeV9({ platformToolsets: { telegram: ['vcw_[a-z]*', '[v]cw_*', 'vcwx_[a-z]*', 'fs_*'] } });
   assert.deepEqual(s.platformToolsets, { telegram: ['fs_*'] }, 'globs à crochets retirés à la persistance');
   // 2. namespace MCP entier : 'mcp__vibecodeweb-tools__*' → dangereux → filtré (fail-closed si seul)
@@ -177,7 +186,7 @@ test('S3-B wave7 (unit) — classes fnmatch à crochets INVALIDE + isUnsafeToolG
   assert.equal(isUnsafeToolGlob('mcp__vibecodeweb-tools__*'), true, "'mcp__vibecodeweb-tools__*' → unsafe");
   assert.equal(isUnsafeToolGlob('mcp__vibecodeweb-tools__vcw_*'), true);
   assert.equal(isUnsafeToolGlob('mcp__*'), true);
-  // sanitizeV9 retire aussi le namespace MCP entier
+  // sanitizeV9 retire aussi le namespace MCP entier (même réserve P0-4 : conservé brut s'il est seul)
   const s2 = sanitizeV9({ platformToolsets: { telegram: ['mcp__vibecodeweb-tools__*', 'read_file'] } });
   assert.deepEqual(s2.platformToolsets, { telegram: ['read_file'] });
   // 3. isUnsafeToolGlob sur les VRAIS noms complets (formes nue ET préfixée MCP)
