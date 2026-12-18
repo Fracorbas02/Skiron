@@ -52,7 +52,10 @@ import crypto from 'node:crypto';
 /* ================= Constantes ================= */
 
 export const RE_ID = /^[A-Za-z0-9_-]{1,64}$/; // ids de path / chatId de routes (contrat §5.8)
-export const PAIRING_PLATFORMS = ['telegram', 'discord', 'slack', 'whatsapp'];
+// Bloc B2 (CONTRACT-FEATURES.md) : signal et matrix rejoignent les plateformes de pairing —
+// resolveAllowedUsers reconnaît alors VIBECODEWEB_SIGNAL_ALLOWED_USERS / VIBECODEWEB_MATRIX_ALLOWED_USERS
+// et normalizePairingState accepte les entrées pending/approved de ces plateformes.
+export const PAIRING_PLATFORMS = ['telegram', 'discord', 'slack', 'whatsapp', 'signal', 'matrix'];
 export const RE_PAIRING_CODE = /^[A-Za-z0-9]{6}$/;
 // alphabet alphanumérique sans caractères ambigus (0/O, 1/l/I) — reste dans RE_PAIRING_CODE
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
