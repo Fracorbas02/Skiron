@@ -898,7 +898,10 @@ test('gateway Discord : polling REST → run vibe → POST /messages, mapping pe
   assert.ok(!raw.includes(DC_TOKEN), 'le token Discord ne doit jamais être loggué');
 
   // route générique : plateforme inconnue → 404 ; test manuel ; unlink
-  assert.equal((await api('POST', '/api/gateway/signal/toggle', { enabled: true })).status, 404);
+  // Bloc B2 : 'signal' est désormais une plateforme connue (routes dédiées /api/gateway/signal/*,
+  // toggle → 503 not_configured sans SIGNAL_BOT_NUMBER) — la sonde « plateforme inconnue → 404 »
+  // porte sur 'sms', toujours inconnue.
+  assert.equal((await api('POST', '/api/gateway/sms/toggle', { enabled: true })).status, 404);
   const t = await api('POST', '/api/gateway/discord/test', { chatId: '777888999000111222', text: 'ping dc' });
   assert.equal(t.status, 202);
   assert.equal((await api('DELETE', `/api/gateway/discord/chats/${DC_CHANNEL}`)).status, 200);

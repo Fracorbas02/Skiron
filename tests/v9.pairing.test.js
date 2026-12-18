@@ -390,7 +390,11 @@ test('core/pairing (unit) : applyConfigPatch — booléens stricts, champs incon
 test('core/pairing (unit) : generateCode — 6 car. alphanum ; store : roundtrip 0600 atomique + normalize stricte', () => {
   for (let i = 0; i < 200; i++) assert.match(pairingCore.generateCode(), pairingCore.RE_PAIRING_CODE);
   assert.equal(pairingCore.isPairingPlatform('telegram'), true);
-  assert.equal(pairingCore.isPairingPlatform('signal'), false);
+  // Bloc B2 : signal/matrix sont DESORMAIS des plateformes de pairing (PAIRING_PLATFORMS) —
+  // la sonde « plateforme inconnue » porte sur 'sms', toujours inconnue.
+  assert.equal(pairingCore.isPairingPlatform('signal'), true);
+  assert.equal(pairingCore.isPairingPlatform('matrix'), true);
+  assert.equal(pairingCore.isPairingPlatform('sms'), false);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-pairing-store-'));
   try {
@@ -708,7 +712,10 @@ test('pairing config : validations 400 + dmOnly (F1/S1 : gate sur tous les chats
 
 test('approve : 200 + approved + bienvenue envoyée au chat + run ensuite ; validations 400', async () => {
   // validations du body
-  assert.equal((await api('POST', '/api/pairing/approve', { platform: 'signal', chatId: '1' })).status, 400);
+  // Bloc B2 : 'signal' est désormais une plateforme de pairing connue — la sonde « plateforme
+  // inconnue → 400 » porte sur 'sms'. L'approbation signal/matrix passe par les routes dédiées
+  // /api/gateway/<plateforme>/pairing/* (bloc B2, fichiers pairing-<plateforme>.json dédiés).
+  assert.equal((await api('POST', '/api/pairing/approve', { platform: 'sms', chatId: '1' })).status, 400);
   assert.equal((await api('POST', '/api/pairing/approve', { platform: 'telegram', chatId: 'bad!!' })).status, 400);
   assert.equal((await api('POST', '/api/pairing/approve', { platform: 'telegram' })).status, 400);
 
