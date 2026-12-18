@@ -8,6 +8,9 @@
 <title>Skiron — chat Vibe</title>
 <link rel="icon" type="image/png" href="/assets/favicon.png">
 <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
+<!-- B3 PWA : manifeste (servi sous /manifest.json — httpd.js ne connaît pas encore le MIME .webmanifest) -->
+<link rel="manifest" href="/manifest.json">
+<meta name="theme-color" content="#0d0e12">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -69,6 +72,11 @@
       </a>
     </nav>
     <span class="topbar-right">
+      <!-- B3 push : consentement explicite (clic requis) ; masqué tant que push.js n'a pas validé support + config -->
+      <button type="button" id="push-btn" class="icon-btn rail-btn" title="Notifications push" aria-label="Notifications push" aria-pressed="false" hidden>
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9a6 6 0 1 0-12 0c0 6-2.5 7-2.5 7h17S18 15 18 9z"/><path d="M10 20a2.2 2.2 0 0 0 4 0"/></svg>
+        <span class="nav-label">Push</span>
+      </button>
       <button type="button" id="theme-btn" class="icon-btn rail-btn" title="Thème clair / sombre" aria-label="Basculer le thème clair / sombre">
         <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.6A8.2 8.2 0 0 1 9.4 4a8.2 8.2 0 1 0 10.6 10.6z"/></svg>
         <span class="nav-label">Thème</span>
@@ -84,6 +92,8 @@
     </span>
   </header>
   <div id="banner" class="banner" hidden></div>
+  <!-- B3 push : messages transitoires de la section notifications (piloté par push.js) -->
+  <div id="push-status" class="banner" role="status" hidden></div>
 
   <div id="layout">
     <!-- Barre latérale façon espace de discussion : bascule Chat/Bots en tête, puis le

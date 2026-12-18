@@ -276,6 +276,8 @@ function showLogin(msg) {
 function showApp() {
   byId('login-view').hidden = true;
   byId('app').hidden = false;
+  // B3 push : push.js rafraîchit l'état du bouton notifications après connexion / boot authentifié.
+  window.dispatchEvent(new Event('skiron:auth'));
 }
 
 async function onLogin(ev) {
@@ -7943,6 +7945,13 @@ async function boot() {
   showApp();
   await bootData();
   route();
+  // B3 push — lien profond depuis une notification : /?session=<id>#/chat ouvre la conversation.
+  // (query AVANT le hash : route() ne lit que location.hash ; on consomme puis on nettoie l'URL)
+  const deepSession = new URLSearchParams(location.search).get('session');
+  if (deepSession && /^[A-Za-z0-9_-]{1,64}$/.test(deepSession) && location.hash === '#/chat') {
+    history.replaceState(null, '', '#/chat');
+    selectSession(deepSession);
+  }
   // mode sticky (§ bascule Chat/Bots) : un seul alignement initial sur le hash de démarrage
   // (lien profond / rechargement sur #/teams) — ensuite seuls les boutons le changent.
   syncSidebarMode(location.hash === '#/teams' ? 'bots' : 'chat');
@@ -7951,3 +7960,7 @@ async function boot() {
 wireAtelier();
 wireEvents();
 boot();
+
+// B3 push — module notifications chargé à la demande (index.html garde un seul <script src="/app.js">,
+// CSP script-src 'self' inchangée : import dynamique same-origin).
+import('./push.js').catch((e) => console.warn('push.js non chargé :', e && e.message));
