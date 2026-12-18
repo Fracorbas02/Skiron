@@ -187,6 +187,27 @@
  * Couverture par plateforme : Telegram = boutons + callback_query + texte (complet) ; Discord =
  * composants + route interactions (ed25519) + texte ; Slack = blocs + route interactions (JSON) +
  * texte (fiable) ; WhatsApp = texte uniquement (webhook existant).
+ *
+ * Bloc B1 « Voix (STT/TTS) » (CONTRACT-FEATURES.md) — hook RÉCEPTION audio uniquement :
+ *   - Détection : Telegram message.voice / message.audio (poll) et WhatsApp type 'audio' avec
+ *     drapeau ptt/voice (webhook) produisent un descripteur inc.voice = { mime, durationSec,
+ *     download() } — le binaire n'est JAMAIS persisté (contrairement aux PJ §29) ;
+ *   - handleIncoming : si inc.voice, délègue au provider ctx.voice (posé par
+ *     features/gateway-voice.js, chargé avant gateway.js par ordre alphabétique) ; provider
+ *     absent ou STT non prêt → message ignoré + audité « gateway.voice.ignored », FAIL-CLOSED
+ *     (jamais de repli en pièce jointe persistée) ;
+ *   - drain : la transcription a lieu AU DRAIN (le webhook WhatsApp répond 200 avant) via
+ *     ctx.voice.processIncoming → audio en mémoire → process fils STT isolé (stdin/stdout,
+ *     args tableau, timeout, sans shell — voir src/core/voice.js) → entrée de session avec
+ *     champ `transcript` (jamais le binaire) + texte « [message vocal] <transcript> » injecté
+ *     dans le prompt du run ; msg.voice est ensuite mis à null (pas de double transcription
+ *     si le message est remis en file d'attente sur 409) ;
+ *   - config par plateforme (voice {stt, tts}, désactivée par défaut — RGPD/consentement) et
+ *     routes GET/POST /api/gateway/:platform/voice/config + POST .../voice/test : voir
+ *     features/gateway-voice.js et docs/FEATURE-voice.md ;
+ *   - L'ENVOI de réponses vocales (TTS) vers les plateformes n'est PAS câblé ici (périmètre
+ *     B1 = réception uniquement) : il exigerait des méthodes sendVoice par plateforme.
+ *   - L'export sendToPlatform (B2/B3) et son contrat sont INCHANGÉS.
  */
 
 import fs from 'node:fs';
@@ -1053,20 +1074,36 @@ export function register(ctx) {
           if (!RE_TG_CHAT_ID.test(roomId)) continue;
           // §29 — pièce jointe : photo (plus grande taille) ou document ; légende = caption
           const attachments = [];
+          // B1 — note vocale / fichier audio : descripteur voice transmis au hook voix
+          // (ctx.voice, features/gateway-voice.js) — le binaire n'est JAMAIS persisté
+          let voice = null;
           if (Array.isArray(message.photo) && message.photo.length) {
             const p = message.photo[message.photo.length - 1];
             if (p && p.file_id) attachments.push({ name: 'photo.jpg', download: () => tgDownloadFile(p.file_id) });
           } else if (message.document && message.document.file_id) {
             attachments.push({ name: message.document.file_name || 'document', download: () => tgDownloadFile(message.document.file_id) });
+          } else if (message.voice && message.voice.file_id) {
+            voice = {
+              mime: typeof message.voice.mime_type === 'string' ? message.voice.mime_type : 'audio/ogg',
+              durationSec: Number.isInteger(message.voice.duration) ? message.voice.duration : null,
+              download: () => tgDownloadFile(message.voice.file_id),
+            };
+          } else if (message.audio && message.audio.file_id) {
+            voice = {
+              mime: typeof message.audio.mime_type === 'string' ? message.audio.mime_type : 'audio/mpeg',
+              durationSec: Number.isInteger(message.audio.duration) ? message.audio.duration : null,
+              download: () => tgDownloadFile(message.audio.file_id),
+            };
           }
           const text = typeof message.text === 'string' ? message.text : (typeof message.caption === 'string' ? message.caption : '');
-          if (!text.trim() && attachments.length === 0) continue;
+          if (!text.trim() && attachments.length === 0 && !voice) continue;
           const label = message.chat.title || [message.from && message.from.first_name, message.from && message.from.last_name].filter(Boolean).join(' ') || roomId;
           await onIncoming({
             roomId,
             text: text.slice(0, MAX_IN_TEXT),
             label,
             attachments,
+            ...(voice ? { voice } : {}),
             isPrivate: message.chat.type === 'private', // B2 §48.2 — dmOnly
             userId: message.from && message.from.id != null ? String(message.from.id) : undefined,
           });
@@ -1571,9 +1608,26 @@ export function register(ctx) {
               if (!m || typeof m.type !== 'string') continue;
               const roomId = String(m.from || '');
               if (!RE_WA_ROOM.test(roomId)) continue; // N5 — accepte aussi les JID de groupe « …@g.us »
+              // B1 — note vocale WhatsApp (audio avec drapeau ptt/voice) : descripteur voice
+              // pour le hook voix (ctx.voice) — le binaire n'est JAMAIS persisté. Les autres
+              // audio (fichiers musicaux) restent des pièces jointes §29.
+              let voice = null;
+              if (m.type === 'audio' && m.audio && m.audio.id && (m.audio.ptt === true || m.audio.voice === true)) {
+                const media = m.audio;
+                voice = {
+                  mime: typeof media.mime_type === 'string' ? media.mime_type : 'audio/ogg',
+                  durationSec: Number.isInteger(media.seconds) ? media.seconds : (Number.isInteger(media.duration) ? media.duration : null),
+                  download: async () => {
+                    const meta = await httpJson(`${base}/${encodeURIComponent(media.id)}`, { headers: auth });
+                    const dlUrl = meta.json && meta.json.download_url;
+                    if (!dlUrl) throw new Error('media sans download_url');
+                    return httpBuffer(dlUrl, { headers: auth });
+                  },
+                };
+              }
               // §29 — médias WhatsApp : image/document/audio/video → media id → download_url
               const attachments = [];
-              if (m.type === 'image' || m.type === 'document' || m.type === 'audio' || m.type === 'video') {
+              if (!voice && (m.type === 'image' || m.type === 'document' || m.type === 'audio' || m.type === 'video')) {
                 const media = m[m.type];
                 if (media && media.id) {
                   attachments.push({
@@ -1593,7 +1647,7 @@ export function register(ctx) {
                 const cap = m[m.type] && typeof m[m.type].caption === 'string' ? m[m.type].caption.trim() : '';
                 text = cap;
               }
-              if (!text && attachments.length === 0) continue;
+              if (!text && attachments.length === 0 && !voice) continue;
               // B2 §48.2 + N5 — WhatsApp : chat privé (DM) par défaut, MAIS un roomId en
               // « …@g.us » est un GROUPE → isPrivate=false (sinon un groupe serait traité comme
               // un DM : avec dmOnly il ne serait pas refusé silencieusement, et la migration ne
@@ -1604,7 +1658,7 @@ export function register(ctx) {
                 msgId: m.id != null ? String(m.id) : null, // F11(d) — id du message (dédup)
                 // p3c — sans id, hash canonique du payload brut du message (dédup fail-closed)
                 fallbackHash: m.id != null ? null : fallbackSeenHash(m),
-                inc: { roomId, text: text.slice(0, MAX_IN_TEXT), label: nameOf(roomId), attachments, isPrivate, userId: roomId },
+                inc: { roomId, text: text.slice(0, MAX_IN_TEXT), label: nameOf(roomId), attachments, ...(voice ? { voice } : {}), isPrivate, userId: roomId },
               });
             }
           }
@@ -2132,6 +2186,26 @@ export function register(ctx) {
         msg.attachments = null;
         if (tags.length) text = (text ? text + '\n' : '') + tags.join(' ');
       }
+      // B1 — message vocal en file : transcription AU DRAIN via ctx.voice.processIncoming
+      // (audio en mémoire → process fils STT isolé → entrée de session {transcript} + texte
+      // « [message vocal] … » pour le prompt). Jamais de binaire persisté. En cas de refus/
+      // échec, processIncoming a audité et notifié la room : on enchaîne sur le reste de la file.
+      if (msg && msg.voice && typeof msg.voice.download === 'function') {
+        const v = ctx.voice;
+        if (!v || typeof v.processIncoming !== 'function') {
+          auditCall(ctx, pf.key, 'gateway.voice.dropped', `${pf.key}:${roomId}`, 'hook-missing'); // fail-closed
+          setImmediate(() => drain(pf, roomId).catch(() => {}));
+          return;
+        }
+        const r = await v.processIncoming({ ctx, pf, roomId, session, voice: msg.voice, caption: text });
+        msg.voice = null; // consommé : pas de double transcription si remise en file (409)
+        if (!r || r.ok !== true) {
+          setImmediate(() => drain(pf, roomId).catch(() => {}));
+          return;
+        }
+        text = String(r.text || '');
+        msg.text = text;
+      }
       if (!text.trim()) {
         logger.warn(`gateway ${pf.key}: message sans texte ni pièce jointe de la room ${roomId} ignoré — aucun run`);
         return;
@@ -2514,8 +2588,31 @@ export function register(ctx) {
       await handleCommand(pf, inc.roomId, inc.label, rawText, inc.isPrivate, inc.userId);
       return;
     }
-    ensureRoom(pf, inc.roomId, inc.label, undefined, inc.isPrivate);
     let text = rawText.slice(0, MAX_IN_TEXT);
+    // B1 — message vocal entrant : JAMAIS persisté (binaire), transmis au hook voix ctx.voice
+    // (features/gateway-voice.js). Fail-closed : provider absent ou STT non prêt → ignoré +
+    // audité SANS créer de session (pas de ensureRoom), jamais de repli en pièce jointe §29
+    // (qui écrirait le binaire dans le workdir).
+    if (inc.voice && typeof inc.voice === 'object' && typeof inc.voice.download === 'function') {
+      const v = ctx.voice;
+      const st = v && typeof v.voiceStatus === 'function' ? v.voiceStatus(pf.key) : null;
+      if (!st || !st.sttReady) {
+        auditCall(ctx, pf.key, 'gateway.voice.ignored', `${pf.key}:${inc.roomId}`, st && st.stt ? 'not-configured' : 'stt-disabled'); // jamais de contenu
+        if (v && typeof v.notifyVoiceUnavailable === 'function') {
+          v.notifyVoiceUnavailable(pf, inc.roomId, st && st.stt ? 'not-configured' : 'stt-disabled').catch(() => {});
+        }
+        return;
+      }
+      ensureRoom(pf, inc.roomId, inc.label, undefined, inc.isPrivate);
+      // enfilé tel quel : la transcription aura lieu AU DRAIN (processIncoming), jamais ici —
+      // le webhook WhatsApp (opts.preDrainOnly) doit répondre 200 avant tout téléchargement
+      enqueue(pf, inc.roomId, { text, voice: inc.voice, userId: inc.userId, isPrivate: inc.isPrivate });
+      if (typeof pf.sendTyping === 'function') pf.sendTyping(inc.roomId).catch(() => {}); // §35
+      if (opts.preDrainOnly) return; // F11(d) — le drain (transcription + run) se fera APRÈS le 200
+      await drain(pf, inc.roomId);
+      return;
+    }
+    ensureRoom(pf, inc.roomId, inc.label, undefined, inc.isPrivate);
     // §29 — pièces jointes : téléchargées puis écrites dans le workdir de la session,
     // le run reçoit « [pièce jointe: <nom>] » en plus de la légende
     const atts = Array.isArray(inc.attachments) ? inc.attachments.slice(0, 4) : [];
