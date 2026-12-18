@@ -12,6 +12,11 @@
 //   son handle db (state.db) est redirigé vers FTS5, et la voie legacy store est plafonnée
 //   à STORE_FACADE_MAX_SESSIONS sessions chargées.
 // Utilisée par GET /api/sessions/search (server.js) et le pont MCP (vcw_sessions_search).
+//
+// Section B6 (plus bas) — recherche cross-source « BM25 + expansion FR » pour la nouvelle route
+// GET /api/search (src/features/search.js) : searchAll(db, q, { sources, profile, limit, expand,
+// memoryDocs }) agrège sessions (entries_fts) + notes (notes_fts) + mémoire (documents disque
+// fournis par l'appelant, scorés en BM25 JS). Les fonctions historiques ci-dessus sont INCHANGÉES.
 
 export const SEARCH_MIN_Q = 2;
 export const SEARCH_MAX_HITS = 20;
@@ -399,3 +404,456 @@ export function sessionToMarkdown(s) {
   }
   return lines.join('\n');
 }
+
+/* ==================== B6 — recherche cross-source (BM25 + expansion FR), route GET /api/search ====================
+//
+// searchAll(db, q, opts) agrège trois sources et renvoie des hits uniformes
+// { source, id, score, snippet, … } triés par score décroissant :
+//   - « sessions » : FTS5 entries_fts (bm25(entries_fts) exposé en score brut = -rank), mêmes
+//     passes que searchSessionsDb (phrase exacte → tous les mots → au moins un mot), repli LIKE
+//     sous FTS_MIN_Q ; filtre profile optionnel (admin) ;
+//   - « notes »    : FTS5 notes_fts (bm25(notes_fts, 5.0, 1.0, 3.0) comme searchNotes), scoping
+//     STRICT par profil (profile requis, WHERE n.profile = ?) ;
+//   - « memory »   : documents disque du profil (MEMORY.md / USER.md / SOUL.md) fournis par
+//     l'appelant via opts.memoryDocs [{ id, profile, kind, head, text }] — pas d'index FTS pour
+//     ces fichiers, le ranking est un BM25 Okapi calculé en JS (scoreMemoryDocs), sémantique de
+//     correspondance proche du trigram (un terme ≥ 3 car. matche les tokens qui le contiennent :
+//     « erreur » trouve « erreurs » ; un terme court matche en sous-chaîne).
+// Scores : bruts par source puis normalisés score/max de la source (meilleur hit de chaque
+// source = 1.0) pour permettre la fusion ; tri final score desc, puis ordre des sources
+// (sessions < notes < memory), puis ts desc, puis id.
+// Expansion FR (opts.expand) : expandQueryFr ajoute des synonymes courants aux termes de la
+// passe « au moins un mot » (uniquement si les passes précédentes n'ont rien trouvé — même
+// politique que la passe any-word historique). Tout terme passe par ftsPhrase : aucun opérateur
+// MATCH n'est jamais exposé.
+// Scoping fail-closed AUSSI dans ce module (défense en profondeur, même si l'appelant se trompe) :
+// sources notes/memory ignorées sans profile, et memoryDocs filtrés sur le profile demandé.
+// Lecture seule : toutes les requêtes SQL de cette section sont des SELECT.
+*/
+
+// Sources de la recherche unifiée (liste blanche du paramètre `sources` de GET /api/search).
+export const CROSS_SOURCES = ['sessions', 'notes', 'memory'];
+// Plafond dur de `limit` sur CETTE route (50). SEARCH_LIMIT_MAX (100) ci-dessus est inchangé :
+// il reste le plafond des routes historiques /api/sessions/search et MCP.
+export const CROSS_SEARCH_LIMIT_MAX = 50;
+export const CROSS_SEARCH_DEFAULT_LIMIT = 20;
+// Longueur max de la requête q sur la route cross-source (défensif ; l'ancienne route n'en a pas).
+export const CROSS_QUERY_MAX = 200;
+// Plafond défensif d'entrées mémoire indexées par profil (SOUL.md peut faire 100 000 car.).
+export const MEMORY_DOCS_MAX = 2000;
+// Plafond de termes (originaux + synonymes) dans une requête élargie.
+const CROSS_TERMS_MAX = 16;
+// Bonus de score quand le document contient la requête entière en phrase (miroir de la passe
+// « phrase exacte » FTS, qui tête la liste).
+const PHRASE_BONUS = 1.5;
+
+function clampCrossLimit(limit) {
+  let n = Math.floor(Number(limit));
+  if (!Number.isFinite(n) || n < 1) n = CROSS_SEARCH_DEFAULT_LIMIT;
+  return Math.min(n, CROSS_SEARCH_LIMIT_MAX);
+}
+
+const round6 = (x) => Math.round(x * 1e6) / 1e6;
+
+// Requête normalisée pour les passes : pliée (foldText), espaces collapsés, trimmée.
+function crossQuery(q) {
+  return foldText(q).replace(/\s+/g, ' ').trim();
+}
+
+// Mots « propres » d'une requête : pliés, découpés sur tout caractère non alphanumérique
+// (ponctuation, tirets — contrairement à queryWords qui ne coupe que sur les espaces),
+// dédoublonnés, au plus 12.
+export function crossWords(q) {
+  const words = foldText(q).split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  return [...new Set(words)].slice(0, 12);
+}
+
+/* ---------- Expansion FR : synonymes courants (domaine dev/admin de Skiron) ---------- */
+
+// Groupes de mots équivalents, en forme pliée (minuscules sans accents, sans trait d'union).
+// Un mot de la requête présent dans un groupe est élargi aux autres membres du groupe.
+const FR_SYNONYM_GROUPS = [
+  ['memoire', 'souvenir', 'rappel', 'memorisation'],
+  ['bug', 'erreur', 'defaut', 'anomalie', 'plantage', 'dysfonctionnement'],
+  ['crash', 'plantage', 'bug', 'interruption'],
+  ['lent', 'lente', 'lenteur', 'ralentissement', 'ralenti'],
+  ['rapide', 'vite', 'veloce', 'performant', 'performance'],
+  ['aide', 'aider', 'assistance', 'support', 'secours'],
+  ['doc', 'document', 'documentation', 'notice', 'manuel', 'guide'],
+  ['utilisateur', 'user', 'client', 'compte'],
+  ['message', 'msg', 'texte', 'contenu'],
+  ['session', 'conversation', 'discussion', 'chat', 'echange'],
+  ['note', 'memo', 'rappel'],
+  ['supprimer', 'effacer', 'retirer', 'enlever'],
+  ['ajouter', 'creer', 'nouveau', 'insertion'],
+  ['modifier', 'editer', 'changer', 'maj'],
+  ['chercher', 'rechercher', 'recherche', 'trouver'],
+  ['fichier', 'file', 'dossier'],
+  ['serveur', 'server', 'machine', 'hote'],
+  ['installer', 'installation', 'setup', 'deploiement', 'deploy'],
+  ['test', 'tests', 'essai', 'verification', 'controle'],
+  ['criteres', 'critere', 'filtre', 'condition'],
+];
+
+// Termes d'une requête élargie : les mots originaux (pliés) d'abord, puis les synonymes FR
+// trouvés dans les groupes, dédoublonnés, au plus CROSS_TERMS_MAX. Sans synonymes connus,
+// retourne simplement les mots originaux.
+export function expandQueryFr(q) {
+  const words = crossWords(q);
+  if (!words.length) return [];
+  const out = [...words];
+  for (const w of words) {
+    for (const g of FR_SYNONYM_GROUPS) {
+      if (!g.includes(w)) continue;
+      for (const s of g) if (!out.includes(s)) out.push(s);
+    }
+  }
+  return out.slice(0, CROSS_TERMS_MAX);
+}
+
+/* ---------- BM25 Okapi en JS (source « memory », documents hors FTS) ---------- */
+
+// Score BM25 d'UN terme dans UN document. Variante IDF « lucene » toujours positive :
+// idf = ln(1 + (N - df + 0.5) / (df + 0.5)). tf = occurrences du terme, dl = longueur du doc
+// (nb de tokens), avgdl = longueur moyenne, N = totalDocs, df = docs contenant le terme.
+export function bm25Score({ tf, df, docLen, avgDocLen, totalDocs, k1 = 1.2, b = 0.75 } = {}) {
+  if (!(tf > 0) || !(totalDocs > 0) || !(df > 0)) return 0;
+  const idf = Math.log(1 + (totalDocs - df + 0.5) / (df + 0.5));
+  const norm = k1 * (1 - b + b * (avgDocLen > 0 ? docLen / avgDocLen : 1));
+  return (idf * (tf * (k1 + 1))) / (tf + norm);
+}
+
+// Tokens pliés d'un document mémoire (mots alphanumériques unicode, minuscules sans accents).
+function memoryTokens(text) {
+  return foldText(text).split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+}
+
+// Fréquence d'un terme plié dans un doc : nb de tokens QUI CONTIENNENT le terme (sémantique
+// proche du trigram : « erreur » trouve « erreurs », « bug » trouve « debug ») ; pour un terme
+// de moins de FTS_MIN_Q car., occurrences en sous-chaîne dans le texte plié.
+function termFreq(tokens, foldedText, term) {
+  if (term.length >= FTS_MIN_Q) {
+    let n = 0;
+    for (const t of tokens) if (t.includes(term)) n++;
+    return n;
+  }
+  let n = 0;
+  let i = foldedText.indexOf(term);
+  while (i >= 0) {
+    n++;
+    i = foldedText.indexOf(term, i + term.length);
+  }
+  return n;
+}
+
+// Scores BM25 de chaque doc pour une liste de termes pliés. docs : [{ text }]. phrase : requête
+// pliée complète — un doc qui la contient (espaces collapsés) voit son score multiplié par
+// PHRASE_BONUS. Retourne un tableau de scores (même ordre que docs), 0 = pas de correspondance.
+export function scoreMemoryDocs(docs, terms, phrase) {
+  const list = Array.isArray(docs) ? docs : [];
+  const n = list.length;
+  const scores = new Array(n).fill(0);
+  if (!n) return scores;
+  const toks = list.map((d) => memoryTokens(d && d.text));
+  const folded = list.map((d) => foldText(d && d.text));
+  const dl = toks.map((t) => t.length);
+  const avgdl = dl.reduce((a, b) => a + b, 0) / n;
+  for (const term of [...new Set((Array.isArray(terms) ? terms : []).filter((t) => typeof t === 'string' && t))]) {
+    const tfs = list.map((_, i) => termFreq(toks[i], folded[i], term));
+    const df = tfs.reduce((a, tf) => a + (tf > 0 ? 1 : 0), 0);
+    if (!df) continue;
+    for (let i = 0; i < n; i++) {
+      if (tfs[i] > 0) scores[i] += bm25Score({ tf: tfs[i], df, docLen: dl[i], avgDocLen: avgdl, totalDocs: n });
+    }
+  }
+  const fp = phrase ? foldText(phrase).replace(/\s+/g, ' ').trim() : '';
+  if (fp) {
+    for (let i = 0; i < n; i++) {
+      if (folded[i].replace(/\s+/g, ' ').includes(fp)) scores[i] *= PHRASE_BONUS;
+    }
+  }
+  return scores;
+}
+
+/* ---------- Source « sessions » (FTS5 entries_fts, rang bm25 exposé) ---------- */
+
+// Mêmes passes que searchSessionsDb (phrase → tous les mots → au moins un mot, repli LIKE sous
+// FTS_MIN_Q) mais : score brut = -bm25(entries_fts) exposé sur chaque hit, id = « sessionId#seq »,
+// expansion FR en option sur la passe « au moins un mot ». SELECT uniquement.
+// opts : { profile (filtre optionnel), limit, expand }. Retourne { mode, hits }.
+function searchSessionsRanked(db, q, opts = {}) {
+  const { profile = null, limit = CROSS_SEARCH_DEFAULT_LIMIT, expand = false } = opts || {};
+  const fq = crossQuery(q);
+  const hits = [];
+  if (fq.length < SEARCH_MIN_Q || !db || typeof db.prepare !== 'function') return { mode: 'none', hits };
+  const lim = clampCrossLimit(limit);
+  const where = [];
+  const params = [];
+  if (profile != null && String(profile) !== '') { where.push('s.profile = ?'); params.push(String(profile)); }
+  const whereSql = where.length ? ' AND ' + where.join(' AND ') : '';
+
+  if (fq.length < FTS_MIN_Q) {
+    // repli LIKE %q% (q < 3 car. : aucun trigram indexable) — motif échappé, ESCAPE '\\'
+    const rows = db.prepare(
+      `SELECT e.session_id AS sessionId, e.seq AS seq, e.ts AS ts, e.text AS text,
+              s.title AS title, s.kind AS kind, s.profile AS profile
+         FROM entries e JOIN sessions s ON s.id = e.session_id
+        WHERE e.text LIKE ? ESCAPE '\\'${whereSql}
+        ORDER BY e.ts DESC, e.seq DESC
+        LIMIT ?`
+    ).all('%' + likeEscape(fq) + '%', ...params, lim);
+    for (const r of rows) {
+      hits.push({
+        id: `${r.sessionId}#${r.seq}`, sessionId: r.sessionId, seq: r.seq,
+        title: r.title || null, kind: r.kind || 'vibe', profile: r.profile || null,
+        ts: r.ts || null, score: 1, snippet: snippetForQuery(r.text, fq),
+      });
+    }
+    return { mode: 'like', hits };
+  }
+
+  const runFts = (match, n) => db.prepare(
+    `SELECT e.session_id AS sessionId, e.seq AS seq, e.ts AS ts,
+            bm25(entries_fts) AS rank,
+            snippet(entries_fts, 0, '…', '…', '…', 12) AS snippet,
+            s.title AS title, s.kind AS kind, s.profile AS profile
+       FROM entries_fts
+       JOIN entries e ON e.rowid = entries_fts.rowid
+       JOIN sessions s ON s.id = e.session_id
+      WHERE entries_fts MATCH ?${whereSql}
+      ORDER BY rank, e.ts DESC
+      LIMIT ?`
+  ).all(match, ...params, n);
+  const seen = new Set();
+  const add = (rows) => {
+    for (const r of rows) {
+      if (hits.length >= lim) return;
+      const id = `${r.sessionId}#${r.seq}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const rank = Number(r.rank);
+      hits.push({
+        id, sessionId: r.sessionId, seq: r.seq,
+        title: r.title || null, kind: r.kind || 'vibe', profile: r.profile || null,
+        ts: r.ts || null,
+        score: Number.isFinite(rank) ? -rank : 0, // bm25 FTS5 est négatif : meilleur = plus petit
+        snippet: String(r.snippet ?? ''),
+      });
+    }
+  };
+  let mode = 'phrase';
+  add(runFts(ftsPhrase(fq), lim));
+  const allWords = crossWords(fq);
+  const origTerms = allWords.filter((w) => w.length >= FTS_MIN_Q);
+  const multi = allWords.length > 1 && origTerms.length > 0;
+  if (multi && hits.length < lim) {
+    const before = hits.length;
+    add(runFts(origTerms.map(ftsPhrase).join(' AND '), lim));
+    if (hits.length > before) mode = 'all-words';
+  }
+  if (hits.length === 0) {
+    // passe « au moins un mot » : termes originaux, élargis aux synonymes FR si expand=1
+    // (l'élargissement ne s'active que si les passes précédentes n'ont rien trouvé).
+    const terms = expand ? expandQueryFr(fq) : allWords;
+    const usable = terms.filter((w) => w.length >= FTS_MIN_Q);
+    if (usable.length > 1) {
+      add(runFts(usable.map(ftsPhrase).join(' OR '), lim));
+      if (hits.length) mode = expand && terms.length > allWords.length ? 'expanded' : 'any-word';
+    }
+  }
+  return { mode, hits };
+}
+
+/* ---------- Source « notes » (FTS5 notes_fts, scoping strict par profil) ---------- */
+
+const colToTags = (col) => String(col || '').split(' ').filter(Boolean);
+
+// Comme searchNotes (src/core/notes.js) mais avec le rang bm25 exposé et l'expansion FR en
+// option. profile REQUIS (fail-closed) : WHERE n.profile = ? systématique. SELECT uniquement.
+// Retourne { mode, hits } ; hits : { id, title, tags, profile, ts, score, snippet }.
+function searchNotesRanked(db, q, opts = {}) {
+  const { profile = null, limit = CROSS_SEARCH_DEFAULT_LIMIT, expand = false } = opts || {};
+  const fq = crossQuery(q);
+  const hits = [];
+  if (!profile || fq.length < SEARCH_MIN_Q || !db || typeof db.prepare !== 'function') return { mode: 'none', hits };
+  const lim = clampCrossLimit(limit);
+  const toHit = (r, score, snippet) => ({
+    id: r.id, title: r.title || null, tags: colToTags(r.tags), profile,
+    ts: Number(r.updatedAt) || null, score, snippet,
+  });
+
+  if (fq.length < FTS_MIN_Q) {
+    const like = '%' + likeEscape(fq) + '%';
+    const rows = db.prepare(
+      `SELECT n.id AS id, n.title AS title, n.tags AS tags, n.body AS body, n.updated_at AS updatedAt
+         FROM notes n
+        WHERE n.profile = ?
+          AND (n.title LIKE ? ESCAPE '\\' OR n.body LIKE ? ESCAPE '\\' OR n.tags LIKE ? ESCAPE '\\')
+        ORDER BY n.updated_at DESC LIMIT ?`
+    ).all(profile, like, like, like, lim);
+    for (const r of rows) hits.push(toHit(r, 1, snippetAround(r.body, fq)));
+    return { mode: 'like', hits };
+  }
+
+  const run = (match) => db.prepare(
+    `SELECT n.id AS id, n.title AS title, n.tags AS tags, n.body AS body, n.updated_at AS updatedAt,
+            bm25(notes_fts, 5.0, 1.0, 3.0) AS rank,
+            snippet(notes_fts, 1, '…', '…', '…', 12) AS snip
+       FROM notes_fts
+       JOIN notes n ON n.rowid = notes_fts.rowid
+      WHERE notes_fts MATCH ? AND n.profile = ?
+      ORDER BY rank, n.updated_at DESC
+      LIMIT ?`
+  ).all(match, profile, lim);
+  const seen = new Set();
+  const add = (rows) => {
+    for (const r of rows) {
+      if (hits.length >= lim) return;
+      if (seen.has(r.id)) continue;
+      seen.add(r.id);
+      const rank = Number(r.rank);
+      const snip = String(r.snip || '').trim();
+      hits.push(toHit(r, Number.isFinite(rank) ? -rank : 0, snip || snippetAround(r.body, fq)));
+    }
+  };
+  let mode = 'phrase';
+  add(run(ftsPhrase(fq)));
+  const allWords = crossWords(fq);
+  const origTerms = allWords.filter((w) => w.length >= FTS_MIN_Q);
+  if (allWords.length > 1 && origTerms.length > 0 && hits.length < lim) {
+    const before = hits.length;
+    add(run(origTerms.map(ftsPhrase).join(' AND ')));
+    if (hits.length > before) mode = 'all-words';
+  }
+  if (hits.length === 0) {
+    const terms = expand ? expandQueryFr(fq) : allWords;
+    const usable = terms.filter((w) => w.length >= FTS_MIN_Q);
+    if (usable.length > 1) {
+      add(run(usable.map(ftsPhrase).join(' OR ')));
+      if (hits.length) mode = expand && terms.length > allWords.length ? 'expanded' : 'any-word';
+    }
+  }
+  return { mode, hits };
+}
+
+/* ---------- Source « memory » (documents disque fournis par l'appelant, BM25 JS) ---------- */
+
+// docs : [{ id, profile, kind, head, text }] — typiquement les entrées « § » de MEMORY.md /
+// USER.md / SOUL.md du profil, lues par la feature via core/memory.js (realpath + préfixe).
+// profile requis (fail-closed) et docs filtrés sur ce profile. Ranking : BM25 JS sur les termes
+// (originaux, élargis si expand) + bonus de phrase ; repli sous-chaîne si aucun terme indexable
+// ou requête < FTS_MIN_Q. Retourne { mode, hits } ; hits : { id, profile, kind, head, score, snippet }.
+function searchMemoryRanked(docs, q, opts = {}) {
+  const { profile = null, limit = CROSS_SEARCH_DEFAULT_LIMIT, expand = false } = opts || {};
+  const fq = crossQuery(q);
+  const hits = [];
+  if (!profile || fq.length < SEARCH_MIN_Q) return { mode: 'none', hits };
+  const lim = clampCrossLimit(limit);
+  const list = (Array.isArray(docs) ? docs : [])
+    .filter((d) => d && typeof d === 'object' && d.profile === profile && typeof d.text === 'string' && d.text)
+    .slice(0, MEMORY_DOCS_MAX);
+  if (!list.length) return { mode: 'none', hits };
+  const toHit = (d, score) => ({
+    id: String(d.id ?? ''), profile: d.profile, kind: d.kind || null, head: d.head || null,
+    ts: null, score, snippet: snippetForQuery(d.text, fq),
+  });
+
+  if (fq.length < FTS_MIN_Q) {
+    // repli « LIKE » : sous-chaîne pliée
+    for (const d of list) {
+      if (hits.length >= lim) break;
+      if (foldText(d.text).includes(fq)) hits.push(toHit(d, 1));
+    }
+    return { mode: 'like', hits };
+  }
+
+  const allWords = crossWords(fq);
+  const terms = (expand ? expandQueryFr(fq) : allWords).filter((w) => w.length >= FTS_MIN_Q);
+  if (!terms.length) {
+    // aucun terme indexable (ex. « a bc ») : repli sous-chaîne sur la requête pliée
+    for (const d of list) {
+      if (hits.length >= lim) break;
+      if (foldText(d.text).includes(fq)) hits.push(toHit(d, 1));
+    }
+    return { mode: 'like', hits };
+  }
+  const scores = scoreMemoryDocs(list, terms, fq);
+  const order = scores
+    .map((s, i) => ({ s, i }))
+    .filter((x) => x.s > 0)
+    .sort((a, b) => b.s - a.s || a.i - b.i)
+    .slice(0, lim);
+  for (const { s, i } of order) hits.push(toHit(list[i], s));
+  const expanded = expand && expandQueryFr(fq).length > allWords.length;
+  return { mode: expanded ? 'bm25-expanded' : 'bm25', hits };
+}
+
+/* ---------- Agrégat cross-source ---------- */
+
+// Recherche unifiée sessions + notes + mémoire. db : handle avec .prepare (openStateDb ou
+// connexion read-only) — requis pour les sources sessions/notes ; null accepté si seule la
+// source memory est demandée. opts :
+//   sources    : sous-ensemble de CROSS_SOURCES (défaut : toutes) ;
+//   profile    : requis pour notes/memory (fail-closed : sources ignorées sans profile,
+//                memoryDocs filtrés sur le profile) ; filtre optionnel pour sessions ;
+//   limit      : borné à [1, CROSS_SEARCH_LIMIT_MAX] (défaut CROSS_SEARCH_DEFAULT_LIMIT) ;
+//   expand     : expansion FR (synonymes) sur la passe « au moins un mot » ;
+//   memoryDocs : [{ id, profile, kind, head, text }] documents mémoire du profil.
+// Retourne { q, sources, profile, expand, modes, counts, hits } — hits triés par score
+// normalisé décroissant (score/max de sa source), plafonnés à limit.
+// SELECT uniquement : cette fonction n'écrit jamais dans la base.
+export function searchAll(db, q, opts = {}) {
+  const {
+    sources = CROSS_SOURCES,
+    profile = null,
+    limit = CROSS_SEARCH_DEFAULT_LIMIT,
+    expand = false,
+    memoryDocs = [],
+  } = opts || {};
+  const lim = clampCrossLimit(limit);
+  const srcs = [...new Set((Array.isArray(sources) ? sources : [sources]).filter((s) => CROSS_SOURCES.includes(s)))];
+  const query = String(q ?? '');
+  const hasDb = !!db && typeof db.prepare === 'function';
+  const hits = [];
+  const modes = {};
+  const push = (source, res) => {
+    modes[source] = res.mode;
+    const max = res.hits.reduce((m, h) => Math.max(m, Number(h.score) || 0), 0);
+    for (const h of res.hits) {
+      hits.push({ ...h, source, score: max > 0 ? round6((Number(h.score) || 0) / max) : 0 });
+    }
+  };
+  if (srcs.includes('sessions')) {
+    if (hasDb) push('sessions', searchSessionsRanked(db, query, { profile, limit: lim, expand }));
+    else modes.sessions = 'skipped';
+  }
+  if (srcs.includes('notes')) {
+    if (hasDb && profile) push('notes', searchNotesRanked(db, query, { profile, limit: lim, expand }));
+    else modes.notes = 'skipped';
+  }
+  if (srcs.includes('memory')) {
+    if (profile) push('memory', searchMemoryRanked(memoryDocs, query, { profile, limit: lim, expand }));
+    else modes.memory = 'skipped';
+  }
+  const order = { sessions: 0, notes: 1, memory: 2 };
+  hits.sort(
+    (a, b) =>
+      b.score - a.score ||
+      (order[a.source] ?? 9) - (order[b.source] ?? 9) ||
+      (Number(b.ts) || 0) - (Number(a.ts) || 0) ||
+      String(a.id).localeCompare(String(b.id))
+  );
+  const top = hits.slice(0, lim);
+  const counts = { sessions: 0, notes: 0, memory: 0 };
+  for (const h of top) counts[h.source] = (counts[h.source] || 0) + 1;
+  return {
+    q: query,
+    sources: srcs,
+    profile: profile || null,
+    expand: Boolean(expand),
+    modes,
+    counts,
+    hits: top,
+  };
+}
+
