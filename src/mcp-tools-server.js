@@ -95,6 +95,7 @@ import { fileURLToPath } from 'node:url';
 import { sanitizedChildEnv } from './core/config.js';
 import { searchSessions, snippetAround, snippetForQuery, entryIndexText, foldText, entryText } from './core/search.js'; // P2.8 — recherche FTS5 (module pur, aucun import node:sqlite → aucun cycle avec le garde-fou boot) ; P2.res — entryIndexText/foldText pour le repli anti-fuite ; F15/B12 — entryText (gère text ET content) pour la réponse du sous-agent délégué
 import { isBlockedIp, safeLookup } from './core/netguard.js'; // SSRF VULN-01 (définitions déplacées dans core/netguard.js)
+import { fetchWebText, WebFetchError } from './core/webfetch.js'; // B4 CONTRACT-FEATURES — vcw_web_fetch : récupération web défensive en lecture seule (CWE-918)
 import { withLockSync } from './core/lock.js'; // M9 — verrou cross-process partagé avec l'API web
 import { readDoc, writeDoc, addEntry, patchEntry, removeEntry, maxCharsForKind, validateEntryContent, RE_KIND, MEMORY_KINDS } from './core/memory.js'; // v9 §48.1 + P4.1/P4.2/P4.3 — mémoire/persona des profils (entrées « § », plafonds, verrou, anti-injection) ; P4.5 : validateEntryContent à l'enfilage
 import { addNote, getNote, updateNote, removeNote, searchNotes, NOTES_SEARCH_MAX } from './core/notes.js'; // notes de l'agent (state.db v6) : mémoire d'archive illimitée, outils vcw_notes_*
@@ -2346,6 +2347,45 @@ function nativeMemorySearch(args) {
   };
 }
 
+// B4 (CONTRACT-FEATURES) — vcw_web_fetch : récupération/analyse de page web en LECTURE SEULE.
+// Toute la logique défensive vit dans src/core/webfetch.js (https strict + port 443, allowlist
+// WEBFETCH_ALLOWLIST fail-closed, DNS contrôlé via safeLookup + re-controle isBlockedIp AVANT
+// connexion, épinglage anti-rebinding, max 3 redirections re-validées à chaque saut, timeout
+// global strict, corps plafonné, rate-limit par domaine, User-Agent fixe, aucun identifiant
+// envoyé). Ici : validation des arguments, mapping WebFetchError → isError, et log SOBRE
+// (domaine + statut + longueurs uniquement — jamais l’URL complète ni le contenu).
+async function nativeWebFetch(args) {
+  const rawUrl = String((args && args.url) || '').trim();
+  if (!rawUrl) return { isError: true, text: 'url requis (https uniquement)' };
+  let maxBytes;
+  let timeoutMs;
+  if (args && args.maxBytes !== undefined && args.maxBytes !== null && args.maxBytes !== '') {
+    maxBytes = Number(args.maxBytes);
+    if (!Number.isFinite(maxBytes)) return { isError: true, text: 'maxBytes invalide (nombre attendu, ex. 262144)' };
+  }
+  if (args && args.timeoutMs !== undefined && args.timeoutMs !== null && args.timeoutMs !== '') {
+    timeoutMs = Number(args.timeoutMs);
+    if (!Number.isFinite(timeoutMs)) return { isError: true, text: 'timeoutMs invalide (nombre attendu, ex. 15000)' };
+  }
+  try {
+    const r = await fetchWebText(rawUrl, { maxBytes, timeoutMs });
+    // log sobre : domaine + statut + longueurs. Jamais l’URL (query potentiellement secrète),
+    // jamais le contenu.
+    let host = '';
+    try { host = new URL(r.url).hostname; } catch { /* ignore */ }
+    log(`vcw_web_fetch host=${String(host).slice(0, 120)} status=${r.statusCode} bytes=${r.bytesRead} chars=${r.text.length} redirects=${r.redirects}${r.truncated ? ' tronque' : ''}`);
+    const head =
+      `[HTTP ${r.statusCode}] ${r.url}\n` +
+      `(type: ${r.contentType}${r.truncated ? `, corps tronqué à ${r.bytesRead} octets` : ''}${r.redirects ? `, ${r.redirects} redirection(s) suivie(s)` : ''})\n\n`;
+    return { text: head + r.text };
+  } catch (e) {
+    if (e instanceof WebFetchError) {
+      return { isError: true, text: `web_fetch refusé [${e.code}] : ${String(e.message).slice(0, 300)}` };
+    }
+    return { isError: true, text: `web_fetch erreur : ${String((e && e.message) || e).slice(0, 300)}` };
+  }
+}
+
 const NATIVE_TOOLS = [
   {
     name: 'vcw_sessions_search',
@@ -2705,6 +2745,20 @@ const NATIVE_TOOLS = [
       required: ['q'],
     },
     run: nativeMemorySearch,
+  },
+  {
+    name: 'vcw_web_fetch',
+    description: 'Récupère une page web en LECTURE SEULE et renvoie son texte (HTML converti en texte lisible) — remplace le besoin de navigation automatisée. Contraintes de sécurité appliquées côté serveur (non contournables) : URL https UNIQUEMENT, port 443, domaine devant figurer dans l’allowlist WEBFETCH_ALLOWLIST du serveur (domaine exact ou sous-domaine ; sans allowlist configurée, tout est refusé) ; anti-SSRF : résolution DNS contrôlée, adresses internes/privées/loopback refusées AVANT connexion ; max 3 redirections, re-validées à chaque saut ; timeout global strict ; corps plafonné (maxBytes, défaut 256 Ko, max 1 Mo) ; rate-limit par domaine (défaut 1 requête par seconde et par domaine) ; User-Agent fixe, aucun identifiant jamais envoyé, contenu jamais loggué. Types de contenu : HTML et texte uniquement (images, PDF, binaires refusés). En cas de refus, le message indique le code (scheme_refused, allowlist_refused, allowlist_empty, ssrf_blocked, rate_limited, timeout, http_error…).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'URL https à lire (port 443 ; le domaine doit être allowlisté côté serveur)' },
+        maxBytes: { type: 'integer', description: 'plafond du corps en octets (défaut 262144 = 256 Ko, borné 1024..1048576)' },
+        timeoutMs: { type: 'integer', description: 'timeout global en ms, redirections comprises (défaut 15000, borné 1000..60000)' },
+      },
+      required: ['url'],
+    },
+    run: nativeWebFetch,
   },
 ];
 
@@ -3128,7 +3182,7 @@ async function main() {
   // file sérialisée : pendant une délégation, les autres tools/call continuent de répondre
   // immédiatement. Chaque réponse reste UN seul write stdout d'une ligne JSON complète →
   // le canal NDJSON reste propre (les write sont sérialisés dans l'ordre d'appel).
-  const ASYNC_NATIVE_TOOLS = new Set(['vcw_delegate']);
+  const ASYNC_NATIVE_TOOLS = new Set(['vcw_delegate', 'vcw_web_fetch']); // vcw_web_fetch : I/O réseau bornée (≤ 60 s) — ne doit pas bloquer la file sérialisée
   const inflight = new Set(); // promesses des appels async en vol (aussi drainées à la fermeture)
   const isAsyncNativeCall = (line) => {
     let msg;
