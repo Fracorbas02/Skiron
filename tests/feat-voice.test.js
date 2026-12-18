@@ -40,6 +40,7 @@ import {
   synthesizeSpeech,
 } from '../src/core/voice.js';
 import { normalizeVoiceState } from '../src/features/gateway-voice.js';
+import { PAIRING_PLATFORMS } from '../src/core/pairing.js';
 
 /* ==================== Partie 1 — tests unitaires (pur, zéro I/O) ==================== */
 
@@ -167,7 +168,10 @@ test('B1 unit — normalizeVoiceState : défauts désactivés, booléens uniquem
   const def = normalizeVoiceState(null);
   assert.deepEqual(def.telegram, { stt: false, tts: false });
   assert.deepEqual(def.whatsapp, { stt: false, tts: false });
-  assert.deepEqual(Object.keys(def).sort(), ['discord', 'slack', 'telegram', 'whatsapp']);
+  // Robuste aux plateformes ajoutées (B2 a ajouté signal/matrix à PAIRING_PLATFORMS après B1) :
+  // toutes les plateformes connues ont les défauts désactivés (RGPD), sans liste en dur.
+  assert.deepEqual(Object.keys(def).sort(), [...PAIRING_PLATFORMS].sort());
+  for (const p of PAIRING_PLATFORMS) assert.deepEqual(def[p], { stt: false, tts: false });
   const s = normalizeVoiceState({ telegram: { stt: true, tts: 'oui' }, whatsapp: { stt: 1 }, evil: { stt: true } });
   assert.deepEqual(s.telegram, { stt: true, tts: false }); // 'oui' → false (booléen strict)
   assert.deepEqual(s.whatsapp, { stt: false, tts: false }); // 1 → false
