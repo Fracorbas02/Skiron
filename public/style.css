@@ -1452,6 +1452,28 @@ table.audit tbody tr:hover { background: var(--hover); }
 #ana-days-table { margin-bottom: 22px; }
 #ana-days-table td:nth-child(n+4) { font-variant-numeric: tabular-nums; }
 
+/* ---------- U3 (CONTRACT-USAGE.md) — dashboard usage + jauge de contexte live ---------- */
+/* jauge de contexte dans l'en-tête du chat (role="status", masquée via [hidden] global) */
+.ctx-gauge {
+  display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+  margin-top: 4px; font-size: 11.5px; color: var(--fg-dim);
+  font-variant-numeric: tabular-nums;
+}
+.ctx-gauge-item { white-space: nowrap; }
+.ctx-gauge-sep { color: var(--line-strong); }
+/* dashboard usage (vue Analytics) : conteneurs de ventilation + barres CSS vanilla */
+.usage-group { margin-bottom: 22px; overflow-x: auto; }
+table.usage-table td:nth-child(n+2) { font-variant-numeric: tabular-nums; }
+.usage-bar {
+  min-width: 110px; width: 100%; max-width: 220px; height: 8px;
+  border-radius: 4px; background: var(--inset); border: 1px solid var(--line);
+  overflow: hidden;
+}
+.usage-bar-fill {
+  height: 100%; border-radius: 4px;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
+}
+
 /* historique des exécutions cron (vue Tâches) */
 .task-execs { margin-top: 10px; }
 .task-execs table.audit td { white-space: normal; }

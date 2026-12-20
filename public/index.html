@@ -165,6 +165,14 @@
             <div class="chat-title-block">
               <h2 id="session-title">Aucune conversation sélectionnée</h2>
               <div id="chat-badges" class="chat-meta"></div>
+              <!-- U3 (CONTRACT-USAGE.md) — jauge de contexte live (SSE 'usage', bloc U1) :
+                   nombres uniquement (jamais de contenu), role="status", libellés FR, masquée
+                   hors run actif (attribut hidden piloté par app.js). -->
+              <div id="ctx-gauge" class="ctx-gauge" role="status" aria-live="polite" hidden>
+                <span id="ctx-gauge-context" class="ctx-gauge-item"></span>
+                <span class="ctx-gauge-sep" aria-hidden="true">·</span>
+                <span id="ctx-gauge-run" class="ctx-gauge-item"></span>
+              </div>
             </div>
             <!-- P0-6 : sélecteur de modèle de la conversation courante (masqué si aucune
                  session, en mode équipe, ou pour un agent managé Mistral — modèle fixé) -->
@@ -633,6 +641,21 @@
           </tr></thead>
           <tbody id="ana-days-body"></tbody>
         </table>
+        <!-- U3 (CONTRACT-USAGE.md) — dashboard usage : agrégats de la table usage_runs via les
+             routes U2 (GET /api/analytics/usage?days=&group=profile|agent|model). Coût USD
+             arrondi à l'affichage uniquement (4 décimales max) ; clé NULL affichée « inconnus ».
+             Nombres et ids uniquement — aucun contenu de message exposé. -->
+        <h3>Utilisation par run (usage persisté)</h3>
+        <p class="dim small">Agrégats issus des runs persistés (table <code>usage_runs</code>) sur la même fenêtre que ci-dessus : tokens par bucket, Runs, Sessions et coût USD (arrondi à l’affichage, 4 décimales max — jamais au stockage). Une clé de ventilation vide est affichée « inconnus ».</p>
+        <div id="ana-usage-totals" class="stat-grid"></div>
+        <h4>Par profil</h4>
+        <div id="ana-usage-profile" class="usage-group"></div>
+        <h4>Par agent TOML</h4>
+        <div id="ana-usage-agent" class="usage-group"></div>
+        <h4>Par modèle</h4>
+        <div id="ana-usage-model" class="usage-group"></div>
+        <h4>Historique par jour</h4>
+        <div id="ana-usage-days" class="usage-group"></div>
         <h3>Dernières entrées du journal</h3>
         <p class="dim small">Via <code>GET /api/logs?file=audit.log</code> — page complète : <a href="#/audit">journal d’audit</a>.</p>
         <div id="ana-logs"></div>
