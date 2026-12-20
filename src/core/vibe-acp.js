@@ -23,6 +23,10 @@ import { parseToml } from '../features/mcp.js'; // parseur TOML du kit (même im
 import { resolveSessionRunOptions, resolveRunBudget, APPROVAL_POLICIES } from './runopts.js'; // addendum v9 §48.5 (B5) — options de run façon Hermes (module pur) ; APPROVAL_POLICIES = whitelist des policies connues (F2b) ; P5.5 — resolveRunBudget (budget effectif du run)
 import { readDoc, maxCharsForKind } from './memory.js'; // P4.4 — lecture seule de MEMORY.md/USER.md d'un profil (aucun cycle : memory.js n'importe que paths.js)
 import { readProfileSoul } from '../features/profiles.js'; // §48.5 — SOUL du profil de l'agent (lecture seule ; aucun cycle : profiles.js n'importe que mcp.js → core/config.js)
+import { // U1 (CONTRACT-USAGE.md) — capture usage par run + contexte live ; module quasi-pur,
+  usageDbOf, ensureUsageTable, upsertUsageRun, normalizeAcpUsageUpdate, normalizeAcpPromptUsage,
+  diffSnapshots, buildUsagePayload,
+} from './usage.js'; // (aucun cycle : usage.js n'importe que analytics.js + paths.js)
 
 const STDERR_MAX = 64 * 1024;
 const KILL_GRACE_MS = 5000;
@@ -406,6 +410,37 @@ export function runContextEnv(session, config, opts = {}) {
 export function createAcpBridge({ config, store, logger, sse, audit, emit, approvals }) {
   const runs = new Map(); // runId -> run
 
+  // U1 — handle db pour la persistance usage (store.db = handle openStateDb ; null en mode
+  // JSON pur → persistance usage skippée). Jamais de throw ici.
+  const usageDb = usageDbOf(store);
+  // U1 — écriture usage BEST-EFFORT : une erreur d'écriture usage ne doit JAMAIS faire échouer
+  // un run → warn sans contenu (message d'erreur tronqué, jamais de contenu de message) + le
+  // run continue.
+  function usageSafe(what, fn) {
+    if (!usageDb) return;
+    try {
+      fn(usageDb);
+    } catch (e) {
+      logger.warn('usage ' + what + ' échoué (best-effort, run inchangé):', String((e && e.message) || e).slice(0, 200));
+    }
+  }
+  // U1 — ligne usage_runs complète depuis l'état usage du run (métadonnées FIGÉES au démarrage :
+  // profile/agent/model lus sur la session au start, source = VCW_RUN_SOURCE).
+  function usageRowFor(run, extra = {}) {
+    const st = (run && run.usage) || {};
+    return {
+      runId: run.runId,
+      sessionId: st.sessionId || run.sessionId,
+      profile: st.profile ?? null,
+      agent: st.agent ?? null,
+      model: st.model ?? null,
+      source: st.source || 'web',
+      startedAt: st.startedAt || null,
+      status: 'running',
+      ...extra,
+    };
+  }
+
   /* ---------- P2.6 — persistance différée (debounce) du streaming ----------
    * pushEntry met à jour la session EN MÉMOIRE + broadcast SSE immédiatement, mais
    * l'écriture en base est DIFFÉRÉE : les entrées sont empilées dans un pending par
@@ -654,6 +689,39 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit, appro
       const { entries, ...meta } = session;
       store.saveSession(meta);
     }
+    // U1 — finalise la ligne usage_runs du run (best-effort) + dernier event SSE 'usage'
+    // AVANT le broadcast 'status' : tokens EXACTS du run depuis la réponse session/prompt
+    // (Usage par tour = par run, un prompt par run) si le binaire la fournit, sinon dernier
+    // delta calculé sur les usage_update ; coût = delta du cumul session ; contexte = dernier
+    // état courant lu tel quel.
+    if (run.usage) {
+      usageSafe('finish', (db) => {
+        ensureUsageTable(db);
+        const promptTokens = promptRes ? normalizeAcpPromptUsage(promptRes.usage) : null;
+        const tokens = promptTokens || (run.usage.delta && run.usage.delta.tokens) || null;
+        const costUsd = run.usage.delta ? run.usage.delta.costUsd : null;
+        const ctx = run.usage.context || { used: null, size: null };
+        upsertUsageRun(db, usageRowFor(run, {
+          status: state,
+          finishedAt: new Date().toISOString(),
+          tokensInput: tokens ? tokens.input : null,
+          tokensOutput: tokens ? tokens.output : null,
+          tokensCacheRead: tokens ? tokens.cacheRead : null,
+          tokensCacheWrite: tokens ? tokens.cacheWrite : null,
+          tokensReasoning: tokens ? tokens.reasoning : null,
+          costUsd,
+          contextUsed: ctx.used,
+          contextSize: ctx.size,
+        }));
+        const payload = buildUsagePayload({
+          sessionId: String(run.sessionId),
+          runId,
+          context: ctx,
+          run: { tokens: tokens || {}, costUsd },
+        });
+        if (payload) sse.broadcast(run.sessionId, 'usage', payload);
+      });
+    }
     sse.broadcast(run.sessionId, 'status', {
       runId,
       state,
@@ -711,6 +779,7 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit, appro
       budget: runOpts.budget, // P5.5 — budget effectif (job > source > global), surveillé via usage_update
       budgetExceeded: null, // P5.5 — { kind:'max-price'|'max-tokens', limit, value } si dépassé
       permSeq: 0, // F2b — compteur d'entrées permission_denied par run (ids uniques)
+      usage: null, // U1 — état de capture usage du run (posé juste après saveSessionMeta ci-dessous)
     };
     runs.set(runId, run);
     session.activeRunId = runId;
@@ -720,6 +789,24 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit, appro
     // (DELETE FROM entries + réinsert) au démarrage de chaque run. Les entries passent par
     // upsertEntry (pushEntry/flush), jamais par un resync.
     saveSessionMeta(store, session);
+
+    // U1 — capture usage : état du run + ligne usage_runs au DÉMARRAGE (best-effort).
+    // Métadonnées figées depuis la session au démarrage : profile/agent/model tels quels,
+    // source = VCW_RUN_SOURCE (runContextEnv — même valeur que celle passée à runOptsFor).
+    run.usage = {
+      base: null, last: null, delta: null, // cumul au démarrage / dernier snapshot / dernier delta
+      context: { used: null, size: null }, // contexte courant (lu tel quel, jamais deltayé)
+      sessionId: String(session.id),
+      profile: typeof session.profile === 'string' && session.profile ? session.profile : null,
+      agent: typeof session.agent === 'string' && session.agent ? session.agent : null,
+      model: typeof session.model === 'string' && session.model ? session.model : null,
+      source: runContextEnv(session, config, opts).VCW_RUN_SOURCE || 'web',
+      startedAt: new Date().toISOString(),
+    };
+    usageSafe('start', (db) => {
+      ensureUsageTable(db);
+      upsertUsageRun(db, usageRowFor(run));
+    });
 
     // entrée user persistée + diffusée (le prompt ACP n'émet pas de user_message_chunk)
     // v9 vision — images jointes annotées (métadonnées seulement, jamais le base64)
@@ -905,6 +992,44 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit, appro
       if (typeof killer.unref === 'function') killer.unref();
     }
 
+    // U1 — capture usage LIVE sur usage_update (appelée APRÈS checkBudgetUsage, qui reste
+    // inchangé) : normalise le CUMUL session, mémorise le cumul au démarrage du run (1er
+    // usage_update non replayé = base), calcule le DELTA du run (tokens/coût), persiste la
+    // ligne usage_runs (best-effort) et broadcaste l'event SSE 'usage' (payload imposé :
+    // nombres et ids uniquement, jamais de contenu). Le contexte used/size est lu TEL QUEL
+    // (état courant de la fenêtre, pas un delta).
+    function handleUsageUpdate(u) {
+      usageSafe('update', (db) => {
+        const st = run.usage;
+        if (!st) return;
+        const snap = normalizeAcpUsageUpdate(u);
+        if (!snap) return;
+        ensureUsageTable(db);
+        if (!st.base) st.base = snap; // cumul au DÉMARRAGE du run
+        st.last = snap;
+        st.context = { used: snap.contextUsed, size: snap.contextSize };
+        const delta = diffSnapshots(st.base, snap);
+        st.delta = delta;
+        upsertUsageRun(db, usageRowFor(run, {
+          tokensInput: delta.tokens.input,
+          tokensOutput: delta.tokens.output,
+          tokensCacheRead: delta.tokens.cacheRead,
+          tokensCacheWrite: delta.tokens.cacheWrite,
+          tokensReasoning: delta.tokens.reasoning,
+          costUsd: delta.costUsd,
+          contextUsed: snap.contextUsed,
+          contextSize: snap.contextSize,
+        }));
+        const payload = buildUsagePayload({
+          sessionId: String(session.id),
+          runId,
+          context: st.context,
+          run: { tokens: delta.tokens, costUsd: delta.costUsd },
+        });
+        if (payload) sse.broadcast(session.id, 'usage', payload);
+      });
+    }
+
     // Conversion des notifications session/update → entrées journal (texte cumulé par id)
     function handleUpdate(params) {
       if (replaying || !params || !params.update) return;
@@ -972,6 +1097,7 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit, appro
           break;
         case 'usage_update':
           checkBudgetUsage(u); // P5.5 — dépassement du budget → arrêt du run ('stopped')
+          handleUsageUpdate(u); // U1 — capture usage live (best-effort ; ne modifie pas P5.5)
           break;
         case 'current_mode_update':
         case 'config_option_update':
