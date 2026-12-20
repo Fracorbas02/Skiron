@@ -210,6 +210,8 @@ const state = {
   memKind: 'memory', // onglet actif : memory|user|soul
   memDocs: null,     // { memory, user, soul } du profil courant (GET …/memory)
   analytics: null,  // GET /api/analytics/summary → { days, totals } (v9 §48.6)
+  usageDashboard: null, // U3 — GET /api/analytics/usage?days=&group= (×3 ventilations) → { days, groups, totals }
+  usageGauge: null, // U3 — jauge de contexte live du chat : { visible, live, runId, contextUsed, contextSize, tokensTotal, costUsd } | null
   settingsV9: null,  // cache local de settings.v9 (GET /api/settings ne l’expose pas encore côté serveur)
 };
 let selectToken = 0;
@@ -268,6 +270,7 @@ function banner(text, isError) {
 function showLogin(msg) {
   closeStream();
   closeTeamStream();
+  hideCtxGauge(); // U3 — jauge de contexte réinitialisée à la déconnexion / session expirée
   byId('app').hidden = true;
   byId('login-view').hidden = false;
   const err = byId('login-error');
@@ -1424,6 +1427,7 @@ async function selectSession(id) {
   state.chatSticky = true;
   scrollChat(true);
   setBusy(!!s.activeRunId);
+  initCtxGauge(s); // U3 — état initial de la jauge de contexte (GET usage/runs?limit=1 si run actif)
   renderSessionList();
   state.subs = [];
   state.subEntries = new Map();
@@ -1448,6 +1452,7 @@ async function refreshSessionQuiet() {
     renderChatBadges();
     for (const entry of s.entries || []) renderEntry(entry);
     setBusy(!!s.activeRunId);
+    initCtxGauge(s); // U3 — resync de la jauge (reconnexion SSE / fin de run)
   } catch (e) {
     // status 0 = fetch levé (serveur injoignable) : resync impossible, le run en cours a pu
     // être interrompu → on libère le composer + bannière (§16.2.2). Si le serveur répond
@@ -1490,9 +1495,10 @@ function openStream(id) {
     let st = null;
     try { st = JSON.parse(ev.data); } catch { return; }
     if (!st || !st.state) return;
-    if (st.state === 'running') { setBusy(true); return; }
+    if (st.state === 'running') { setBusy(true); showCtxGaugeRun(st.runId); return; } // U3 — jauge visible pendant le run
     if (st.state === 'done' || st.state === 'error' || st.state === 'stopped') {
       setBusy(false);
+      hideCtxGauge(); // U3 — jauge masquée hors run actif
       if (st.state === 'error') {
         banner('Run terminé en erreur' + (st.exitCode != null ? ' (code ' + st.exitCode + ')' : '') + '.', true);
       } else if (st.state === 'stopped') {
@@ -1514,6 +1520,16 @@ function openStream(id) {
       banner('Connexion au flux perdue, reconnexion…', false);
       refreshSessionQuiet();
     }
+  });
+
+  // U3 (CONTRACT-USAGE.md) — jauge de contexte live : événement 'usage' (bloc U1) écouté sur le
+  // MÊME canal SSE que 'entry'/'status'. Constaté dans src/core/vibe-acp.js : émis à CHAQUE
+  // notification ACP usage_update pendant le run (handleUsageUpdate) ET une dernière fois dans
+  // finish() AVANT le broadcast 'status' terminal → la jauge se met à jour à chaque événement.
+  es.addEventListener('usage', (ev) => {
+    let d = null;
+    try { d = JSON.parse(ev.data); } catch { return; }
+    onUsageEvent(d);
   });
 
   // subagents (sessions filles) : liste + entrées live, lecture seule
@@ -7200,6 +7216,9 @@ async function loadAnalytics() {
   const data = await api('/api/analytics/summary?days=' + days);
   state.analytics = data || null;
   renderAnalytics();
+  // U3 — dashboard usage (routes U2, table usage_runs) sur la même fenêtre : 3 ventilations
+  // chargées en parallèle ; erreur isolée (le summary ci-dessus reste affiché).
+  loadUsageDashboard(days).catch((e) => { if (e.status !== 401) banner('Usage : ' + e.message, true); });
   try {
     const logs = await api('/api/logs?file=audit.log&limit=20');
     renderAudit((logs && logs.entries) || [], 'ana-logs');
@@ -7268,6 +7287,309 @@ function renderAnalytics() {
     tr.appendChild(el('td', null, fmtTokens(tot)));
     tb.appendChild(tr);
   }
+}
+
+/* ---------- U3 (CONTRACT-USAGE.md) — dashboard usage + jauge de contexte live ----------
+ * Consomme les interfaces U1/U2 en LECTURE SEULE (aucun fichier backend modifié) :
+ *   GET /api/analytics/usage?days=<d>&group=profile|agent|model
+ *     → { days:[{date,runs,tokens:{input,output,cacheRead,cacheWrite,reasoning,total},costUsd}],
+ *         groups:[{key,runs,sessions,tokens:{…},costUsd}], totals:{runs,sessions,tokens:{…},costUsd} }
+ *     (clé NULL côté API → « inconnus », affichée telle quelle ; groups triés par clé)
+ *   GET /api/analytics/usage/runs?session=<id>&limit=1 → { session, runs:[{ run_id, …,
+ *     tokens:{…}, costUsd, context:{used,size} }] } (état initial de la jauge)
+ *   SSE 'usage' (canal session existant) → { sessionId, runId, context:{used,size},
+ *     run:{tokens:{…},costUsd}, ts } — null = inconnu.
+ * Règles (§1 CONTRACT-USAGE.md) : nombres et ids UNIQUEMENT dans le DOM (jamais de contenu de
+ * message/prompt/secret) ; coût USD arrondi à L'AFFICHAGE uniquement (4 décimales max, fmtUsd —
+ * jamais au stockage) ; createElement/textContent partout (aucune injection HTML ajoutée) ;
+ * libellés FR ; barres CSS vanilla (largeur posée en CSSOM via style.width, compatible CSP
+ * style-src 'self'). */
+
+// nombre fini tel quel, sinon null (null = inconnu — jamais de NaN/Infinity ni de 0 par défaut
+// dans le DOM : Number(null) === 0, d'où le typeof strict). Sémantique alignée sur usageNum (U2).
+function numOrNull(v) {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+// entier avec séparateur de milliers (espace, style FR) — déterministe (pas de toLocaleString)
+function fmtInt(v) {
+  const n = Math.round(Number(v) || 0);
+  return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+}
+
+// Coût USD : arrondi à l'AFFICHAGE uniquement, 4 décimales max (ex. 0.30000000000000004 → « 0.3 »).
+function fmtUsd(v) {
+  const n = numOrNull(v);
+  if (n === null) return '—';
+  const r = Math.round(n * 10000) / 10000;
+  if (r === 0) return '0';
+  return r.toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
+}
+
+// libellé « X $ » pour les cartes de stats ('—' si inconnu)
+function usdLabel(v) {
+  const n = numOrNull(v);
+  return n === null ? '—' : fmtUsd(n) + ' $';
+}
+
+// largeur de barre CSS (0..100, 1 décimale) relative au max de la série — pure, testable
+function usageBarPct(value, max) {
+  const v = numOrNull(value);
+  const m = numOrNull(max);
+  if (v === null || m === null || m <= 0 || v <= 0) return 0;
+  return Math.min(100, Math.round((v / m) * 1000) / 10);
+}
+
+/* Jauge de contexte — formatage PUR (aucun DOM) : extrait tel quel par tests/feat-usage-ui.test.js
+ * (vm) pour tests unitaires + intégration SSE. Entrée : { contextUsed, contextSize, tokensTotal,
+ * costUsd } (number|null). Sortie : libellés FR, nombres uniquement.
+ * Si contextSize est null/inconnu (ou <= 0) → tokens affichés SANS pourcentage (pas de division
+ * par zéro). */
+function formatCtxGauge(g) {
+  const used = numOrNull(g && g.contextUsed);
+  const size = numOrNull(g && g.contextSize);
+  const total = numOrNull(g && g.tokensTotal);
+  const cost = numOrNull(g && g.costUsd);
+  let context;
+  if (used === null) {
+    context = 'Contexte : —';
+  } else if (size === null || size <= 0) {
+    context = 'Contexte : ' + fmtInt(used) + ' tokens';
+  } else {
+    const pct = Math.round((used / size) * 1000) / 10;
+    context = 'Contexte : ' + fmtInt(used) + ' / ' + fmtInt(size) + ' tokens (' + pct + ' %)';
+  }
+  const run = 'Run : ' + (total === null ? '—' : fmtInt(total) + ' tokens') +
+    ' · coût ' + (cost === null ? '—' : fmtUsd(cost) + ' $');
+  return { context: context, run: run };
+}
+
+function renderCtxGauge() {
+  const box = byId('ctx-gauge');
+  if (!box) return;
+  const g = state.usageGauge;
+  if (!g || !g.visible) { box.hidden = true; return; }
+  const f = formatCtxGauge(g);
+  byId('ctx-gauge-context').textContent = f.context;
+  byId('ctx-gauge-run').textContent = f.run;
+  box.hidden = false;
+}
+
+function hideCtxGauge() {
+  state.usageGauge = null;
+  renderCtxGauge();
+}
+
+// Normalisation PURE d'un payload SSE 'usage' → état de jauge (aucun DOM) : extraite telle quelle
+// par tests/feat-usage-ui.test.js (vm) pour tester le vrai code UI sur les events réellement reçus.
+function usageEventToGauge(d) {
+  if (!d || typeof d !== 'object') return null;
+  const ctx = d.context && typeof d.context === 'object' ? d.context : {};
+  const run = d.run && typeof d.run === 'object' ? d.run : {};
+  const tk = run.tokens && typeof run.tokens === 'object' ? run.tokens : {};
+  return {
+    visible: true,
+    live: true, // du live SSE : plus récent que tout état persisté relu par initCtxGauge
+    runId: typeof d.runId === 'string' ? d.runId : null,
+    contextUsed: numOrNull(ctx.used),
+    contextSize: numOrNull(ctx.size),
+    tokensTotal: numOrNull(tk.total),
+    costUsd: numOrNull(run.costUsd),
+  };
+}
+
+// SSE 'usage' reçu sur le canal de la session courante → jauge mise à jour À CHAQUE événement
+// (émis à chaque usage_update pendant le run, puis une dernière fois en fin de run — vibe-acp.js).
+function onUsageEvent(d) {
+  if (!d || typeof d !== 'object') return;
+  if (d.sessionId !== state.currentSessionId) return; // canal session : ignorer les autres sessions
+  const g = usageEventToGauge(d);
+  if (!g) return;
+  state.usageGauge = g;
+  renderCtxGauge();
+}
+
+// Un run démarre (SSE 'status' running) → jauge visible, en attente du 1er événement 'usage'.
+function showCtxGaugeRun(runId) {
+  const rid = typeof runId === 'string' ? runId : null;
+  if (state.usageGauge && state.usageGauge.visible && state.usageGauge.runId === rid) return;
+  state.usageGauge = {
+    visible: true, live: false, runId: rid,
+    contextUsed: null, contextSize: null, tokensTotal: null, costUsd: null,
+  };
+  renderCtxGauge();
+}
+
+// Recopie une ligne run (forme U2 de GET …/usage/runs) dans l'état de la jauge.
+function applyUsageRowToGauge(g, r) {
+  if (!g || !r || typeof r !== 'object') return;
+  const ctx = r.context && typeof r.context === 'object' ? r.context : {};
+  const tk = r.tokens && typeof r.tokens === 'object' ? r.tokens : {};
+  g.contextUsed = numOrNull(ctx.used);
+  g.contextSize = numOrNull(ctx.size);
+  g.tokensTotal = numOrNull(tk.total);
+  g.costUsd = numOrNull(r.costUsd);
+}
+
+// État initial de la jauge à l'ouverture / resync d'une session : MASQUÉE hors run actif ; si un
+// run est actif, dernier état persisté via GET /api/analytics/usage/runs?session=<id>&limit=1.
+// Anti-course : la ligne relue ne s'applique que si aucun événement 'usage' live n'est arrivé
+// entre-temps (g.live) et si elle concerne bien le run actif.
+function initCtxGauge(s) {
+  if (!s || !s.activeRunId || state.currentSessionId !== s.id) { hideCtxGauge(); return; }
+  // visible ; showCtxGaugeRun réinitialise l'état si le run a changé (no-op si même runId) —
+  // évite d'afficher les données de la session précédente en changeant de conversation.
+  showCtxGaugeRun(s.activeRunId);
+  const gid = s.id;
+  const grunId = state.usageGauge ? state.usageGauge.runId : null;
+  api('/api/analytics/usage/runs?session=' + encodeURIComponent(gid) + '&limit=1').then((data) => {
+    const g = state.usageGauge;
+    if (state.currentSessionId !== gid || !g || !g.visible || g.live) return;
+    const r = data && Array.isArray(data.runs) ? data.runs[0] : null;
+    if (!r) return;
+    if (grunId && r.run_id && r.run_id !== grunId) return; // la ligne lue n'est pas le run actif
+    applyUsageRowToGauge(g, r);
+    renderCtxGauge();
+  }).catch(() => { /* 401 géré par api() ; 404/réseau : le live SSE prendra le relais */ });
+}
+
+/* ----- dashboard usage (vue #/analytics) ----- */
+
+// Charge les 3 ventilations U2 en parallèle sur la fenêtre `days` et rend le dashboard.
+async function loadUsageDashboard(days) {
+  const d = Number(days) || 7;
+  const results = await Promise.all([
+    api('/api/analytics/usage?days=' + d + '&group=profile'),
+    api('/api/analytics/usage?days=' + d + '&group=agent'),
+    api('/api/analytics/usage?days=' + d + '&group=model'),
+  ]);
+  state.usageDashboard = {
+    days: d,
+    profile: results[0] || null,
+    agent: results[1] || null,
+    model: results[2] || null,
+  };
+  renderUsageDashboard();
+}
+
+function renderUsageDashboard() {
+  const totalsBox = byId('ana-usage-totals');
+  const profileBox = byId('ana-usage-profile');
+  const agentBox = byId('ana-usage-agent');
+  const modelBox = byId('ana-usage-model');
+  const daysBox = byId('ana-usage-days');
+  if (!totalsBox || !profileBox || !agentBox || !modelBox || !daysBox) return;
+  totalsBox.replaceChildren();
+  profileBox.replaceChildren();
+  agentBox.replaceChildren();
+  modelBox.replaceChildren();
+  daysBox.replaceChildren();
+  const ud = state.usageDashboard;
+  if (!ud) return;
+  // les totaux et la série par jour sont identiques quelle que soit la ventilation (même fenêtre)
+  const src = ud.profile || ud.agent || ud.model || {};
+  renderUsageTotals(totalsBox, src.totals || {});
+  renderUsageGroups(profileBox, (ud.profile && ud.profile.groups) || [], 'Profil');
+  renderUsageGroups(agentBox, (ud.agent && ud.agent.groups) || [], 'Agent TOML');
+  renderUsageGroups(modelBox, (ud.model && ud.model.groups) || [], 'Modèle');
+  renderUsageDays(daysBox, src.days || []);
+}
+
+function renderUsageTotals(box, totals) {
+  const tk = totals.tokens || {};
+  const stats = [
+    ['Runs', String(totals.runs || 0)],
+    ['Sessions', String(totals.sessions || 0)],
+    ['Tokens total', fmtTokens(tk.total)],
+    ['Entrée', fmtTokens(tk.input)],
+    ['Sortie', fmtTokens(tk.output)],
+    ['Cache read', fmtTokens(tk.cacheRead)],
+    ['Cache write', fmtTokens(tk.cacheWrite)],
+    ['Raisonnement', fmtTokens(tk.reasoning)],
+    ['Coût USD', usdLabel(totals.costUsd)],
+  ];
+  for (const pair of stats) {
+    const c = el('div', 'stat');
+    c.appendChild(el('div', 'stat-k', pair[0]));
+    c.appendChild(el('div', 'stat-v', pair[1]));
+    box.appendChild(c);
+  }
+}
+
+// Barre CSS vanilla : conteneur + remplissage dont la largeur est posée en CSSOM (style.width) —
+// compatible CSP style-src 'self' (aucun attribut style dans le HTML, aucune injection HTML).
+function usageBar(pct) {
+  const bar = el('div', 'usage-bar');
+  bar.title = String(pct) + ' %';
+  const fill = el('div', 'usage-bar-fill');
+  fill.style.width = String(pct) + '%';
+  bar.appendChild(fill);
+  return bar;
+}
+
+// Table de ventilation (profil / agent TOML / modèle) + barres relatives au plus gros groupe.
+// La clé est affichée TELLE QUELLE (« inconnus » pour une clé NULL côté API).
+function renderUsageGroups(box, groups, labelKey) {
+  if (!Array.isArray(groups) || !groups.length) {
+    box.appendChild(el('p', 'empty', 'Aucune donnée sur la fenêtre.'));
+    return;
+  }
+  const maxTotal = groups.reduce((m, g) => Math.max(m, numOrNull(g && g.tokens && g.tokens.total) || 0), 0);
+  const table = el('table', 'audit usage-table');
+  const thead = el('thead');
+  const hr = el('tr');
+  for (const h of [labelKey, 'Runs', 'Sessions', 'Tokens', 'Coût USD', 'Répartition']) hr.appendChild(el('th', null, h));
+  thead.appendChild(hr);
+  table.appendChild(thead);
+  const tb = el('tbody');
+  for (const g of groups) {
+    const tk = (g && g.tokens) || {};
+    const total = numOrNull(tk.total);
+    const tr = el('tr');
+    tr.appendChild(el('td', null, String((g && g.key) || 'inconnus')));
+    tr.appendChild(el('td', null, String((g && g.runs) || 0)));
+    tr.appendChild(el('td', null, String((g && g.sessions) || 0)));
+    tr.appendChild(el('td', null, total === null ? '—' : fmtTokens(total)));
+    tr.appendChild(el('td', null, fmtUsd(g && g.costUsd)));
+    const tdBar = el('td');
+    tdBar.appendChild(usageBar(usageBarPct(total, maxTotal)));
+    tr.appendChild(tdBar);
+    tb.appendChild(tr);
+  }
+  table.appendChild(tb);
+  box.appendChild(table);
+}
+
+// Historique = série par jour (forme U2 : tous les jours de la fenêtre, zéros inclus) + barres
+// relatives au jour le plus chargé.
+function renderUsageDays(box, days) {
+  if (!Array.isArray(days) || !days.length) {
+    box.appendChild(el('p', 'empty', 'Aucune donnée sur la fenêtre.'));
+    return;
+  }
+  const maxTotal = days.reduce((m, d) => Math.max(m, numOrNull(d && d.tokens && d.tokens.total) || 0), 0);
+  const table = el('table', 'audit usage-table');
+  const thead = el('thead');
+  const hr = el('tr');
+  for (const h of ['Date', 'Runs', 'Tokens', 'Coût USD', 'Répartition']) hr.appendChild(el('th', null, h));
+  thead.appendChild(hr);
+  table.appendChild(thead);
+  const tb = el('tbody');
+  for (const d of days) {
+    const tk = (d && d.tokens) || {};
+    const total = numOrNull(tk.total);
+    const tr = el('tr');
+    tr.appendChild(el('td', null, String((d && d.date) || '')));
+    tr.appendChild(el('td', null, String((d && d.runs) || 0)));
+    tr.appendChild(el('td', null, total === null ? '—' : fmtTokens(total)));
+    tr.appendChild(el('td', null, fmtUsd(d && d.costUsd)));
+    const tdBar = el('td');
+    tdBar.appendChild(usageBar(usageBarPct(total, maxTotal)));
+    tr.appendChild(tdBar);
+    tb.appendChild(tr);
+  }
+  table.appendChild(tb);
+  box.appendChild(table);
 }
 
 /* ---------- v9 §48.3 — historique des exécutions cron (dans la vue Tâches) ----------
