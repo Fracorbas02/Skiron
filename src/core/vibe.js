@@ -20,6 +20,9 @@ import { createAcpBridge, applySkillsPrefix, runContextEnv } from './vibe-acp.js
 import { resolveSessionRunOptions, resolveRunBudget } from './runopts.js'; // addendum v9 §48.5 (B5) — options de run façon Hermes (module pur) ; P5.5 — resolveRunBudget (budget effectif du run)
 import { readDoc, maxCharsForKind } from './memory.js'; // P4.4 — lecture seule de MEMORY.md/USER.md d'un profil (aucun cycle : memory.js n'importe que paths.js)
 import { readProfileSoul } from '../features/profiles.js'; // §48.5 — SOUL du profil de l'agent (lecture seule ; aucun cycle : profiles.js n'importe que mcp.js → core/config.js)
+import { // U1 (CONTRACT-USAGE.md) — capture usage par run + contexte live (chemin headless) ;
+  usageDbOf, ensureUsageTable, upsertUsageRun, normalizeHeadlessExport, buildUsagePayload, entryTokens,
+} from './usage.js'; // module quasi-pur (aucun cycle : usage.js n'importe que analytics.js + paths.js)
 
 const STDERR_MAX = 64 * 1024;
 const KILL_GRACE_MS = 5000;
@@ -46,6 +49,35 @@ function lockDownRunDir(runDir, depth = 0) {
 function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
   const runs = new Map(); // runId -> { child, sessionId, stopRequested, timedOut, ip, runOpts }
   let versionCache = null;
+
+  // U1 — handle db pour la persistance usage (store.db = handle openStateDb ; null en mode
+  // JSON pur → persistance usage skippée). Jamais de throw ici.
+  const usageDb = usageDbOf(store);
+  // U1 — écriture usage BEST-EFFORT : une erreur d'écriture usage ne doit JAMAIS faire échouer
+  // un run → warn sans contenu + le run continue.
+  function usageSafe(what, fn) {
+    if (!usageDb) return;
+    try {
+      fn(usageDb);
+    } catch (e) {
+      logger.warn('usage ' + what + ' échoué (best-effort, run inchangé):', String((e && e.message) || e).slice(0, 200));
+    }
+  }
+  // U1 — ligne usage_runs complète depuis l'état usage du run (métadonnées FIGÉES au démarrage).
+  function usageRowFor(run, extra = {}) {
+    const st = (run && run.usage) || {};
+    return {
+      runId: run.runId,
+      sessionId: st.sessionId || run.sessionId,
+      profile: st.profile ?? null,
+      agent: st.agent ?? null,
+      model: st.model ?? null,
+      source: st.source || 'web',
+      startedAt: st.startedAt || null,
+      status: 'running',
+      ...extra,
+    };
+  }
 
   // addendum v9 §48.5 (B5) — options de run « façon Hermes » résolues pour chaque run.
   // readSoul lit le SOUL.md du profil de l'agent (readProfileSoul, lecture seule) ;
@@ -340,7 +372,7 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
     const runDir = path.join(config.runsDir, runId);
     fs.mkdirSync(runDir, { recursive: true, mode: 0o700 }); // M5 — répertoire run en 0700
     try { fs.chmodSync(runDir, 0o700); } catch { /* umask permissif */ }
-    const run = { child: null, sessionId: session.id, runId, stopRequested: false, timedOut: false, ndjsonOverflow: false, ip: opts.ip || '-', runOpts };
+    const run = { child: null, sessionId: session.id, runId, stopRequested: false, timedOut: false, ndjsonOverflow: false, ip: opts.ip || '-', runOpts, usage: null }; // usage: U1
     // posé AVANT le 1er await ci-dessous → un 2e startRun concurrent reste bien en 409 conflict
     runs.set(runId, run);
     session.activeRunId = runId;
@@ -348,6 +380,25 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
     // P2.2c — save META-ONLY (activeRunId/updatedAt, sans la clé entries) : pas de resync
     // complet O(n) des entries au démarrage du run (les lignes NDJSON passent par upsertEntry)
     saveSessionMeta(store, session);
+
+    // U1 — capture usage : état du run + ligne usage_runs au DÉMARRAGE (best-effort).
+    // Métadonnées figées depuis la session au démarrage ; source = VCW_RUN_SOURCE.
+    // tokens = cumul des entries NDJSON du run (extractTokens) ; sawTokens = au moins une
+    // entry portait de l'usage (sinon repli sur export.json à la fin).
+    run.usage = {
+      tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 0 },
+      sawTokens: false,
+      sessionId: String(session.id),
+      profile: typeof session.profile === 'string' && session.profile ? session.profile : null,
+      agent: typeof session.agent === 'string' && session.agent ? session.agent : null,
+      model: typeof session.model === 'string' && session.model ? session.model : null,
+      source: runContextEnv(session, config, opts).VCW_RUN_SOURCE || 'web',
+      startedAt: new Date().toISOString(),
+    };
+    usageSafe('start', (db) => {
+      ensureUsageTable(db);
+      upsertUsageRun(db, usageRowFor(run));
+    });
 
     // §48.5 — toolsets par source : appliqués seulement si `vibe --help` expose --enabled-tools
     const toolsFlag = runOpts.toolGlobs.length > 0 ? await enabledToolsFlagSupported() : false;
@@ -480,6 +531,44 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
       } else logger.warn('sessionId reçu de vibe ignoré (hors ^[A-Za-z0-9_-]{1,64}$), longueur', sid.length);
     }
     sse.broadcast(session.id, 'entry', entry);
+
+    // U1 — capture usage headless LIVE : une entry NDJSON portant des champs d'usage alimente
+    // le cumul du run (entryTokens = extractTokens) → persistance (best-effort) + event SSE
+    // 'usage'. Contexte et coût INDISPONIBLES en live headless → null (le coût est lu dans
+    // export.json à la fin du run ; le contexte est absent du schéma export v1 — limite documentée).
+    {
+      const run = runs.get(runId);
+      const st = run && run.usage;
+      if (st) {
+        const t = entryTokens(entry);
+        let any = false;
+        for (const k of ['input', 'output', 'cacheRead', 'cacheWrite', 'reasoning']) {
+          if (t[k] > 0) any = true;
+          st.tokens[k] += t[k];
+        }
+        if (any) {
+          st.sawTokens = true;
+          st.tokens.total = st.tokens.input + st.tokens.output + st.tokens.cacheRead + st.tokens.cacheWrite + st.tokens.reasoning;
+          usageSafe('update', (db) => {
+            ensureUsageTable(db);
+            upsertUsageRun(db, usageRowFor(run, {
+              tokensInput: st.tokens.input,
+              tokensOutput: st.tokens.output,
+              tokensCacheRead: st.tokens.cacheRead,
+              tokensCacheWrite: st.tokens.cacheWrite,
+              tokensReasoning: st.tokens.reasoning,
+            }));
+            const payload = buildUsagePayload({
+              sessionId: String(session.id),
+              runId,
+              context: { used: null, size: null },
+              run: { tokens: st.tokens, costUsd: null },
+            });
+            if (payload) sse.broadcast(session.id, 'usage', payload);
+          });
+        }
+      }
+    }
   }
 
   function finish(runId, code, signal, spawnErr, stderrBuf) {
@@ -509,6 +598,45 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
       // handleLine), pas de resync complet du transcript ici
       const { entries, ...meta } = session;
       store.saveSession(meta);
+    }
+    // U1 — finalise la ligne usage_runs du run (best-effort) + dernier event SSE 'usage'
+    // AVANT le broadcast 'status' : tokens = somme des entries du run (extractTokens) ; si
+    // AUCUNE entry ne portait d'usage, repli sur export.usage (CE RUN SEUL, run_export.py) ;
+    // coût depuis export.json cost_usd (stocké TEL QUEL) ; contexte ABSENT du schéma export
+    // v1 → null (limite documentée, champs lus s'ils apparaissent un jour).
+    if (run.usage) {
+      usageSafe('finish', (db) => {
+        ensureUsageTable(db);
+        let exp = null;
+        if (RE_ID.test(String(runId))) { // runId = uuid serveur — jamais un chemin fourni par le fils
+          try {
+            exp = normalizeHeadlessExport(JSON.parse(fs.readFileSync(path.join(config.runsDir, String(runId), 'export.json'), 'utf8')));
+          } catch { /* pas d'export.json (binaire ancien, crash, run arrêté) → null */ }
+        }
+        const st = run.usage;
+        const tokens = st.sawTokens ? st.tokens : (exp && exp.tokens ? exp.tokens : null);
+        const costUsd = exp ? exp.costUsd : null;
+        const ctx = exp ? { used: exp.contextUsed, size: exp.contextSize } : { used: null, size: null };
+        upsertUsageRun(db, usageRowFor(run, {
+          status: state,
+          finishedAt: new Date().toISOString(),
+          tokensInput: tokens ? tokens.input : null,
+          tokensOutput: tokens ? tokens.output : null,
+          tokensCacheRead: tokens ? tokens.cacheRead : null,
+          tokensCacheWrite: tokens ? tokens.cacheWrite : null,
+          tokensReasoning: tokens ? tokens.reasoning : null,
+          costUsd,
+          contextUsed: ctx.used,
+          contextSize: ctx.size,
+        }));
+        const payload = buildUsagePayload({
+          sessionId: String(run.sessionId),
+          runId,
+          context: ctx,
+          run: { tokens: tokens || {}, costUsd },
+        });
+        if (payload) sse.broadcast(run.sessionId, 'usage', payload);
+      });
     }
     sse.broadcast(run.sessionId, 'status', {
       runId,
