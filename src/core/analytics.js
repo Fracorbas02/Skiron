@@ -224,3 +224,193 @@ export function parseAuditLine(line) {
     status: typeof obj.status === 'string' ? obj.status : '-',
   };
 }
+
+/* ================= Usage runs (bloc U2 — agrégation de la table usage_runs) =================
+// Helpers PURS de mise en forme / agrégation des lignes `usage_runs` (persistées par U1,
+// src/core/usage.js — importé en lecture seule par la feature, jamais modifié ici). Aucune I/O
+// dans cette section : les lectures SQL paramétrées vivent dans src/features/analytics.js.
+// Formes imposées par CONTRACT-USAGE.md (bloc U2), pinnées par tests/feat-usage-api.test.js :
+//   - tokens d'UN run : {input, output, cacheRead, cacheWrite, reasoning, total} — buckets
+//     number|null tels que stockés (null = inconnu) ; total = somme des buckets connus,
+//     null si les 5 sont inconnus.
+//   - tokens AGRÉGÉS (jour / groupe / totaux) : mêmes clés, toujours des nombres (null → 0,
+//     jour sans run → zéros) ; total = somme des 5 buckets.
+//   - coût USD : sommé TEL QUEL (jamais arrondi — l'UI arrondira à l'affichage, owner U3).
+// Métadonnées et nombres UNIQUEMENT dans les formes produites — jamais de contenu de message,
+// de prompt ou de secret.
+*/
+
+export const USAGE_TOKEN_KEYS = [...TOKEN_BUCKETS, 'total']; // forme imposée U2 (5 buckets + total)
+export const USAGE_GROUPS = ['profile', 'agent', 'model']; // ventilations acceptées (whitelist)
+export const USAGE_UNKNOWN_KEY = 'inconnus'; // clé de groupe pour une valeur NULL / vide
+
+/** Tokens agrégés nuls (6 clés, zéros) — jours sans run, agrégats vides. */
+export function emptyUsageTokens() {
+  return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 0 };
+}
+
+// nombre fini >= 0 tel quel, sinon null (jamais de NaN/Infinity/négatif dans les payloads)
+function usageNum(v) {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
+}
+
+// lit un champ d'une ligne usage_runs en acceptant camelCase (helpers U1) ou snake_case (SQL)
+function usageField(row, camel, snake) {
+  if (!row || typeof row !== 'object') return undefined;
+  return row[camel] !== undefined ? row[camel] : row[snake];
+}
+
+function usageNumField(row, camel, snake) {
+  return usageNum(usageField(row, camel, snake));
+}
+
+function usageStrField(row, camel, snake) {
+  const v = usageField(row, camel, snake);
+  return typeof v === 'string' && v ? v : null;
+}
+
+/**
+ * Tokens d'UN run usage_runs → forme imposée {input, output, cacheRead, cacheWrite, reasoning, total}.
+ * Buckets number|null tels que stockés (null = inconnu) ; total = somme des buckets connus
+ * (null ≡ 0), null si les 5 buckets sont inconnus.
+ */
+export function usageRunTokens(row) {
+  const out = { input: null, output: null, cacheRead: null, cacheWrite: null, reasoning: null, total: null };
+  if (!row || typeof row !== 'object') return out;
+  out.input = usageNumField(row, 'tokensInput', 'tokens_input');
+  out.output = usageNumField(row, 'tokensOutput', 'tokens_output');
+  out.cacheRead = usageNumField(row, 'tokensCacheRead', 'tokens_cache_read');
+  out.cacheWrite = usageNumField(row, 'tokensCacheWrite', 'tokens_cache_write');
+  out.reasoning = usageNumField(row, 'tokensReasoning', 'tokens_reasoning');
+  let sum = 0;
+  let any = false;
+  for (const b of TOKEN_BUCKETS) {
+    if (out[b] !== null) {
+      any = true;
+      sum += out[b];
+    }
+  }
+  out.total = any ? sum : null;
+  return out;
+}
+
+/**
+ * Fenêtre UTC des `days` derniers jours (aujourd'hui inclus) :
+ *   { days (entier clampé 1..MAX_DAYS, défaut 7), firstKey, todayKey } — clés 'YYYY-MM-DD' (dayKey).
+ * Partagée par l'agrégat pur et le préfiltre SQL de la feature pour des bornes identiques.
+ * `now` acceptés : ms, Date ou chaîne parsable (défaut Date.now()).
+ */
+export function usageWindow(days, now = Date.now()) {
+  let d = Number.isInteger(days) ? days : 7;
+  if (d < 1) d = 1;
+  if (d > MAX_DAYS) d = MAX_DAYS;
+  const t = now instanceof Date ? now.getTime() : typeof now === 'number' ? now : Date.parse(now);
+  const nowMs = Number.isFinite(t) ? t : Date.now();
+  const todayKey = dayKey(new Date(nowMs));
+  const firstKey = dayKey(new Date(Date.parse(`${todayKey}T00:00:00.000Z`) - (d - 1) * DAY_MS));
+  return { days: d, firstKey, todayKey };
+}
+
+// clé de ventilation d'une ligne : valeur de la colonne (profile|agent|model), NULL/vide → 'inconnus'
+function usageGroupKey(row, group) {
+  const v = usageField(row, group, group);
+  return typeof v === 'string' && v ? v : USAGE_UNKNOWN_KEY;
+}
+
+/**
+ * Agrège des lignes usage_runs sur la fenêtre UTC des `days` derniers jours :
+ *   { days: [{date, runs, tokens:{…6 clés}, costUsd}],      // TOUS les jours de la fenêtre, zéros inclus
+ *     groups: [{key, runs, sessions, tokens:{…}, costUsd}],  // triés par clé croissante
+ *     totals: {runs, sessions, tokens:{…}, costUsd} }
+ * - imputation au jour UTC de started_at (dayKey) ; hors fenêtre, date invalide ou NULL → ignoré ;
+ * - sessions = session_id DISTINCTS non nuls ; tokens agrégés : null → 0 ; costUsd sommé tel quel ;
+ * - group ∈ USAGE_GROUPS (repli 'profile' si invalide — la feature valide strictement → 400).
+ * PUR : aucune I/O, testable sans base.
+ */
+export function summarizeUsageRuns(rows, opts = {}) {
+  const { days, firstKey, todayKey } = usageWindow(opts.days, opts.now);
+  const group = USAGE_GROUPS.includes(opts.group) ? opts.group : 'profile';
+  const list = Array.isArray(rows) ? rows : [];
+
+  const dayMap = new Map();
+  const firstMs = Date.parse(`${firstKey}T00:00:00.000Z`);
+  for (let i = 0; i < days; i++) {
+    const key = dayKey(new Date(firstMs + i * DAY_MS));
+    dayMap.set(key, { date: key, runs: 0, tokens: emptyUsageTokens(), costUsd: 0 });
+  }
+  const groups = new Map();
+  const tot = { runs: 0, sessions: new Set(), tokens: emptyUsageTokens(), costUsd: 0 };
+
+  for (const row of list) {
+    if (!row || typeof row !== 'object') continue;
+    const startedRaw = usageStrField(row, 'startedAt', 'started_at');
+    const key = startedRaw === null ? null : dayKey(startedRaw); // null → null (jamais dayKey(null) = epoch)
+    if (!key || key < firstKey || key > todayKey) continue; // hors fenêtre ou date invalide
+    const day = dayMap.get(key);
+    if (!day) continue;
+    const t = usageRunTokens(row);
+    const cost = usageNumField(row, 'costUsd', 'cost_usd');
+    const c = cost === null ? 0 : cost;
+    const sid = usageStrField(row, 'sessionId', 'session_id');
+    day.runs += 1;
+    day.costUsd += c;
+    tot.runs += 1;
+    tot.costUsd += c;
+    if (sid) tot.sessions.add(sid);
+    for (const b of TOKEN_BUCKETS) {
+      const v = t[b] === null ? 0 : t[b];
+      day.tokens[b] += v;
+      tot.tokens[b] += v;
+    }
+    const gk = usageGroupKey(row, group);
+    let g = groups.get(gk);
+    if (!g) {
+      g = { key: gk, runs: 0, sessions: new Set(), tokens: emptyUsageTokens(), costUsd: 0 };
+      groups.set(gk, g);
+    }
+    g.runs += 1;
+    g.costUsd += c;
+    if (sid) g.sessions.add(sid);
+    for (const b of TOKEN_BUCKETS) g.tokens[b] += t[b] === null ? 0 : t[b];
+  }
+
+  const withTotal = (tok) => {
+    tok.total = TOKEN_BUCKETS.reduce((s, b) => s + tok[b], 0);
+    return tok;
+  };
+  return {
+    days: [...dayMap.values()].map((d) => ({ date: d.date, runs: d.runs, tokens: withTotal(d.tokens), costUsd: d.costUsd })),
+    groups: [...groups.values()]
+      .map((g) => ({ key: g.key, runs: g.runs, sessions: g.sessions.size, tokens: withTotal(g.tokens), costUsd: g.costUsd }))
+      .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)),
+    totals: { runs: tot.runs, sessions: tot.sessions.size, tokens: withTotal(tot.tokens), costUsd: tot.costUsd },
+  };
+}
+
+/**
+ * Ligne usage_runs → forme imposée de GET /api/analytics/usage/runs :
+ *   { run_id, started_at, finished_at, status, profile, agent, model, source,
+ *     tokens: {input, output, cacheRead, cacheWrite, reasoning, total},
+ *     costUsd, context: { used, size } }
+ * Métadonnées et nombres UNIQUEMENT (null = inconnu) — jamais de contenu. Accepte les lignes
+ * camelCase des helpers U1 (listUsageRuns) ou snake_case d'un SELECT SQL.
+ */
+export function usageRunRowToApi(row) {
+  const r = row && typeof row === 'object' ? row : {};
+  return {
+    run_id: usageStrField(r, 'runId', 'run_id'),
+    started_at: usageStrField(r, 'startedAt', 'started_at'),
+    finished_at: usageStrField(r, 'finishedAt', 'finished_at'),
+    status: usageStrField(r, 'status', 'status'),
+    profile: usageStrField(r, 'profile', 'profile'),
+    agent: usageStrField(r, 'agent', 'agent'),
+    model: usageStrField(r, 'model', 'model'),
+    source: usageStrField(r, 'source', 'source'),
+    tokens: usageRunTokens(r),
+    costUsd: usageNumField(r, 'costUsd', 'cost_usd'),
+    context: {
+      used: usageNumField(r, 'contextUsed', 'context_used'),
+      size: usageNumField(r, 'contextSize', 'context_size'),
+    },
+  };
+}
